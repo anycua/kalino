@@ -20,13 +20,23 @@
   <a href="#模型"><img alt="Qwen" src="https://img.shields.io/badge/Qwen4-local-615CED?style=flat-square&logo=qwen&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="#快速开始">快速开始</a> · <a href="#模型">模型</a> · <a href="https://heykalino.com/zh-cn/docs/">文档</a></p>
+<p align="center"><a href="#-动态">动态</a> · <a href="#快速开始">快速开始</a> · <a href="#应用场景">应用场景</a> · <a href="#模型">模型</a> · <a href="#选项">选项</a></p>
 
-Kalino 是开源版 Skydive，用语音操作电脑的桌面智能体。你说要做什么，它就在你眼前点击、打字、打开程序。
+[Kalino](https://heykalino.com/zh-cn/docs/) 是开源版 Skydive，用语音操作电脑的桌面智能体。你说要做什么，它就在你眼前点击、打字、打开程序。
 
 <p align="center">
   <img alt="每次响应 1.5 秒；全双工实时交互；本地部署，保护隐私" src="highlights_zh.svg" width="100%">
 </p>
+
+<p align="center">
+  <img alt="你让 Kalino 约 Lisa 周二三点开会、再发邮件告诉她，接着说等等改到周三；它跳到电脑旁干活，马上停下、回应，把会挪到周三，写好邮件，问过你再发，回来说好了" src="duplex_zh.svg" width="100%">
+</p>
+<p align="center"><em>Kalino 边做边听，中途改主意也来得及。</em></p>
+
+## 🔥 动态
+
+- 🎉 **2026-12-21** Kalino 0.1.0 发布到 [PyPI](https://pypi.org/project/kalino/)，支持 macOS 和 Linux，可用 ChatGPT 订阅、API key 或自己部署的服务。
+- 🌐 **2026-12-21** 官网 [heykalino.com](https://heykalino.com/zh-cn/) 上线，附[文档](https://heykalino.com/zh-cn/docs/)。
 
 ## 快速开始
 
@@ -56,13 +66,36 @@ uv tool install .
 kalino
 ```
 
+## 应用场景
+
+<p align="center">
+  <img alt="四个应用场景：桌面文件按月份归档，三张收据录进表格并求和，买咖啡豆时先问过你再付款，打开深色模式" src="stories_zh.svg" width="100%">
+</p>
+
+Kalino 像人一样在你的应用里点击、打字。中途改口，它马上重新规划。说「等一下」或按 Esc，它就停下。发送、删除、付款之前，它会先问你。
+
 ## 模型
 
 <p align="center">
   <img alt="响应时间：Qwen4-35B-A3B 本地部署，说完到动手 1.5 秒，单次模型调用 1.5 秒；deepseek-flash 2.4 秒、1.6 秒；gpt-6.1-terra 3.8 秒、3.6 秒；gpt-6.3-astra 3.9 秒、2.9 秒；gpt-6.2-sol 4.8 秒、3.6 秒" src="models_zh.svg" width="100%">
 </p>
 
-Claude、Gemini 等其他 API，自己部署和全部设置见 [heykalino.com/zh-cn/docs](https://heykalino.com/zh-cn/docs/)。
+在自己的 GPU 上，Qwen4-35B-A3B 在你说完 1.5 秒后动手。走 API 的 deepseek-flash 要 2.4 秒。Claude、Gemini 等其他 API，自己部署和全部设置见 [heykalino.com/zh-cn/docs](https://heykalino.com/zh-cn/docs/)。
+
+<p align="center">
+  <img alt="自己部署时：你说话，电脑把语音识别成文字，自己服务器上的模型发回操作，什么都不上传到云端" src="private_zh.svg" width="100%">
+</p>
+
+无论用哪个模型，语音都在你的电脑上识别，声音不会离开它。模型也自己部署时（自己的 GPU 或服务器），截图和你说的话同样留在你手里；走 API 时，这些会发给对应的服务商。
+
+## 选项
+
+| 选项 | 作用 |
+|---|---|
+| `kalino login chatgpt` | 在浏览器里登录 ChatGPT 订阅 |
+| `kalino login deepseek --cap 5` | 用你的 key 走 API（claude、deepseek、gemini 或 openai），总共最多花 5 美元 |
+| `kalino --server http://127.0.0.1:8000/v1` | 自己部署的模型服务，任何兼容 OpenAI 的接口，比如 vLLM |
+| `kalino --dangerously-skip-approvals send` | 发送前不再询问；也可以是 delete、pay 或 all |
 
 ## 许可证
 

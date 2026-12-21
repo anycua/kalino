@@ -20,13 +20,23 @@
   <a href="#models"><img alt="Qwen" src="https://img.shields.io/badge/Qwen4-local-615CED?style=flat-square&logo=qwen&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="#quick-start">Quick start</a> · <a href="#models">Models</a> · <a href="https://heykalino.com/docs/">Docs</a></p>
+<p align="center"><a href="#-news">News</a> · <a href="#quick-start">Quick start</a> · <a href="#use-cases">Use cases</a> · <a href="#models">Models</a> · <a href="#options">Options</a></p>
 
-Kalino is the open-source Skydive: a voice agent for your computer. Say what you want, and it clicks, types and opens things while you watch.
+[Kalino](https://heykalino.com/docs/) is the open-source Skydive: a voice agent for your computer. Say what you want, and it clicks, types and opens things while you watch.
 
 <p align="center">
   <img alt="1.5 s every response; full-duplex, in real time; self-hosted and private" src=".github/assets/highlights.svg" width="100%">
 </p>
+
+<p align="center">
+  <img alt="You ask Kalino to book Lisa for Tuesday at 3 and email her, then say wait, make it Wednesday; it hops to the computer, stops at once, answers, moves the meeting, writes the mail, asks before sending it and comes back to say it is done" src=".github/assets/duplex.svg" width="100%">
+</p>
+<p align="center"><em>Kalino listens while it works, so you can change your mind halfway.</em></p>
+
+## 🔥 News
+
+- 🎉 **2026-12-21** We released Kalino 0.1.0 on [PyPI](https://pypi.org/project/kalino/) for macOS and Linux, with your ChatGPT plan, an API key or your own server.
+- 🌐 **2026-12-21** We opened [heykalino.com](https://heykalino.com), with the [docs](https://heykalino.com/docs/).
 
 ## Quick start
 
@@ -56,13 +66,36 @@ uv tool install .
 kalino
 ```
 
+## Use cases
+
+<p align="center">
+  <img alt="Four use cases: the files on the desktop filed by month, three receipts entered in a spreadsheet and summed, coffee beans bought after it asks before paying, and Dark Mode turned on" src=".github/assets/stories.svg" width="100%">
+</p>
+
+Kalino works in your apps as you would, by clicking and typing. Change the request halfway and it re-plans at once. Say "wait" or press Esc and it stops. It asks before it sends, deletes or pays.
+
 ## Models
 
 <p align="center">
   <img alt="Response times: Qwen4-35B-A3B self-hosted 1.5 s from last word to action, 1.5 s a model call; deepseek-flash 2.4 s, 1.6 s; gpt-6.1-terra 3.8 s, 3.6 s; gpt-6.3-astra 3.9 s, 2.9 s; gpt-6.2-sol 4.8 s, 3.6 s" src=".github/assets/models.svg" width="100%">
 </p>
 
-Claude, Gemini and other APIs, your own GPU and every setting: [heykalino.com/docs](https://heykalino.com/docs/).
+On your own GPU, Qwen4-35B-A3B acts 1.5 s after your last word. Through APIs, deepseek-flash takes 2.4 s. Claude, Gemini and other APIs, your own GPU and every setting: [heykalino.com/docs](https://heykalino.com/docs/).
+
+<p align="center">
+  <img alt="Self-hosted: you speak, your computer turns the speech into words, the model on your own server sends back actions, and nothing is uploaded to the cloud" src=".github/assets/private.svg" width="100%">
+</p>
+
+Speech is always recognized on your computer, whichever model you use, so your voice never leaves it. When you also run the model yourself, on your own GPU or server, the screenshots and your words stay with you too; through an API, they go to that provider.
+
+## Options
+
+| Option | What it does |
+|---|---|
+| `kalino login chatgpt` | signs in with your ChatGPT plan in the browser |
+| `kalino login deepseek --cap 5` | an API with your key (claude, deepseek, gemini or openai), spending at most 5 USD in all |
+| `kalino --server http://127.0.0.1:8000/v1` | your own model server, any OpenAI-compatible endpoint such as vLLM |
+| `kalino --dangerously-skip-approvals send` | sends without asking first; also delete, pay or all |
 
 ## License
 
