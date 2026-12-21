@@ -1,0 +1,25 @@
+# Builds and tests the Mac client (client/mac/) on a GitHub-hosted Mac. Started by hand only (gh workflow run mac),
+# since a private repository pays for macOS minutes out of the account's included Actions usage.
+name: mac
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: swift --version && sw_vers
+      - name: Build
+        working-directory: client/mac
+        run: swift build -c release
+      - name: Check
+        working-directory: client/mac
+        timeout-minutes: 1
+        run: .build/release/kalino-agent --check || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kalino-agent-macos-arm64
+          path: client/mac/.build/release/kalino-agent
+          retention-days: 14

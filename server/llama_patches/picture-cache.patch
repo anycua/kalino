@@ -1,0 +1,469 @@
+llama-server: images already in the KV cache are not decoded and resized again on every request.
+
+The OpenAI paths read each still image only up to its size (header) and its sha256 id, giving a placeholder
+chunk that counts and matches like the real one; the bytes stay with the task. When the slot knows how much of
+the prompt is cached, it decodes only the images after that point, in parallel (server_tokens::materialize_media).
+Also a table-driven base64 decoder. Base: ggml-org/llama.cpp ce8635e3e.
+
+Qwen4-35B-A3B UD-IQ4_XS, 22 screenshots of 2304x1296, GB10: a request with nothing new went from 0.97-1.11 s to
+0.22-0.24 s, one new screenshot from 3.2-3.3 s to 2.5 s; replies and top-3 logprobs identical (cold, partly
+cached, fully cached).
+
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 6ccf52007..a0f2e392d 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <cstring>
+ #include <cmath>
+ #include <cstdlib>
+ #include <filesystem>
+@@ -374,52 +375,42 @@ static inline bool is_base64(uint8_t c) {
+     return (isalnum(c) || (c == '+') || (c == '/'));
+ }
+ 
++// stops at the first '=' or non-base64 character, a partial last group gives (n_chars - 1) bytes
+ static inline raw_buffer base64_decode(const std::string & encoded_string) {
+-    int i = 0;
+-    int j = 0;
+-    int in_ = 0;
+-
+-    int in_len = encoded_string.size();
+-
+-    uint8_t char_array_4[4];
+-    uint8_t char_array_3[3];
+-
+-    raw_buffer ret;
+-
+-    while (in_len-- && (encoded_string[in_] != '=') && is_base64(encoded_string[in_])) {
+-        char_array_4[i++] = encoded_string[in_]; in_++;
+-        if (i == 4) {
+-            for (i = 0; i < 4; i++) {
+-                char_array_4[i] = base64_chars.find(char_array_4[i]);
+-            }
++    static const std::array<int8_t, 256> table = [] {
++        std::array<int8_t, 256> t;
++        t.fill(-1);
++        for (size_t k = 0; k < base64_chars.size(); k++) {
++            t[(uint8_t) base64_chars[k]] = (int8_t) k;
++        }
++        return t;
++    }();
+ 
+-            char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
+-            char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
+-            char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
++    const auto * in = (const uint8_t *) encoded_string.data();
++    size_t n = 0;
++    while (n < encoded_string.size() && table[in[n]] >= 0) {
++        n++;
++    }
+ 
+-            for (i = 0; (i < 3); i++) {
+-                ret.push_back(char_array_3[i]);
+-            }
++    raw_buffer ret(n / 4 * 3 + (n % 4 ? n % 4 - 1 : 0));
++    uint8_t * out = ret.data();
+ 
+-            i = 0;
+-        }
++    size_t i = 0;
++    for (; i + 4 <= n; i += 4) {
++        const uint32_t v = (uint32_t) table[in[i]] << 18 | (uint32_t) table[in[i + 1]] << 12 | (uint32_t) table[in[i + 2]] << 6 | (uint32_t) table[in[i + 3]];
++        *out++ = (uint8_t) (v >> 16);
++        *out++ = (uint8_t) (v >> 8);
++        *out++ = (uint8_t) v;
+     }
+ 
+-    if (i) {
+-        for (j = i; j < 4; j++) {
+-            char_array_4[j] = 0;
+-        }
+-
+-        for (j = 0; j < 4; j++) {
+-            char_array_4[j] = base64_chars.find(char_array_4[j]);
++    if (i < n) {
++        uint32_t v = 0;
++        for (size_t k = 0; k < 4; k++) {
++            v = v << 6 | (i + k < n ? (uint32_t) table[in[i + k]] : 0);
+         }
+-
+-        char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
+-        char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
+-        char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
+-
+-        for (j = 0; j < i - 1; j++) {
+-            ret.push_back(char_array_3[j]);
++        const uint8_t last[3] = { (uint8_t) (v >> 16), (uint8_t) (v >> 8), (uint8_t) v };
++        for (size_t k = 0; k + 1 < n - i; k++) {
++            *out++ = last[k];
+         }
+     }
+ 
+@@ -704,6 +695,7 @@ void server_tokens::push_back(server_tokens & tokens) {
+             mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
+             map_idx_to_media[start_idx + it->first] = std::move(new_chunk);
+         }
++        media_src.insert(tokens.media_src.begin(), tokens.media_src.end());
+     }
+ }
+ 
+@@ -967,9 +959,93 @@ server_tokens server_tokens::clone() const {
+         const mtmd::input_chunk_ptr & chunk = it->second;
+         res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
+     }
++    res.media_src = media_src;
+     return res;
+ }
+ 
++void server_tokens::set_media_src(server_media_src src) {
++    media_src = std::move(src);
++}
++
++bool server_tokens::materialize_media(size_t from, mtmd_context * mctx, const mtmd_helper_init_opt & opt, std::map<size_t, mtmd::input_chunk_ptr> & out) const {
++    struct job {
++        size_t idx;
++        const mtmd_input_chunk * chunk;
++        const raw_buffer * src;
++        mtmd::input_chunk_ptr made;
++    };
++    std::vector<job> jobs;
++    for (auto it = map_idx_to_media.lower_bound(from); it != map_idx_to_media.end(); ++it) {
++        const char * id = mtmd_input_chunk_get_id(it->second.get());
++        const auto src = id ? media_src.find(id) : media_src.end();
++        if (src != media_src.end()) {
++            jobs.push_back({ it->first, it->second.get(), src->second.get(), nullptr });
++        }
++    }
++    if (jobs.empty()) {
++        return true;
++    }
++
++    // decode the image and tokenize it alone; the result must match the placeholder it replaces
++    auto make = [&](job & j) {
++        try {
++            auto res = mtmd_helper_bitmap_init_from_buf(mctx, j.src->data(), j.src->size(), false, opt);
++            mtmd::bitmap bmp(res.bitmap);
++            mtmd_helper::video_ptr video(res.video_ctx);
++            if (!bmp.ptr || video) {
++                return;
++            }
++            const mtmd_input_part part = { nullptr, bmp.ptr.get() };
++            const mtmd_input_part * parts[1] = { &part };
++            mtmd::input_chunks chunks(mtmd_input_chunks_init());
++            if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts, 1, /* add_special */ false) != 0) {
++                return;
++            }
++            for (size_t k = 0; k < chunks.size(); k++) {
++                const mtmd_input_chunk * c = chunks[k];
++                if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
++                    continue;
++                }
++                const char * id_c = mtmd_input_chunk_get_id(c);
++                if (mtmd_input_chunk_get_type(c)     == mtmd_input_chunk_get_type(j.chunk) &&
++                    mtmd_input_chunk_get_n_tokens(c) == mtmd_input_chunk_get_n_tokens(j.chunk) &&
++                    mtmd_input_chunk_get_n_pos(c)    == mtmd_input_chunk_get_n_pos(j.chunk) &&
++                    id_c && strcmp(id_c, mtmd_input_chunk_get_id(j.chunk)) == 0) {
++                    j.made.reset(mtmd_input_chunk_copy(c));
++                }
++                return;
++            }
++        } catch (const std::exception & e) {
++            LOG_ERR("%s: %s\n", __func__, e.what());
++        }
++    };
++
++    const size_t n_threads = std::min<size_t>(jobs.size(), 8);
++    std::atomic<size_t> next { 0 };
++    auto work = [&]() {
++        for (size_t k; (k = next++) < jobs.size(); ) {
++            make(jobs[k]);
++        }
++    };
++    std::vector<std::thread> threads;
++    for (size_t t = 1; t < n_threads; t++) {
++        threads.emplace_back(work);
++    }
++    work();
++    for (auto & t : threads) {
++        t.join();
++    }
++
++    for (auto & j : jobs) {
++        if (!j.made) {
++            LOG_ERR("%s: media chunk at %zu does not decode to the chunk it was counted as\n", __func__, j.idx);
++            return false;
++        }
++        out[j.idx] = std::move(j.made);
++    }
++    return true;
++}
++
+ //
+ // tokenizer and input processing utils
+ //
+@@ -1097,14 +1173,34 @@ size_t validate_utf8(const std::string& text) {
+     return len;
+ }
+ 
++static bool is_webp_buf(const raw_buffer & buf) {
++    return buf.size() >= 12 && memcmp(buf.data(), "RIFF", 4) == 0 && memcmp(buf.data() + 8, "WEBP", 4) == 0;
++}
++
++// with lazy != nullptr, a still image gives a placeholder bitmap (size from its header, id from its bytes)
++// and its bytes go to *lazy; see server_tokens::materialize_media()
+ static void load_mtmd_bitmaps(
+         mtmd_context * mctx,
+         const std::vector<raw_buffer> & files,
+         const mtmd_helper_init_opt & init_opt,
+         bool is_placeholder,
+         mtmd::bitmaps & bitmaps,
+-        std::vector<mtmd_helper::video_ptr> & videos) {
++        std::vector<mtmd_helper::video_ptr> & videos,
++        server_media_src * lazy = nullptr) {
+     for (auto & file : files) {
++        mtmd_helper_media_meta meta;
++        if (lazy && !is_placeholder && !is_webp_buf(file)
++                && mtmd_helper_get_media_meta(file.data(), file.size(), init_opt, &meta) == 0
++                && meta.type == MTMD_HELPER_MEDIA_TYPE_IMAGE && meta.width > 0 && meta.height > 0) {
++            const std::string id = hash_sha256_hex(file.data(), file.size());
++            mtmd::bitmap bmp(meta.width, meta.height, nullptr);
++            mtmd_bitmap_set_id(bmp.ptr.get(), id.c_str());
++            bitmaps.entries.emplace_back(std::move(bmp));
++            if (lazy->find(id) == lazy->end()) {
++                (*lazy)[id] = std::make_shared<const raw_buffer>(file);
++            }
++            continue;
++        }
+         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
+         if (!out.bitmap) {
+             throw std::runtime_error("Failed to load image or audio file");
+@@ -1121,11 +1217,13 @@ server_tokens process_mtmd_prompt(
+         const std::string & prompt,
+         const std::vector<raw_buffer> & files,
+         const mtmd_helper_init_opt & init_opt,
+-        bool is_placeholder) {
++        bool is_placeholder,
++        bool lazy_images) {
+     // these will be freed upon going out of scope
+     mtmd::bitmaps bitmaps;
+     std::vector<mtmd_helper::video_ptr> videos;
+-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
++    server_media_src src;
++    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, lazy_images ? &src : nullptr);
+     // process prompt
+     std::vector<server_tokens> inputs;
+     // multimodal
+@@ -1146,6 +1244,7 @@ server_tokens process_mtmd_prompt(
+         throw std::runtime_error("Failed to tokenize prompt");
+     }
+     auto result = server_tokens(chunks, true);
++    result.set_media_src(std::move(src));
+     return result;
+ }
+ 
+@@ -1156,7 +1255,8 @@ server_tokens tokenize_chat_prompt(
+         const std::vector<raw_buffer> & files,
+         bool chat_input_special,
+         const mtmd_helper_init_opt & init_opt,
+-        bool is_placeholder) {
++        bool is_placeholder,
++        bool lazy_images) {
+     // with chat_input_special, the whole prompt is one template part
+     const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+ 
+@@ -1210,7 +1310,8 @@ server_tokens tokenize_chat_prompt(
+     // these will be freed upon going out of scope
+     mtmd::bitmaps bitmaps;
+     std::vector<mtmd_helper::video_ptr> videos;
+-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
++    server_media_src src;
++    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, lazy_images ? &src : nullptr);
+ 
+     std::vector<mtmd_input_text> texts(segs.size());
+     std::vector<mtmd_input_part> parts(segs.size());
+@@ -1230,7 +1331,9 @@ server_tokens tokenize_chat_prompt(
+     if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+         throw std::runtime_error("Failed to tokenize prompt");
+     }
+-    return server_tokens(chunks, true);
++    server_tokens result(chunks, true);
++    result.set_media_src(std::move(src));
++    return result;
+ }
+ 
+ /**
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 146beba21..90578d312 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -166,6 +166,9 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
+  * server_tokens is a helper to manage the input tokens and image for the server.
+  * it is made this way to simplify the logic of KV cache management.
+  */
++// bytes of the images that were tokenized as placeholders, by media id
++using server_media_src = std::map<std::string, std::shared_ptr<const raw_buffer>>;
++
+ struct server_tokens {
+     bool has_mtmd = false;
+ 
+@@ -190,6 +193,8 @@ private: // disallow accessing these members directly, risking out-of-sync
+     // pos  0   1   2   3   4   5      5      5      7      7      7
+     // map_idx_to_media will contain: {5, img0}, {8, img1}
+ 
++    server_media_src media_src;
++
+ public:
+     server_tokens() = default;
+     ~server_tokens() = default;
+@@ -260,8 +265,15 @@ public:
+     void clear() {
+         map_idx_to_media.clear();
+         tokens.clear();
++        media_src.clear();
+     }
+ 
++    void set_media_src(server_media_src src);
++
++    // decode the placeholder images at index >= from into real chunks (out: start index -> chunk)
++    // returns false if an image does not give the chunk it was counted as
++    bool materialize_media(size_t from, mtmd_context * mctx, const mtmd_helper_init_opt & opt, std::map<size_t, mtmd::input_chunk_ptr> & out) const;
++
+     void keep_first(size_t n);
+ 
+     std::string detokenize(const llama_context * ctx, bool special) const;
+@@ -324,19 +336,21 @@ void handle_media(
+ 
+ // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
+ // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
++// if lazy_images is true, still images are read only up to their size and id; the tokens keep their bytes, and the slot decodes only the images it must encode (server_tokens::materialize_media)
+ server_tokens process_mtmd_prompt(
+                                         mtmd_context * mctx,
+                                         const std::string & prompt,
+                                         const std::vector<raw_buffer> & files,
+                                          const mtmd_helper_init_opt & init_opt,
+-                                          bool is_placeholder = false);
++                                          bool is_placeholder = false,
++                                          bool lazy_images = false);
+ 
+ // decode one media url (http/file/data-uri) into out_files; throws on failure
+ void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
+ 
+ // tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
+ // only the session's media marker is replaced by files, other markers are normal text
+-// see process_mtmd_prompt() for is_placeholder
++// see process_mtmd_prompt() for is_placeholder and lazy_images
+ server_tokens tokenize_chat_prompt(
+                                         const llama_vocab * vocab,
+                                         mtmd_context * mctx,
+@@ -344,7 +358,8 @@ server_tokens tokenize_chat_prompt(
+                                         const std::vector<raw_buffer> & files,
+                                         bool chat_input_special,
+                                         const mtmd_helper_init_opt & init_opt,
+-                                        bool is_placeholder = false);
++                                        bool is_placeholder = false,
++                                        bool lazy_images = false);
+ 
+ /**
+  * break the input "prompt" object into multiple prompt if needed, then tokenize them
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b183e84ab..d12203797 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -280,6 +280,14 @@ struct server_slot {
+     mtmd_context * mctx = nullptr;
+     mtmd::batch_ptr mbatch = nullptr;
+ 
++    // decoded images of the task's placeholder chunks, by start index (see server_tokens::materialize_media)
++    std::map<size_t, mtmd::input_chunk_ptr> media_real;
++
++    const mtmd::input_chunk_ptr & media_chunk(size_t idx) const {
++        const auto it = media_real.find(idx);
++        return it != media_real.end() ? it->second : task->tokens.find_chunk(idx);
++    }
++
+     struct tts_ctx {
+         mtmd_helper::gen_audio ctx;
+         std::vector<float> h_state_prompt; // the first h_state after step_prompt done
+@@ -476,6 +484,7 @@ struct server_slot {
+ 
+         // clear multimodal state
+         mbatch.reset();
++        media_real.clear();
+ 
+         tts.reset();
+ 
+@@ -903,7 +912,7 @@ struct server_slot {
+ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+     const auto & mctx = slot.mctx;
+     const auto & input_tokens = slot.task->tokens;
+-    const auto & chunk = input_tokens.find_chunk(idx);
++    const auto & chunk = slot.media_chunk(idx);
+ 
+     mbatch.reset(mtmd_batch_init(mctx));
+     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
+@@ -917,7 +926,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
+         if (next_chunk == nullptr) {
+             break;
+         }
+-        res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
++        res = mtmd_batch_add_chunk(mbatch.get(), slot.media_chunk(next_idx).get());
+         n_added += (res == 0 ? 1 : 0);
+         idx_cur = next_idx;
+         SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
+@@ -944,8 +953,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
+ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+     GGML_ASSERT(slot.mctx);
+     const auto & mctx = slot.mctx;
+-    const auto & input_tokens = slot.task->tokens;
+-    const auto & chunk = input_tokens.find_chunk(idx);
++    const auto & chunk = slot.media_chunk(idx);
+     int32_t res = 0;
+ 
+     auto try_decode = [&]() -> int32_t {
+@@ -4373,6 +4381,20 @@ private:
+ 
+                         slot.prompt.tokens.keep_first(n_past);
+ 
++                        slot.mbatch.reset();
++                        slot.media_real.clear();
++                        if (mctx) {
++                            const int64_t t_media = ggml_time_us();
++                            if (!slot.task->tokens.materialize_media(n_past, mctx, init_opt, slot.media_real)) {
++                                send_error(slot, "failed to decode an image of the prompt", ERROR_TYPE_SERVER);
++                                slot.release();
++                                return;
++                            }
++                            if (!slot.media_real.empty()) {
++                                SLT_INF(slot, "decoded %zu images in %.1f ms\n", slot.media_real.size(), (ggml_time_us() - t_media) / 1000.0);
++                            }
++                        }
++
+                         // this is to signal the client that the request has started processing
+                         if (slot.task->params.stream) {
+                             if (slot.task->params.return_progress) {
+@@ -4676,7 +4698,7 @@ private:
+                 continue;
+             }
+ 
+-            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
++            const auto & chunk = slot.media_chunk(cur_token_idx);
+ 
+             float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+             if (!embd) {
+@@ -5420,10 +5442,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+ 
+         if (chat_session.has_template()) {
+             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
+-            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
++            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ false, /* lazy_images */ true));
+         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
+-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
++            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, /* is_placeholder */ false, /* lazy_images */ true));
+         } else {
+             // Everything else, including multimodal completions.
+             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);

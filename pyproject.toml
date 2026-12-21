@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kalino"
+dynamic = ["version"]                 # kalino.__version__
+description = "The open-source Skydive: talk to your computer, and it does the work."
+keywords = ["skydive", "skydive-alternative", "computer-use", "voice-agent", "full-duplex", "desktop-agent",
+            "gui-agent", "ai-agent", "voice-assistant", "speech-recognition", "chatgpt", "claude", "deepseek", "qwen",
+            "self-hosted"]
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "client/linux/native/libjpeg-turbo-LICENSE.md", "client/mac/libwebp-COPYING"]
+dependencies = ["websockets>=17.1", "numpy", "pillow", "onnxruntime", "huggingface_hub", "pyjwt[crypto]>=2.9",
+                "tokenizers>=0.20,<1", "keyring>=25",
+                "python-xlib>=0.33; sys_platform == 'linux'"]     # the agent on this desktop (kalino start)
+
+[project.urls]
+Homepage = "https://github.com/anycua/kalino"
+Issues = "https://github.com/anycua/kalino/issues"
+
+[project.scripts]
+kalino = "kalino.cli:main"
+
+[tool.setuptools]
+# every package listed (a test checks none is left out); the Linux agent's sources are in client/linux,
+# and the package carries them as kalino/linux
+packages = ["kalino", "kalino.base", "kalino.desktop", "kalino.engine", "kalino.judge", "kalino.models",
+            "kalino.planner", "kalino.voice", "kalino.linux"]
+package-dir = {"kalino.linux" = "client/linux"}
+
+[tool.setuptools.dynamic]
+version = {attr = "kalino.__version__"}
+
+[tool.setuptools.package-data]
+kalino = ["mac/kalino-agent"]          # built from client/mac (swift build -c release)
+"kalino.base" = ["languages.json"]
+"kalino.linux" = ["native/*.so", "native/*.c", "native/libjpeg-turbo-*"]
