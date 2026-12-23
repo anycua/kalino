@@ -1,40 +1,37 @@
-"""The model provider the user picks from the menu bar: the providers there are and what each needs (PROVIDERS, the one
-definition the menu is drawn from), the user's settings for them (one file only the user can read, the secrets in the
-system's keychain), and the thread
-that reads the menu's inbox on the agent, signs in to ChatGPT through it and hands the live run a new planner.
+"""The model providers there are and what each needs (PROVIDERS, the one definition the menu and the questions in a
+terminal are drawn from), and the user's settings for them: one file only the user can read, the secrets in the
+system's keychain.
 
 Four kinds of provider: a sign-in (a ChatGPT plan), an API with the user's key (Claude, DeepSeek, Gemini, OpenAI), a
 server of the user's own (vLLM, llama.cpp, Ollama or LM Studio, any model it serves), or another API that speaks
 OpenAI's Chat Completions, which the user defines in the settings file's "providers" section as Codex's
-model_providers are defined (name, base_url, env_key, and a model and prices if they like). The menu shows each with what it needs; a value
-the user types goes to the agent's inbox, comes here, and is kept in PROVIDERS_FILE, a secret in the keychain under
-that file's path (base/vault.py). A secret never goes back to the menu: it shows only whether one is set. There is the
-one place a provider's settings live: the menu, kalino login and kalino start all read and write it, and a run
-started without a model uses the one in use there.
+model_providers are defined (name, base_url, env_key, and a model and prices if they like). What the user gives is kept
+in PROVIDERS_FILE, a secret in the keychain under that file's path (base/vault.py). There is the one place a provider's
+settings live: the menu (menu.py), kalino login and kalino start all read and write it, and a run started without a
+model uses the one in use there.
 """
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
-import threading
-import time
-import traceback
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from .base import locks
+from .base.hosts import here
 from .base.lang import tr
-from .base.lexicon import NO_MODEL_LINE, sign_in_failed_line, unpriced_line
+from .base.lexicon import unpriced_line
 from .base.places import CONFIG, DATA, read_private, write_private
 from .base.vault import forget_secret, read_secret, write_secret
-from .base.protocol import Decision, Plan
-from .models import chatgpt
+from .models import api, chatgpt, claude
 from .models.chat import APIS, ChatClient
-from .models.server import local_models, qwen_form, ranked
-from .models.spend import Ledger, Prices, cap_of, priced, priced_like
+from .models.server import qwen_form
+from .models.spend import Ledger, Prices, cap_of, priced, priced_like, prices_from
+from .planner.brief import ModelPlanner
 
 PROVIDERS_FILE = CONFIG / "providers.json"
 DEFAULT_CAP = "5"                  # US dollars a paid API may spend until the user sets another cap
@@ -92,21 +89,19 @@ PROVIDERS = {
     "server": Provider("Your own server", "Self-hosted",
                     (Field("url", "Address"), Field("key", "Key", secret=True, optional=True), MODEL)),
 }
-LISTED = ("chatgpt", "openai")      # providers whose models the menu lists to pick from
 PAID = ("claude", *APIS)           # the built-in providers whose calls cost money, counted against the user's cap
+OFFICIAL = {"claude": claude.URL, **{kind: url for kind, (url, _) in APIS.items()}}      # where each of those is
+ELSEWHERE = {"claude": "ANTHROPIC_BASE_URL", "openai": "OPENAI_BASE_URL"}   # the variable its makers' own tools read
+#                                                                             another address from
+ASKED_WITHIN = 10.0                # seconds an API may take to list its models
+SAID_AT_MOST = 200                 # characters of its own words on why it does not (some answer with a whole page)
+KEY_REFUSED = (400, 401, 403)      # what it answers a key it does not take (Gemini: 400), asked for nothing but that
 
 # ---------------------------------------------------------------------------------------------- APIs the user defines
 
 DEFINED = "providers"              # the settings file's section where the user defines APIs of their own
 OTHER = "Other APIs"               # their group
 RESERVED = {"use", DEFINED}        # names in the settings file that are no provider's
-
-
-def _price(value) -> float:
-    p = float(value)
-    if not math.isfinite(p) or p < 0:
-        raise ValueError(value)
-    return p
 
 
 def _defined(name: str, d) -> Provider | str:
@@ -125,9 +120,8 @@ def _defined(name: str, d) -> Provider | str:
     prices = None
     if "prices" in d:
         try:
-            p = d["prices"]
-            prices = Prices(_price(p["input"]), _price(p["output"]), 0.0, _price(p.get("cache_read", p["input"])))
-        except (TypeError, KeyError, ValueError):
+            prices = prices_from(d["prices"])
+        except ValueError:
             return tr("its prices are US dollars per million tokens: input, output, and cache_read if it has one")
     model = str(d.get("model", "")).strip()
     return Provider(str(d.get("name") or name).strip(), OTHER,
@@ -186,16 +180,52 @@ def api_names(store: Path = PROVIDERS_FILE) -> list[str]:
 
 
 def api_url(kind: str, cfg: dict, store: Path = PROVIDERS_FILE) -> str:
-    """Where an OpenAI-style API is reached: a gateway kept for it (its url), the base_url of one the user defined,
-    OpenAI's from OPENAI_BASE_URL (as OpenAI's own tools read it), else the API's own address."""
+    """Where an API is reached: a gateway kept for it (its url), the base_url of one the user defined, the address its
+    makers' own tools would read from the environment (ELSEWHERE), else its own."""
     b = catalog(store).get(kind)
-    if cfg.get("url"):
-        return cfg["url"]
-    if b and b.url:
-        return b.url
-    if kind == "openai" and os.environ.get("OPENAI_BASE_URL", "").strip():
-        return os.environ["OPENAI_BASE_URL"].strip()
-    return APIS[kind][0]
+    return (cfg.get("url") or (b.url if b else "") or os.environ.get(ELSEWHERE.get(kind, ""), "").strip()
+            or OFFICIAL[kind])
+
+
+def goes_to(kind: str, cfg: dict, store: Path = PROVIDERS_FILE) -> str:
+    """Where all that a model is asked with goes (the words, the screenshots), as the user is told: the provider's name
+    when that is its own address, else the host too, a server on this computer told from one that is not, and plain
+    http to another computer for what it is."""
+    if kind == "chatgpt":
+        return tr("OpenAI (your ChatGPT plan)")
+    url = cfg.get("url", "") if kind == "server" else api_url(kind, cfg, store)
+    title, at = tr(catalog(store)[kind].title), urlsplit(url)
+    if url == OFFICIAL.get(kind):
+        return title
+    host = (at.hostname or url) + (f":{at.port}" if at.port else "")
+    local = here(at.hostname or "")
+    where = (tr("{host} on this computer", host=host) if local else
+             host if kind == "server" or title == at.hostname else
+             tr("{host}, the address set for {provider}", host=host, provider=title) if kind in OFFICIAL else
+             f"{title} ({host})")
+    return where if local or at.scheme != "http" else tr("{where} (over http, not encrypted)", where=where)
+
+
+class Listed(NamedTuple):
+    """What an API says when it is asked for its models with a key, which costs nothing: the models; else why there are
+    none, and whether that was the key."""
+    models: list[str]
+    why: str = ""
+    refused: bool = False
+
+
+def listed(kind: str, cfg: dict, store: Path = PROVIDERS_FILE) -> Listed:
+    """An API asked for its models with these settings. What goes wrong is told without the key in it."""
+    key, url = cfg.get("key", ""), api_url(kind, cfg, store).rstrip("/")
+    try:
+        if kind == "claude":                 # Anthropic's own list, asked for its own way
+            got = api.get(url + "/v1/models", {"x-api-key": key, "anthropic-version": claude.VERSION}, ASKED_WITHIN)
+            return Listed([str(m["id"]) for m in got.get("data") or [] if m.get("id")])
+        return Listed(ChatClient("", key, url, timeout=ASKED_WITHIN).models())
+    except Exception as e:                   # turned down, no network, or an answer that is no list
+        said = f"{e.status} {e.message}".strip() if isinstance(e, api.APIError) else str(getattr(e, "reason", "") or e)
+        why = (said.replace(key, "…") if key else said)[:SAID_AT_MOST]
+        return Listed([], why or type(e).__name__, isinstance(e, api.APIError) and e.status in KEY_REFUSED)
 
 
 def provider_of(model: str) -> tuple[str, str]:
@@ -288,11 +318,17 @@ def keep(kind: str, values: dict, use: bool = False, store: Path = PROVIDERS_FIL
     return _joined(s, keys)
 
 
-def log_out(store: Path = PROVIDERS_FILE, plan_store: Path = chatgpt.STORE) -> list[str]:
+class LoggedOut(NamedTuple):
+    """What a log-out could not do: the environment variables that still give a key, which only the user can unset, and
+    why a secret is still kept, if one is."""
+    env: list[str]
+    left: str
+
+
+def log_out(store: Path = PROVIDERS_FILE, plan_store: Path = chatgpt.STORE) -> LoggedOut:
     """Logged out, as codex logout is: no provider in use, the ChatGPT sign-in and every key kept gone (from the
     keychain, the file where none took them, and the settings file where an older version left one); models,
-    caps and addresses stay. The next start asks which model. The environment variables that still give a key, which
-    only the user can unset."""
+    caps and addresses stay. The next start asks which model."""
     s, cat = settings(store), catalog(store)
     for kind, cfg in s.items():
         if kind in cat and isinstance(cfg, dict):
@@ -301,9 +337,12 @@ def log_out(store: Path = PROVIDERS_FILE, plan_store: Path = chatgpt.STORE) -> l
     s.pop("use", None)
     if store.exists():
         write_private(store, s)
-    forget_secret(plan_store)
-    forget_secret(keys_of(store))
-    return [b.env for kind, b in cat.items() if b.env and env_key(kind, store)]
+    plan_store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # The lock chatgpt.Session.refresh holds: a Kalino renewing its access token would write the sign-in back after it.
+    with open(plan_store.with_name(plan_store.name + ".lock"), "w") as lock:
+        locks.hold(lock)
+        left = [forget_secret(plan_store), forget_secret(keys_of(store))]
+    return LoggedOut([b.env for kind, b in cat.items() if b.env and env_key(kind, store)], next(filter(None, left), ""))
 
 
 def keep_in_use(kind: str, cfg: dict, store: Path = PROVIDERS_FILE) -> dict:
@@ -328,10 +367,13 @@ def ledger(kind: str, cap: float = 0.0, store: Path = PROVIDERS_FILE) -> Ledger:
 
 
 def wrong(kind: str, field: str, value: str) -> str:
-    """What is wrong with a value for one of a provider's fields, in words; empty when nothing is. A spending cap that
-    is no sum in US dollars, or a paid API's model with no prices here (its calls could not be kept under the cap)."""
+    """What is wrong with a value for one of a provider's fields, in words; empty when nothing is. A key with a space, a
+    line break or a letter no key has in it, a spending cap that is no sum in US dollars, or a paid API's model with no
+    prices here (its calls could not be kept under the cap)."""
     if not value:
         return ""
+    if field == "key" and not re.fullmatch(r"[!-~]+", value):
+        return tr("That key has a space, a line break or the like in it. Copy it again.")
     if field == "cap":
         try:
             cap_of(value)
@@ -361,6 +403,20 @@ def in_use(store: Path = PROVIDERS_FILE, plan_store: Path = chatgpt.STORE) -> tu
     return None if gaps(kind, cfg, plan_store, store) else (kind, cfg)
 
 
+def runs_on(kind: str, cfg: dict, store: Path = PROVIDERS_FILE) -> str:
+    """The model a planner on provider `kind` runs on, as its system prompt names it after "based on": the model, and the
+    provider it comes from by its title ("deepseek-flash from DeepSeek"), or the plan it comes through ("gpt-6.3-astra
+    through the ChatGPT plan"); a server's model by the name it goes by there. "" when no model is named. The settings
+    file is read only for an API the user defined there."""
+    model = "" if cfg.get("model") is None else str(cfg["model"])
+    if not model or kind == "server":
+        return model
+    b = PROVIDERS.get(kind) or catalog(store).get(kind)
+    if b is None or not b.title:
+        return model
+    return f"{model} through the {b.title}" if kind == "chatgpt" else f"{model} from {b.title}"
+
+
 def name(kind: str, cfg: dict, store: Path = PROVIDERS_FILE) -> str:
     """The model in use as the menu's first line names it."""
     model = cfg.get("model", "")
@@ -370,274 +426,3 @@ def name(kind: str, cfg: dict, store: Path = PROVIDERS_FILE) -> str:
     if kind == "chatgpt":
         return f"ChatGPT {model}".strip()
     return f"{catalog(store)[kind].title} {model}".strip()
-
-
-@dataclass
-class NoModel:
-    """The planner while no model is picked (kalino start on a Mac with none set up yet): each request is answered
-    with where to pick one; the one the user picks in the menu takes over."""
-    calls: list = field(default_factory=list)
-    warmups: int = 0
-    resalted: int = 0
-
-    def __call__(self, req: Plan) -> Decision:
-        return Decision("say", text=NO_MODEL_LINE)
-
-
-class Providers:
-    """The settings, the menu's inbox and the switch. `make(kind, settings)` makes a planner; `use(planner, name)`
-    hands it to the run. The run's own provider (from its command line) is `first`: its settings count for this run,
-    over the kept ones, and are not kept."""
-
-    def __init__(self, desk, make: Callable[[str, dict], object], use: Callable[[object, str], None],
-                 first: tuple[str, dict], store: Path = PROVIDERS_FILE, plan_store: Path = chatgpt.STORE,
-                 say: Callable[[str], None] = print):
-        self.desk, self.make, self.use, self.say = desk, make, use, say
-        self.store, self.plan_store = store, plan_store
-        self.settings: dict = all_settings(store)
-        kind, cfg = first                # kind "": none picked yet (NoModel plans meanwhile)
-        self.given = {kind: {k: str(v) for k, v in cfg.items() if v not in ("", None)}} if kind else {}
-        self.settings["use"] = kind
-        self.choices: dict[str, list[str]] = {}
-        self.email = ""
-        self.signin: chatgpt.SignIn | None = None
-        self.note = ""
-        self.tone = ""                   # the note's, one of protocol.TONES or none
-        self.over = False
-
-    # ------------------------------------------------------------------ the settings
-
-    def catalog(self) -> dict[str, Provider]:
-        return catalog(self.store)
-
-    def config(self, kind: str) -> dict:
-        """A provider's settings for this run: this run's own, over the kept ones (layered)."""
-        return {**layered(kind, self.settings.get(kind, {}), self.store), **self.given.get(kind, {})}
-
-    def value(self, kind: str, field: str) -> str:
-        return self.config(kind).get(field, "")
-
-    def missing(self, kind: str) -> list[str]:
-        return gaps(kind, self.config(kind), self.plan_store, self.store)
-
-    def status(self) -> dict:
-        """The menu as it should look: the model in use, the last word on what happened, and every provider by
-        group with its fields (a secret as whether it is set)."""
-        use, cat = self.settings["use"], self.catalog()
-        groups = []
-        for g in GROUPS:
-            listed = []
-            for kind, b in cat.items():
-                if b.group != g:
-                    continue
-                fields = []
-                for f in b.fields:
-                    d = {"name": f.name, "title": tr(f.title), "missing": f.name in self.missing(kind)}
-                    if f.secret:
-                        d.update(secret=True, set=bool(self.value(kind, f.name)))
-                    else:
-                        d["value"] = self.value(kind, f.name)
-                        if f.name == "model" and self.choices.get(kind):
-                            d["choices"] = self.choices[kind]
-                    fields.append(d)
-                gaps = self.missing(kind)
-                detail = (tr("Signed in as {email}", email=self.email) if kind == "chatgpt" and self.email else
-                          tr("Not signed in") if "login" in gaps else self._needs(kind, gaps) if gaps else
-                          self._spent(kind) if capped(kind, self.store) else "")
-                listed.append({"id": kind, "title": tr(b.title), "detail": detail, "ready": not gaps, "needs": gaps,
-                               **({"login": tr(b.login)} if b.login else {}), "fields": fields})
-            groups.append({"title": tr(g), "providers": listed})
-        said = name(use, self.config(use), self.store) if use in cat else tr("none yet, pick one below")
-        account = {"signed_in": signed_in(self.plan_store), "email": self.email, "waiting": self.signin is not None}
-        return {"use": use, "name": said, "note": self.note, "tone": self.tone, "account": account,
-                "models": self._models(use), "groups": groups}
-
-    def _models(self, use: str) -> list[dict]:
-        """What the menu offers to pick a model from: the models of the provider in use (its list, or the one it is
-        set to), then those of each provider with a list (the ChatGPT plan once signed in), then the one each other
-        provider with all it needs is set to (an API with its key), the one in use ticked."""
-        out, cat = [], self.catalog()
-        for kind in dict.fromkeys([use, *LISTED, *cat]):
-            if kind not in cat:
-                continue
-            now = self.value(kind, "model")
-            names = self.choices.get(kind) or ([now] if now and (kind == use or not self.missing(kind)) else [])
-            out += [{"provider": kind, "title": tr(cat[kind].title), "model": m, "on": kind == use and m == now}
-                    for m in names]
-        return out
-
-    def _spent(self, kind: str) -> str:
-        """What a paid provider has spent so far against its cap, for the menu; empty before its first call."""
-        if not ledger(kind, store=self.store).path.exists():
-            return ""
-        return tr("spent ${spent} of ${cap}", spent=f"{ledger(kind, store=self.store).spent():.2f}",
-                  cap=f"{cap_of(self.value(kind, 'cap') or 0):.2f}")
-
-    def _needs(self, kind: str, gaps: list[str]) -> str:
-        """What a provider still needs, named for the menu."""
-        titles = [tr(next(f.title for f in self.catalog()[kind].fields if f.name == m)) for m in gaps if m != "login"]
-        return tr("still to fill in: {fields}", fields=tr(", ").join(titles))
-
-    # ------------------------------------------------------------------ the inbox
-
-    def start(self) -> None:
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def stop(self) -> None:
-        self.over = True
-
-    def _post(self, note: str | None = None, tone: str = "") -> None:
-        if note is not None:
-            self.note, self.tone = note, tone if note else ""
-            if note:
-                self.say(note)
-                chat = getattr(self.desk, "chat", None)
-                if callable(chat):
-                    chat("note", note, tone=tone)
-        try:
-            self.desk.providers(self.status())
-        except Exception as ex:          # the menu misses one update; the next one carries all of it
-            self.say(f"the menu missed an update: {type(ex).__name__}: {ex}")
-
-    def _run(self) -> None:
-        try:
-            got = self.desk.inbox(-1)
-        except Exception as ex:
-            self.say(f"cannot read the menu: {type(ex).__name__}: {ex}")
-            return
-        if got is None:                  # an agent without a menu to read
-            return
-        seq = got[0]
-        self._list_plan()
-        if self.value("server", "url"):  # its models, to pick from in the menu
-            self._list("server")
-        self._post()
-        while not self.over:
-            try:
-                got = self.desk.inbox(seq)
-            except Exception:
-                time.sleep(1.0)          # the agent went away for a moment (a restart): read on
-                continue
-            if got is None:
-                return
-            seq, events = got
-            for e in events:
-                try:
-                    self.handle(e)
-                except Exception as ex:
-                    self.say(traceback.format_exc())
-                    self._post(tr("Something went wrong: {error}", error=f"{type(ex).__name__}: {ex}"), "error")
-
-    def handle(self, e: dict) -> None:
-        kind = e.get("provider", "")
-        what = e.get("kind")
-        if what == "signin":
-            self._signed(e.get("query") or {})
-            return
-        if kind not in self.catalog():
-            return
-        if what == "login":
-            self._login()
-        elif what in ("set", "use"):
-            refused = self._set(kind, e.get("set") or {})
-            if refused:
-                self._post(refused, "error")
-            elif what == "use" or kind == self.settings["use"] or e.get("use"):
-                self._use(kind)
-            else:
-                self._post("")
-
-    def _set(self, kind: str, values: dict) -> str:
-        """Keep what the user typed; what was refused, in words (empty when nothing was)."""
-        names = {f.name for f in self.catalog()[kind].fields}
-        given = {k: str(v).strip() for k, v in values.items() if k in names}
-        refused = next((w for k, v in given.items() if (w := wrong(kind, k, v))), "")
-        if refused:
-            return refused
-        if not given:
-            return ""
-        for k in given:                  # what the user types now counts over what the run was started with
-            self.given.get(kind, {}).pop(k, None)
-        self.settings = {**keep(kind, given, store=self.store, say=self.say), "use": self.settings["use"]}
-        listed = kind in LISTED or kind in defined(self.store)[0]
-        if (listed and "key" in given) or (kind == "server" and given.keys() & {"url", "key"}):
-            self._list(kind)        # the models it serves, now that it can be asked
-        return ""
-
-    def _use(self, kind: str, signed: str = "") -> None:
-        """Hand the run a planner on `kind`; `signed`, the account just signed in as, goes in the same note."""
-        gaps = self.missing(kind)
-        if gaps:
-            title = tr(self.catalog()[kind].title)
-            self._post(tr("{provider} is not signed in", provider=title) if "login" in gaps else
-                       tr("{provider}: {needs}", provider=title, needs=self._needs(kind, gaps)), "error")
-            return
-        planner = self.make(kind, self.config(kind))
-        self.settings = keep(kind, {}, use=True, store=self.store, say=self.say)
-        said = name(kind, self.config(kind), self.store)
-        self.use(planner, said)
-        self._post(tr("Signed in as {email}. The model is now {name}; Pick a model in the menu changes it",
-                      email=signed, name=said) if signed else
-                   tr("The model is now {name}, from the next request on", name=said), "ok")
-
-    # ------------------------------------------------------------------ signing in
-
-    def _login(self) -> None:
-        self.signin = chatgpt.SignIn(self.plan_store)
-        try:
-            self.desk.sign_in(self.signin.url, self.signin.port, self.signin.path)
-        except Exception as ex:          # the agent could not listen for the answer, or open the page
-            self.signin = None
-            why = str(ex)
-            self._post(sign_in_failed_line(f"{why}; {chatgpt.PORT_HELD}" if "in use" in why else why), "error")
-            return
-        self._post(tr("Sign in to ChatGPT in the browser, allow it, then come back here"), "wait")
-
-    def _signed(self, query: dict) -> None:
-        s, self.signin = self.signin, None
-        if s is None:
-            return
-        try:
-            g = s.finish(query)
-        except chatgpt.SignInError as ex:
-            self._post(sign_in_failed_line(ex), "error")
-            return
-        if chatgpt.PLAN_SCOPE not in g.get("scopes", []):
-            self._post(tr("This sign-in did not allow this app to use the ChatGPT plan (it takes Plus or Pro, and "
-                          "agreeing on the consent page)"), "error")
-            return
-        self._list_plan()
-        listed = self.choices.get("chatgpt", [])
-        if not self.value("chatgpt", "model") and listed:      # the plan's first, as its catalog orders them
-            self.settings = {**keep("chatgpt", {"model": listed[0]}, store=self.store, say=self.say),
-                             "use": self.settings["use"]}
-        if self.value("chatgpt", "model"):
-            self._use("chatgpt", signed=self.email or tr("your ChatGPT account"))
-        else:
-            self._post(tr("Signed in as {email}, but the plan lists no model to use", email=self.email), "error")
-
-    def _list_plan(self) -> None:
-        """The signed-in plan's account and models, for the menu."""
-        if not signed_in(self.plan_store):
-            return
-        self.email = read_secret(self.plan_store).get("email", "")
-        try:
-            self.choices["chatgpt"] = chatgpt.ChatGPTClient("", chatgpt.Session(self.plan_store)).models()
-        except Exception as ex:
-            self.say(f"the plan's models were not listed: {type(ex).__name__}: {ex}")
-
-    def _list(self, kind: str) -> None:
-        """The models an API serves with the user's key, for the menu: of a built-in one, those Kalino has prices
-        for (the ones whose spending can be capped); of the user's own server, all of them, the best first."""
-        if kind == "server":             # the model is the server's to say: one it serves, its best unless picked
-            found = local_models((self.value(kind, "url"),), timeout=5.0, key=self.value(kind, "key"))
-            self.choices[kind] = ranked([m for _, m, _ in found])
-            if self.choices[kind] and self.value(kind, "model") not in self.choices[kind]:
-                self.settings = {**keep(kind, {"model": self.choices[kind][0]}, store=self.store, say=self.say),
-                                 "use": self.settings["use"]}
-            return
-        try:
-            served = ChatClient("", self.value(kind, "key"), api_url(kind, self.config(kind), self.store)).models()
-            self.choices[kind] = [m for m in served if priced(m)] if kind in PAID else served
-        except Exception as ex:
-            self.say(f"{self.catalog()[kind].title}'s models were not listed: {type(ex).__name__}: {ex}")

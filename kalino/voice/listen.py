@@ -16,60 +16,108 @@ closes the turn about 0.2 s later at the median.
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import numpy as np
 import onnxruntime as ort
-from huggingface_hub import hf_hub_download, try_to_load_from_cache
+from huggingface_hub import constants, hf_hub_download, try_to_load_from_cache
+from huggingface_hub.errors import LocalEntryNotFoundError
+from huggingface_hub.utils import tqdm
 
 from ..base.places import DATA, read_private, write_private
-from .endpoint import HOLD, SR, THETA, Endpointer
+from .endpoint import HOLD, PAUSE, SR, THETA, Endpointer
+from .hearing import UNREACHED
 
-# repo, revision, file, sha256
-SILERO = ("istupakov/silero-vad-onnx", "4eb445749f1adca3812a6a971e870c7d344d733d", "silero_vad.onnx",
-          "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31")
-SMART_TURN = ("pipecat-ai/smart-turn-v3", "f766f81d3cfdf7737ac64aad813d91bbfd56bf93", "smart-turn-v3.2-gpu.onnx",
-              "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be")
-PAUSE = 6              # quiet windows before Smart Turn is asked (0.96 s)
+MODELS = json.loads(Path(__file__).with_name("models.json").read_text("utf-8"))   # shared with crates/voice
+
+
+class File(NamedTuple):
+    """A file of one of MODELS: where it is, how big, and its SHA-256."""
+    repo: str
+    revision: str
+    name: str
+    bytes: int
+    sha256: str
+
+
+def spec(model: str, name: str) -> File:
+    m = MODELS[model]
+    return File(m["repo"], m["revision"], name, **m["files"][name])
+
+
+SILERO = spec("silero", "silero_vad.onnx")
+SMART_TURN = spec("smart_turn", "smart-turn-v3.2-gpu.onnx")
 VAD_STEP = 512         # Silero's step at 16 kHz
 CONTEXT = 64           # samples of the previous step it sees again
 SECONDS = 8            # Smart Turn hears the last 8 s
 N_FFT, HOP, MELS = 400, 160, 80
-
-
-def cached(spec: tuple[str, str, str, str]) -> bool:
-    """Whether a model file is in the Hugging Face cache already (fetch then reads no network)."""
-    repo, revision, name, _ = spec
-    return isinstance(try_to_load_from_cache(repo, name, revision=revision), str)
-
-
 CHECKED = DATA / "checked.json"         # model files whose SHA-256 was checked: path -> [size, mtime_ns, sha]
 
 
-def fetch(spec: tuple[str, str, str, str]) -> Path:
-    """A model file of a pinned revision, from the Hugging Face cache (fetched into it the first time), checked by its
-    SHA-256 once: the file, its size and its time are kept in CHECKED, so the 940 MB of the recognizer are not read
-    again at every start; a file changed since (another size or time) is checked again."""
-    repo, revision, name, sha = spec
-    path = Path(hf_hub_download(repo, name, revision=revision))
+def cached(file: File) -> bool:
+    """Whether a model file is in the Hugging Face cache already (fetch then reads no network)."""
+    return isinstance(try_to_load_from_cache(file.repo, file.name, revision=file.revision), str)
+
+
+def _told(came: Callable[[int], None]) -> type:
+    """huggingface_hub's progress bar for one file, shown nowhere: `came` hears how many bytes there are so far."""
+    class Bar(tqdm):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **{**kwargs, "disable": True})
+            self.so_far = int(kwargs.get("initial") or 0)
+            came(self.so_far)
+
+        def update(self, n=1):
+            self.so_far += int(n or 0)
+            came(self.so_far)
+    return Bar
+
+
+def _amiss(path: Path, sha256: str) -> str:
+    """What is wrong with a model file, by its SHA-256; empty when nothing is. Read once: the file, its size and its
+    time are kept in CHECKED, so the recognizer's 987 MB are not read again at every start; a file changed since
+    (another size or time) is read again."""
     real = path.resolve()
     st = real.stat()
-    mark = [st.st_size, st.st_mtime_ns, sha]
+    mark = [st.st_size, st.st_mtime_ns, sha256]
     try:
         seen = read_private(CHECKED)
     except (OSError, ValueError):            # unreadable: everything is checked again
         seen = {}
     if seen.get(str(real)) == mark:
-        return path
+        return ""
     got = hashlib.sha256(real.read_bytes()).hexdigest()
-    if got != sha:
-        raise RuntimeError(f"{repo}/{name}@{revision[:7]}: SHA-256 {got[:12]}, expected {sha[:12]}")
+    if got != sha256:
+        return f"SHA-256 {got[:12]}, expected {sha256[:12]}"
     try:
         write_private(CHECKED, {**seen, str(real): mark})
     except OSError:                          # not kept: checked again next time
         pass
-    return path
+    return ""
+
+
+def fetch(file: File, came: Callable[[int], None] = lambda n: None) -> Path:
+    """A model file of a pinned revision from the Hugging Face cache, fetched into it when it is not there (`came` hears
+    how much has come), and checked by its SHA-256. One that is not what it should be goes, and is fetched once more:
+    left there, it would stop every start after this one."""
+    for last in (False, True):
+        try:
+            path = Path(hf_hub_download(file.repo, file.name, revision=file.revision, tqdm_class=_told(came)))
+        except LocalEntryNotFoundError as e:             # what the library says when the Hub does not answer
+            raise RuntimeError(f"{UNREACHED} {urlsplit(constants.ENDPOINT).netloc} ({e.__cause__ or e})") from None
+        why = _amiss(path, file.sha256)
+        if not why:
+            return path
+        path.resolve().unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        if last:
+            raise RuntimeError(f"{file.repo}/{file.name}@{file.revision[:7]}: {why}")
+    raise AssertionError("unreachable")
 
 
 def _session(path: Path) -> ort.InferenceSession:

@@ -1,5 +1,5 @@
 """The parts of a screenshot that changed since the screen the model was last shown, on the grid the model reads
-pictures in, each cut out as a picture of its own (the planner's delta frames, see providers/vlm.py).
+pictures in, each cut out as a picture of its own (the planner's delta frames, see planner/vlm.py).
 
 Qwen's vision encoder turns each 32x32 square of a picture into one token, so a whole 1920x1080 screenshot costs
 about 2040 tokens of prefill at every step, though an action usually changes a small part of the screen. A delta
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import io
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +35,23 @@ def data_url(obs) -> str:
     path = Path(obs.image)
     kind = "jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "png"
     return f"data:image/{kind};base64," + base64.b64encode(path.read_bytes()).decode()
+
+
+def picture_size(data: bytes) -> tuple[int, int]:
+    """Width and height of a PNG or a JPEG, from its header."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return struct.unpack(">II", data[16:24])
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                raise ValueError("a JPEG without its frame header")
+            marker, length = data[i + 1], struct.unpack(">H", data[i + 2:i + 4])[0]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):       # a start of frame
+                h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                return w, h
+            i += 2 + length
+    raise ValueError("neither a PNG nor a JPEG")
 
 
 @dataclass(frozen=True)

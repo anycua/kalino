@@ -1,6 +1,6 @@
 """Speech recognition on this machine's CPU: Qwen3-ASR-0.6B (Apache-2.0) as sherpa-onnx exports it, run through ONNX
-Runtime, behind a gateway that speaks QVoice's protocol, so `kalino live --qvoice ws://127.0.0.1:8895/ws` hears
-with it. The weights come from Hugging Face at a pinned revision into its usual cache and are checked by SHA-256.
+Runtime. The weights come from Hugging Face at a pinned revision into its usual cache and are checked by SHA-256.
+kalino.voice.gateway answers QVoice's protocol with it.
 
 An utterance is decoded again whenever STEP seconds of new audio have come and the last decode is done; each decode
 gives a partial, and the one after the speaker has finished gives the final. Three things keep a decode cheap:
@@ -13,8 +13,8 @@ gives a partial, and the one after the speaker has finished gives the final. Thr
   with are kept, and greedy decoding goes on from the first one it does not. Speech that goes on mostly extends the
   transcript, so the final is mostly checked rather than generated token by token.
 The audio encoder attends within 8 s windows and the decoder reads the audio through it, so the encoder and the
-prefill of the audio tokens run again at each decode. A decode still running when the speaker finishes is
-abandoned (ONNX Runtime's terminate flag) and the final starts at once.
+prefill of the audio tokens run again at each decode. A decode still running when the words are to be heard out is
+abandoned (ONNX Runtime's terminate flag) and that starts at once.
 
 Two things keep the words steady and right:
 - Past UNFIXED seconds of audio a partial keeps the last one's tokens but its last ROLLBACK, as Qwen3-ASR's own
@@ -23,48 +23,33 @@ Two things keep the words steady and right:
   prompt, and the final is rescored with it: where a hotword's first token comes within HOT_MARGIN logits of the
   token written, the transcript with the hotword there is scored against the transcript as written, and wins by
   HOT_BONUS.
-
-    python -m kalino hear [--port 8895] [--threads 4]
-
-Protocol (QVoice's): the client sends {"type": "start", "context": text, "language": "Chinese"} and gets
-{"type": "ready"}; then 16 kHz mono 16-bit audio as binary messages, and {"type": "finish"} when the speaker is done.
-The gateway sends {"type": "partial", "text"} as the words come and {"type": "final", "text"} after "finish";
-{"type": "error", "message"} if something went wrong.
 """
 from __future__ import annotations
 
-import asyncio
-import json
+import math
 import re
 import threading
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-import websockets
 from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
 
 from ..base import lang
 from .endpoint import SR
-from .listen import HOP, N_FFT, cached, fetch, mel_filters, mel_frames
+from .listen import HOP, MODELS, N_FFT, fetch, mel_filters, mel_frames, spec
 
-ASR_REPO = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
-ASR_REVISION = "68818b2313fe77bd06f6a7c5068ff3ef59d02b8a"
-ASR_FILES = {
-    "conv_frontend.onnx": "d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e",
-    "encoder.int8.onnx": "60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9",
-    "decoder.int8.onnx": "4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771",
-    "tokenizer/vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
-    "tokenizer/merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
-}
+ASR = MODELS["recognizer"]
+ASR_FILES = ASR["files"]
 BINS = 128                 # mel bins
 BLOCK = 100                # log-mel frames per block of the convolutional front end (1 s)
 STEP = 0.4                 # seconds of new audio before the next partial decode
 FIRST = 0.5                # no decode before this much audio
 UNFIXED = 4.0              # past this much audio a partial keeps the last one's tokens but its last ROLLBACK
 ROLLBACK = 5
+CLOSE = 2.0                # a token that leads the next best by less than this many logits is a close call (settled)
 CONTEXT_LANGUAGE = "zh"    # the context the recognizer was measured with is written in it (QVoice's, read the same way)
 HOTWORDS = lang.called("Hotwords: ", CONTEXT_LANGUAGE)   # a context that starts so names words the speaker may say
 _COMMAS = re.escape(lang.marks("comma", "list comma"))
@@ -74,15 +59,13 @@ HOT_BONUS = 3.0            # the log-probability a transcript with a hotword put
 ECHO = 4                   # this many hotwords in a row, in the context's order, are the context recited
 HOT_LIMIT = 32             # a context names at most this many words (111 hard takes, final rescored: 94 exact with 8
                            # to 32 words, 88 with 56)
-GATEWAY_PORT = 8895
-IM_START, IM_END, EOT = 151644, 151645, 151643
-AUDIO_START, AUDIO_END, AUDIO_PAD, ASR_TEXT = 151669, 151670, 151676, 151704
-SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+"
-         r"|\s+(?!\S)|\s+")  # Qwen's pre-tokenizer
+IM_START, IM_END, EOT, AUDIO_START, AUDIO_END, AUDIO_PAD, ASR_TEXT = (
+    ASR["tokens"][k] for k in ("im_start", "im_end", "eot", "audio_start", "audio_end", "audio_pad", "asr_text"))
+SPLIT = ASR["split"]       # Qwen's pre-tokenizer
 
 
 class Cancelled(Exception):
-    """A decode was abandoned because the speaker finished while it ran."""
+    """A decode nobody waits for any more (Spoken.cancel)."""
 
 
 def context(words: Iterable[str]) -> str:
@@ -96,6 +79,23 @@ def hotwords(context: str) -> list[str]:
     if not context.startswith(HOTWORDS):
         return []
     return [w.strip() for w in re.split(rf"[{_COMMAS}]", context[len(HOTWORDS):]) if w.strip()]
+
+
+def settled(draft: list[int], rows: list[np.ndarray], kept: int,
+            again: Callable[[int], np.ndarray] | None = None) -> int:
+    """How many of the draft's tokens the model writes again; the first `kept` are taken as read, and rows[k] scores
+    token k. The 8-bit model puts each batch's activations on one scale, so a token checked in a batch is scored more
+    coarsely than one written alone, and a wrong one can pass by a hair. With `again` (the final), a row that says no,
+    or says yes in a close call, is asked for anew by itself, and that decides (600 takes: 534 exact and 0.86%
+    character errors, from 528 and 0.93%, for 0.08 s more)."""
+    while True:
+        if again and kept:
+            best, next_best = np.partition(rows[kept], -2)[-1:-3:-1]
+            if best - next_best < CLOSE or kept < len(draft) and int(np.argmax(rows[kept])) != draft[kept]:
+                rows[kept] = again(kept)
+        if kept == len(draft) or int(np.argmax(rows[kept])) != draft[kept]:
+            return kept
+        kept += 1
 
 
 def recited(text: str, words: list[str]) -> list[tuple[int, int]]:
@@ -181,14 +181,9 @@ def final_blocks(samples: int) -> int:
     return 0 if samples < last else (samples - last) // (BLOCK * HOP) + 1
 
 
-def downloaded() -> bool:
-    """Whether the model's files are on this machine already (download() fetches nothing then)."""
-    return all(cached((ASR_REPO, ASR_REVISION, name, sha)) for name, sha in ASR_FILES.items())
-
-
 def download() -> dict[str, Path]:
     """The model's files, fetched once into the Hugging Face cache (the pinned revision, each checked by SHA-256)."""
-    return {name: fetch((ASR_REPO, ASR_REVISION, name, sha)) for name, sha in ASR_FILES.items()}
+    return {name: fetch(spec("recognizer", name)) for name in ASR_FILES}
 
 
 class Qwen3ASR:
@@ -310,7 +305,8 @@ class Spoken:
         self.decoded = 0                          # samples the last decode began with
         self.words = hotwords(context)
         self.hot = model.spellings(self.words)
-        self._ro = ort.RunOptions()
+        self.voided = 0.0                         # decodes up to this number are not wanted any more (cancel)
+        self.running: tuple[float, ort.RunOptions] | None = None
 
     def add(self, pcm: bytes) -> None:
         with self.lock:
@@ -325,8 +321,12 @@ class Spoken:
         n = self.samples()
         return n >= FIRST * SR and n - self.decoded >= STEP * SR
 
-    def cancel(self) -> None:
-        self._ro.terminate = True
+    def cancel(self, n: float) -> None:
+        """End decode number `n`, running or yet to begin: it raises Cancelled. The ones after it go on."""
+        with self.lock:
+            self.voided = max(self.voided, n)
+            if self.running and self.running[0] <= n:
+                self.running[1].terminate = True
 
     def _audio(self, x: np.ndarray, ro: ort.RunOptions) -> np.ndarray:
         """The encoder's output for audio x, (1, tokens, 1024)."""
@@ -361,13 +361,15 @@ class Spoken:
         return m.encoder.run(["audio_features"], {"input_features": tokens, "feature_attention_mask": mask},
                              run_options=ro)[0]
 
-    def decode(self, final: bool = False) -> str:
-        """Decode the audio so far; the text. Raises Cancelled if `cancel` was called while a partial decode ran."""
-        m = self.model
-        ro = ort.RunOptions() if final else self._ro
-        if final:
-            self._ro.terminate = True             # a partial still running stops
+    def decode(self, final: bool = False, n: float = math.inf) -> str:
+        """Decode the audio so far, as the final reads it when `final`; the text. `n`, its number among this
+        utterance's decodes, counted up from 1 (cancel); without one nobody cancels it. One at a time: the one before
+        has ended."""
+        m, ro = self.model, ort.RunOptions()
         with self.lock:
+            if self.voided >= n:
+                raise Cancelled()
+            self.running = n, ro
             pcm = bytes(self.pcm)
         x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         self.decoded = len(x)
@@ -382,11 +384,12 @@ class Spoken:
             self._room(at + max(len(self.draft), most) + 8, start)
             draft = self.draft[:most]
             fixed = 0 if final or len(x) < UNFIXED * SR else m.whole(draft, len(draft) - ROLLBACK)
-            logits = m.run(ids + draft, audio, self.kv, start, ro)
-            rows = list(logits[len(ids) - 1:])     # rows[k] scores the transcript's token k
-            kept = fixed
-            while kept < len(draft) and int(np.argmax(rows[kept])) == draft[kept]:
-                kept += 1
+            # the draft goes in a batch of its own: beside the audio's its scores are coarser still (settled)
+            rows = [m.run(ids, audio, self.kv, start, ro)[-1]]           # rows[k] scores the transcript's token k
+            if draft:
+                rows += list(m.run(draft, m.nothing, self.kv, at, ro))
+            kept = settled(draft, rows, fixed, (lambda k: m.run([draft[k - 1]], m.nothing, self.kv, at + k - 1, ro)[-1])
+                           if final else None)
             out, rows = draft[:kept], rows[:kept + 1]
             nxt = int(np.argmax(rows[-1]))
             while nxt not in (IM_END, EOT) and len(out) < most and not recited(m.text(out), self.words):
@@ -461,63 +464,3 @@ class Spoken:
             for new, old in zip(grown, self.kv):
                 new[:, :keep] = old[:, :keep]
             self.kv = grown
-
-
-async def _session(ws, model: Qwen3ASR) -> None:
-    start = json.loads(await ws.recv())
-    if start.get("type") != "start":
-        await ws.send(json.dumps({"type": "error", "message": f"expected start, got {start.get('type')}"}))
-        return
-    utt = await asyncio.to_thread(Spoken, model, start.get("context", ""), start.get("language", "Chinese"))
-    await ws.send(json.dumps({"type": "ready"}))
-    shown = ""
-    busy: asyncio.Task | None = None
-
-    async def partial() -> None:
-        nonlocal shown
-        try:
-            text = await asyncio.to_thread(utt.decode)
-        except Cancelled:
-            return
-        if text and text != shown:
-            shown = text
-            await ws.send(json.dumps({"type": "partial", "text": text}, ensure_ascii=False))
-
-    async for msg in ws:
-        if isinstance(msg, bytes):
-            utt.add(msg)
-            if (busy is None or busy.done()) and utt.due():
-                busy = asyncio.create_task(partial())
-            continue
-        if json.loads(msg).get("type") == "finish":
-            if busy is not None and not busy.done():
-                utt.cancel()
-                await busy
-            text = await asyncio.to_thread(utt.decode, True)
-            await ws.send(json.dumps({"type": "final", "text": text}, ensure_ascii=False))
-            return
-
-
-async def _serve(host: str, port: int, model: Qwen3ASR, ready: asyncio.Event | None) -> None:
-    async def handler(ws) -> None:
-        try:
-            await _session(ws, model)
-        except websockets.ConnectionClosed:
-            pass
-        except Exception as e:                # noqa: BLE001 (the client is told, the gateway goes on)
-            try:
-                await ws.send(json.dumps({"type": "error", "message": f"{type(e).__name__}: {e}"}))
-            except websockets.ConnectionClosed:
-                pass
-
-    async with websockets.serve(handler, host, port, max_size=None):
-        if ready is not None:
-            ready.set()
-        await asyncio.Future()
-
-
-def serve_gateway(host: str = "127.0.0.1", port: int = GATEWAY_PORT, threads: int = 4) -> None:
-    """Load the model and answer QVoice's protocol at ws://host:port (any path) until stopped."""
-    model = Qwen3ASR(threads)
-    print(f"Speech recognition (Qwen3-ASR-0.6B, {threads} CPU threads) on ws://{host}:{port}/ws", flush=True)
-    asyncio.run(_serve(host, port, model, None))

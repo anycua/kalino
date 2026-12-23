@@ -1,38 +1,30 @@
 """Picking the model in a terminal, for kalino login and for kalino start with none set up yet: which kind (the
 ChatGPT plan, an API with the user's key, a model server of the user's own, or another API that speaks OpenAI's), then
-what that one needs. A key an environment variable gives is offered first, as Claude Code offers ANTHROPIC_API_KEY. What
-is picked is kept in the settings the menu bar reads too (providers.py), so the next start begins with it. Esc, or an
-empty answer, leaves: nothing is started then.
+what that one needs. A key an environment variable gives is offered first, as Claude Code offers ANTHROPIC_API_KEY, and
+the API is asked at once whether it takes a key that is given. What is picked is kept in the settings the menu reads too
+(providers.py), so the next start begins with it. Esc, or an empty answer, leaves: nothing is started then.
 """
 from __future__ import annotations
 
-import getpass
-import os
+import json
+import math
 import re
-import select
 import shutil
 import sys
+import threading
 import time
-import unicodedata
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-try:                                    # a terminal that keys can be read from one at a time (not Windows')
-    import termios
-    import tty
-except ImportError:
-    termios = tty = None
-
+from .base import places
 from .base.lang import tr
-from .base.lexicon import sign_in_failed_line
+from .base.lexicon import sign_in_failed_line, unpriced_line
 from .models import chatgpt
-from .models.chat import ChatClient
 from .models.server import DEFAULT_URLS, SERVER_NAMES, gpus, local_models, ranked, servings
-from .models.spend import priced
-from .providers import (GROUPS, OTHER, PAID, PROVIDERS, PROVIDERS_FILE, RESERVED, api_url, catalog, define,
-                        defined, env_key, kept, keep, saved, signed_in, use_of)
+from .models.spend import priced, priced_like, user_prices
+from .prompt import INDENT, ask, ask_hidden, done, note, pick, say, shell_lines, under_way
+from .providers import (GROUPS, OTHER, PAID, PROVIDERS, PROVIDERS_FILE, RESERVED, Listed, catalog, define, defined,
+                        env_key, keep, kept, listed, saved, signed_in, use_of, wrong)
 
 ABOUT = {                               # what each group is, under its name in the first question
     "ChatGPT account": "Your Plus or Pro plan, signed in with the browser",
@@ -41,208 +33,54 @@ ABOUT = {                               # what each group is, under its name in 
     OTHER: "Any other that speaks OpenAI's: its address, your key and a model",
 }
 EXAMPLES = ("http://127.0.0.1:8000/v1", "http://192.168.1.20:8000/v1")    # this machine's server, another one's
-ARROWS = {b"[A": "up", b"[B": "down", b"OA": "up", b"OB": "down"}
-KEYS = {b"\r": "enter", b"\n": "enter", b"k": "up", b"j": "down", b"q": "esc"}
-
-
-# ---------------------------------------------------------------------------------------------- the look
-
-INDENT = " "                            # every line kalino starts with, one column in, as Claude Code's are
-BOLD, DIM, ACCENT = "1", "2", "1;36"     # terminal styles: a question, what explains an option, the option at hand
-Option = str | tuple[str, str]           # an option's name, or its name and what it is (drawn dim after it)
-TURNING = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"                  # the mark of a step under way, one a tenth of a second
-
-
-def _paint(style: str, text: str) -> str:
-    """Text in a terminal style; plain where NO_COLOR is set (no-color.org) or the output is no terminal."""
-    if not text or os.environ.get("NO_COLOR") or not sys.stdout.isatty():
-        return text
-    return f"\x1b[{style}m{text}\x1b[0m"
-
-
-def _cells(c: str) -> int:
-    """The terminal columns a character takes: two for a Chinese one, none for a combining mark."""
-    return 0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
-
-
-def _cut(text: str, room: int) -> str:
-    """Text cut to fit in `room` columns, … where it was cut: one row of the terminal each, so a drawing can be drawn
-    over."""
-    if sum(map(_cells, text)) <= room:
-        return text
-    out, used = "", 0
-    for c in text:
-        if used + _cells(c) > room - 1:
-            break
-        out, used = out + c, used + _cells(c)
-    return out + "…"
-
-
-def say(text: str = "") -> None:
-    """Lines of the picking, indented as its questions are."""
-    print("\n".join(INDENT + line if line else "" for line in text.split("\n")))
-
-
-def under_way(label: str, finished: Callable[[], bool], began: float) -> None:
-    """Waits until finished(), saying meanwhile what is under way: `label…`, a turning mark and the seconds since
-    `began`, redrawn in place on a terminal; elsewhere the label once. Nothing when it is finished already."""
-    if finished():
-        return
-    if not sys.stdout.isatty():
-        print(INDENT + label + "…", flush=True)
-    turn = 0
-    while not finished():
-        if sys.stdout.isatty():
-            sys.stdout.write(f"\r\x1b[K{INDENT}{_paint(ACCENT, TURNING[turn % len(TURNING)])} {label}… "
-                             + _paint(DIM, f"{time.monotonic() - began:.0f} s"))
-            sys.stdout.flush()
-        turn += 1
-        time.sleep(0.1)
-    if sys.stdout.isatty():
-        sys.stdout.write("\r\x1b[K")
-
-
-def done(text: str, seconds: float | None = None) -> None:
-    """A step done: ✓, what it gave, and the seconds it took, dim."""
-    print(INDENT + _paint(ACCENT, "✓") + " " + text + (_paint(DIM, f" · {seconds:.1f} s") if seconds is not None else ""),
-          flush=True)
-
-
-def _about(about: str) -> None:
-    """A blank line, then what a typed answer is, dim, above its prompt."""
-    print()
-    if about:
-        say(_paint(DIM, about))
-
-
-def ask(prompt: str, about: str = "") -> str:
-    """What the user types after this short prompt, with what it is above it."""
-    _about(about)
-    return input(INDENT + _paint(BOLD, prompt)).strip()
-
-
-def ask_hidden(prompt: str, about: str = "") -> str:
-    """A secret the user types after this short prompt, not shown, with what it is above it."""
-    _about(about)
-    return getpass.getpass(INDENT + _paint(BOLD, prompt)).strip()
-
-
-def _shell_lines(command: str, room: int) -> list[str]:
-    """A long shell command as lines to copy and run: broken before its options (a quoted part kept whole), each line
-    but the last ending in a backslash."""
-    words = re.findall(r"""(?:[^\s'"]+|'[^']*'|"[^"]*")+""", command)
-    groups: list[list[str]] = []          # the program and its words, each option with its value, the words after
-    for w in words:
-        last = groups[-1] if groups else None
-        if last and not w.startswith("-") and (not last[0].startswith("-") or len(last) == 1):
-            last.append(w)
-        else:
-            groups.append([w])
-    lines = [""]
-    for g in map(" ".join, groups):
-        if lines[-1] and len(lines[-1]) + 1 + len(g) > room - 2:
-            lines.append(g)
-        else:
-            lines[-1] = f"{lines[-1]} {g}".strip()
-    return [line + " \\" for line in lines[:-1]] + lines[-1:]
-
-
-# ---------------------------------------------------------------------------------------------- picking from a list
-
-@contextmanager
-def _terminal_keys() -> Iterator[Callable[[], str]]:
-    """The keys pressed on this terminal, read one at a time by name (up, down, enter, esc, or the character), with
-    the terminal in cbreak mode meanwhile (no echo, no waiting for Enter), the cursor hidden, and as it was
-    afterwards."""
-    fd = sys.stdin.fileno()
-    was = termios.tcgetattr(fd)
-
-    def read() -> str:
-        c = os.read(fd, 1)
-        if c == b"\x1b":
-            return ARROWS.get(os.read(fd, 2), "") if select.select([fd], [], [], 0.05)[0] else "esc"
-        return KEYS.get(c, c.decode(errors="ignore"))
-
-    try:
-        tty.setcbreak(fd)
-        sys.stdout.write("\x1b[?25l")
-        yield read
-    finally:
-        sys.stdout.write("\x1b[?25h")
-        sys.stdout.flush()
-        termios.tcsetattr(fd, termios.TCSADRAIN, was)
-
-
-def _rows(title: str, options: list[Option], at: int | None, hint: str) -> list[str]:
-    """A question as drawn, as Claude Code draws its own: a blank row, the question, a blank row, each option
-    numbered on its row (the one `at` marked ❯ and in the accent colour, what it is after a dim ·), then a blank row
-    and the keys, dim. Each fits in one row."""
-    room = shutil.get_terminal_size().columns - len(INDENT) - 1
-    digits = len(str(len(options)))
-    rows = ["", INDENT + _paint(BOLD, _cut(title, room)), ""]
-    for i, o in enumerate(options):
-        name, about = (o, "") if isinstance(o, str) else o
-        line = _cut(f"{'❯' if i == at else ' '} {i + 1:>{digits}}. {name}" + (f" · {about}" if about else ""), room)
-        head, _, rest = line.partition(" · ")
-        rows.append(INDENT + (_paint(ACCENT, head) if i == at else head) + (_paint(DIM, " · " + rest) if rest else ""))
-    return rows + (["", INDENT + _paint(DIM, _cut(hint, room))] if hint else [])
-
-
-def _draw(rows: list[str], over: int) -> int:
-    """These rows, drawn over the `over` rows drawn last; how many were drawn."""
-    sys.stdout.write((f"\x1b[{over}A" if over else "") + "\r\x1b[J" + "".join(r + "\n" for r in rows))
-    sys.stdout.flush()
-    return len(rows)
-
-
-def pick(title: str, options: list[Option], at: int = 0, keys: Callable[[], str] | None = None) -> int | None:
-    """The option the user picks: ↑ ↓ (or j k) move, Enter picks, a digit picks that one, Esc (or q) leaves (None).
-    Once picked, the question folds into one line with the answer. `keys` reads the next key by name, this
-    terminal's when not given; a terminal that cannot be read a key at a time takes the option's number and Enter."""
-    if keys is None and termios is None:
-        return _typed(title, options)
-    if keys is None:
-        with _terminal_keys() as read:
-            return pick(title, options, at, read)
-    hint = tr("↑↓ to select · Enter to confirm · Esc to exit")
-    drawn = _draw(_rows(title, options, at, hint), 0)
-    while True:
-        k = keys()
-        if k in ("up", "down"):
-            at = (at + (1 if k == "down" else -1)) % len(options)
-            drawn = _draw(_rows(title, options, at, hint), drawn)
-            continue
-        chosen = (None if k == "esc" else at if k == "enter" else
-                  int(k) - 1 if k.isdigit() and 1 <= int(k) <= len(options) else -1)
-        if chosen == -1:
-            continue
-        name = "" if chosen is None else options[chosen] if isinstance(options[chosen], str) else options[chosen][0]
-        gap = "" if title and _cells(title[-1]) == 2 else " "        # a wide colon has its own space after it
-        _draw(["", INDENT + _paint(BOLD, title) + gap + _paint(ACCENT, name)] if name else [], drawn)
-        return chosen
-
-
-def _typed(title: str, options: list[Option]) -> int | None:
-    for row in _rows(title, options, None, ""):
-        print(row)
-    got = ask(tr("Enter a number: "))
-    return int(got) - 1 if got.isdigit() and 1 <= int(got) <= len(options) else None
 
 
 # ---------------------------------------------------------------------------------------------- the three kinds
 
-def ask_key(kind: str, optional: bool = False) -> str:
-    """An API's key, typed by the user without it showing; empty when none is given."""
-    return ask_hidden(tr("{provider} API key: ", provider=tr(catalog()[kind].title)),
-                      tr("Not shown as you type; kept on this machine, readable by you alone; Enter for none")
-                      if optional else tr("Not shown as you type; kept on this machine, readable by you alone"))
+def ask_key(prompt: str, optional: bool = False) -> str:
+    """A key typed or pasted by the user, not shown, and asked for again while it holds what no key does; empty when
+    none is given."""
+    kept_here = tr("Not shown as you type; kept on this machine, readable by you alone")
+    while True:
+        typed = ask_hidden(prompt, tr("{kept}; Enter for none", kept=kept_here) if optional else kept_here)
+        if not (stray := wrong("", "key", typed)):
+            return typed
+        say(stray)
+
+
+def _asked(kind: str, cfg: dict, about: str) -> Listed:
+    """An API asked for its models, that said meanwhile."""
+    got: list[Listed] = []
+    asking = threading.Thread(target=lambda: got.append(listed(kind, cfg)), daemon=True)
+    asking.start()
+    under_way(about, lambda: not asking.is_alive(), time.monotonic())
+    return got[0]
+
+
+def _takes(kind: str, key: str) -> bool:
+    """Whether to go on with this key, the API asked and its answer said: yes when it takes the key, and when it cannot
+    be asked now (then the key is kept as it is). An API the user defined may list its models for anyone, so its answer
+    says nothing of the key."""
+    title = tr(catalog()[kind].title)
+    got = _asked(kind, {**saved(kind), "key": key}, tr("Asking {provider} about the key", provider=title))
+    if got.refused:
+        say(tr("{provider} does not take this key:", provider=title))
+        note(got.why)
+    elif got.why:
+        say(tr("{provider} could not be asked about the key, so it is kept unchecked:", provider=title))
+        note(got.why)
+    elif kind in PAID:
+        done(tr("{provider} takes the key", provider=title))
+    else:
+        done(tr("{provider} answers; whether it takes the key shows at the first request", provider=title))
+    return not got.refused
 
 
 def key_for(kind: str, optional: bool = False) -> str | None:
     """The key an API is to use, asked on a terminal once it is picked: the one kept on this machine or the one its
-    environment variable gives, when the user takes it, else one the user types (kept); typed at once when there is
-    neither. None when the user leaves, or types nothing for an API that needs a key; empty for one that does
-    not (`optional`)."""
+    environment variable gives, when the user takes it, else one the user types; typed at once when there is neither.
+    One the API does not take is said, and another asked for. None when the user leaves, or types nothing for an API
+    that needs a key; empty for one that does not (`optional`)."""
     b, mine, env = catalog()[kind], kept(kind).get("key", ""), env_key(kind)
     have = [(tr("Use the key kept on this machine"), mine)] if mine else []
     have += [(tr("Use the key in {env}", env=b.env), env)] if env and env != mine else []
@@ -250,12 +88,15 @@ def key_for(kind: str, optional: bool = False) -> str | None:
         i = pick(tr("Select a {provider} API key:", provider=tr(b.title)), [name for name, _ in have] + [tr("Type another key")])
         if i is None:
             return None
-        if i < len(have):
+        if i < len(have) and _takes(kind, have[i][1]):
             return have[i][1]
-    typed = ask_key(kind, optional)
-    if not typed and not optional:
-        say(tr("Nothing given; nothing changed"))
-        return None
+    while True:
+        typed = ask_key(tr("{provider} API key: ", provider=tr(b.title)), optional)
+        if not typed and not optional:
+            say(tr("Nothing given; nothing changed"))
+            return None
+        if not typed or _takes(kind, typed):
+            break
     if typed:
         keep(kind, {"key": typed})
     return typed
@@ -264,9 +105,9 @@ def key_for(kind: str, optional: bool = False) -> str | None:
 def api(kind: str, model: str = "", ask: bool = True, again: bool = False) -> tuple[str, dict] | None:
     """An API ready to plan: its kept settings (its key, else the one its environment variable gives) with the model
     named here over them. Its key is settled with the user (key_for) when `again` (picked in kalino login) or none
-    is there, on a terminal (`ask`); off one, read from standard input when `again` (kalino login deepseek < key.txt)
-    and kept. None (and why) when the API needs a key and none is given. An API with no model yet asks which, when
-    `ask`."""
+    is there, on a terminal (`ask`); off one, read from standard input when `again` (kalino login deepseek < key.txt),
+    and kept when the API takes it. None (and why) when the API needs a key and none is given. An API with no model yet
+    asks which, when `ask`."""
     b = catalog()[kind]
     cfg = {**saved(kind), **({"model": model} if model else {})}
     needs_key = not next(f for f in b.fields if f.name == "key").optional
@@ -275,36 +116,94 @@ def api(kind: str, model: str = "", ask: bool = True, again: bool = False) -> tu
         if got is None:
             return None
         cfg["key"] = got
-    elif again and not ask and (typed := sys.stdin.readline().strip()):
+    elif again and not ask and (typed := sys.stdin.read().strip()):
+        if stray := wrong(kind, "key", typed):
+            say(stray)
+            return None
+        if not _takes(kind, typed):
+            return None
         cfg["key"] = typed
         keep(kind, {"key": typed})
     if needs_key and not cfg.get("key"):
-        print(tr("{provider} has no key yet: kalino login {kind}", provider=tr(b.title), kind=kind)
-              + (tr(", or set {env}", env=b.env) if b.env else ""))
+        say(tr("{provider} has no key yet: kalino login {kind}", provider=tr(b.title), kind=kind)
+            + (tr(", or set {env}", env=b.env) if b.env else ""))
         return None
     if not cfg.get("model") and ask:     # an API with no model of its own to start with (OpenAI, one defined)
         cfg["model"] = _listed_model(kind, cfg)
         if not cfg["model"]:
             return None
+    if ask and kind in PAID and cfg.get("model") and not priced(cfg["model"]) and not keep_prices(cfg["model"]):
+        return None
     return kind, cfg
+
+
+def _price_of(prompt: str, model: str) -> float | None:
+    """What the user types after `prompt` for one of the model's prices per million tokens: a finite number of 0 or
+    more (asked again until it is one); None when nothing is typed."""
+    while True:
+        typed = ask(prompt, tr("What {model} costs; Enter to give up", model=model))
+        if not typed:
+            return None
+        try:
+            value = float(typed.removeprefix("$"))
+        except ValueError:
+            value = math.nan
+        if math.isfinite(value) and value >= 0:
+            return value
+        say(tr("{typed} is not a price: a number of 0 or more, such as 1.25", typed=typed))
+
+
+def keep_prices(model: str) -> bool:
+    """A paid API's model Kalino has no prices for: ask the user its input and output price per million tokens, keep
+    them in the price file (the other entries there stay) and go on with the model. When the user gives up (nothing
+    typed), or the file cannot be written, the refusal is said and nothing is changed."""
+    for problem in user_prices()[1]:
+        say(problem)
+    prices = []
+    for prompt in (tr("Input price, US dollars per million tokens: "),
+                   tr("Output price, US dollars per million tokens: ")):
+        if (got := _price_of(prompt, model)) is None:
+            break
+        prices.append(got)
+    if len(prices) < 2:
+        say(unpriced_line(model, priced_like(model)))
+        return False
+    path = places.PRICES_FILE
+    try:
+        try:
+            have = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            have = {}
+        if not isinstance(have, dict):
+            raise ValueError(tr("{file} should hold an object of model names with their prices", file=path))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**have, model: {"input": prices[0], "output": prices[1]}}, indent=2) + "\n",
+                        encoding="utf-8")
+    except (OSError, ValueError) as e:      # a file that is not JSON is not overwritten
+        say(tr("Cannot keep the prices in {file}: {error}", file=path, error=e))
+        say(unpriced_line(model, priced_like(model)))
+        return False
+    say(tr("Prices of {model} kept in {file}", model=model, file=path))
+    return True
 
 
 def _listed_model(kind: str, cfg: dict) -> str:
     """One of the models an API serves with its key, the user's pick (of a built-in one, those Kalino has prices
-    for; of one the user defined, any, or the name typed when it lists none); empty when none is picked."""
+    for, or another typed, whose prices are asked next; of one the user defined, any, or the name typed when it lists none); empty when none is picked."""
     title = tr(catalog()[kind].title)
-    try:
-        names = ChatClient("", cfg.get("key", ""), api_url(kind, cfg)).models()
-    except Exception as e:               # a key it does not take, no network: said (and typed, for one defined)
-        say(tr("{provider} did not list its models: {error}", provider=title, error=f"{type(e).__name__}: {e}"))
+    names, why, _ = _asked(kind, cfg, tr("Asking {provider} which models it has", provider=title))
+    if why:                              # a key it does not take, no network: said (and typed, for one defined)
+        say(tr("{provider} did not list its models: {error}", provider=title, error=why))
         if kind in PAID:
             return ""
-        names = []
     if kind in PAID:
         names = [m for m in names if priced(m)]
         if not names:
             say(tr("{provider} lists no model Kalino has prices for", provider=title))
-            return ""
+            return model_of([])
+        other = tr("Another model, with prices you give")
+        got = model_of([*names, other])
+        return model_of([]) if got == other else got
     return model_of(names)
 
 
@@ -329,10 +228,20 @@ def model_of(names: list[str], at: int = 0) -> str:
                like=tr("; some like it: {names}", names=", ".join(like)) if like else ""))
 
 
+def _sign_in_page(said: str) -> None:
+    """What chatgpt.sign_in says of the page to sign in on, for the user: the page's address is its last line, whole on
+    a line of its own, to be copied where no browser opened."""
+    print()
+    say(tr("Sign in to ChatGPT in the browser, allow it, then come back here: this waits."))
+    note(tr("No browser opened? Open this address yourself:"))
+    print(said.rsplit("\n", 1)[-1], flush=True)
+    print()
+
+
 def plan_sign_in(store: Path = chatgpt.STORE, port: int = chatgpt.PORT, open_browser: bool = True) -> bool:
     """Sign in with a ChatGPT account in the browser; whether the sign-in lets this app use the plan (why not, said)."""
     try:
-        g = chatgpt.sign_in(store, port=port, open_browser=open_browser)
+        g = chatgpt.sign_in(store, port=port, open_browser=open_browser, say=_sign_in_page)
     except chatgpt.SignInError as e:
         say(sign_in_failed_line(e))
         return False
@@ -378,9 +287,7 @@ def served(urls: tuple[str, ...] | None = None, key: str = "") -> tuple[str, str
     return next(f for f in found if f[1] == best[0]) if found else None
 
 
-def _server_cfg(url: str, model: str, kind: str, key: str = "") -> tuple[str, dict]:
-    say(tr("Using the model server {server} at {url}, model {model}",
-           server=SERVER_NAMES.get(kind) or tr("an OpenAI-compatible server"), url=url, model=model))
+def _server_cfg(url: str, model: str, key: str = "") -> tuple[str, dict]:
     return "server", {"model": model, "url": url, **({"key": key} if key else {})}
 
 
@@ -408,9 +315,9 @@ def servers() -> list[tuple[str, str, str, list[str]]]:
 
 
 def local_server(urls: tuple[str, ...] | None = None, key: str = "") -> tuple[str, dict] | None:
-    """The model served at one of these addresses (served), said and set up as the provider; None when none."""
+    """The model served at one of these addresses (served), set up as the provider; None when none."""
     found = served(urls, key)
-    return _server_cfg(*found, key) if found else None
+    return _server_cfg(*found[:2], key) if found else None
 
 
 def following(cfg: dict) -> dict | None:
@@ -447,10 +354,10 @@ def server(kind: str = "server") -> tuple[str, dict] | None:
         got = _typed_server()
     if got is None:
         return None
-    url, by, key, models = got
+    url, _, key, models = got
     now = saved("server").get("model")
     model = models[0] if len(models) == 1 else model_of(models, models.index(now) if now in models else 0)
-    return _server_cfg(url, model, by, key) if model else None
+    return _server_cfg(url, model, key) if model else None
 
 
 def _typed_server() -> tuple[str, str, str, list[str]] | None:
@@ -462,6 +369,9 @@ def _typed_server() -> tuple[str, str, str, list[str]] | None:
             return None
         url = address(typed)
         key = ask_hidden(tr("Its key: "), tr("Only if it asks for one; not shown as you type, Enter for none"))
+        if stray := wrong("server", "key", key):
+            say(stray)
+            continue
         found = local_models((url,), timeout=5.0, key=key)
         if found:
             return url, found[0][2], key, ranked([m for _, m, _ in found])
@@ -481,17 +391,40 @@ def serve_hint() -> None:
            gpu=gpu.name, gib=f"{gpu.gib:.0f}G", shared=tr(", shared with the CPU") if gpu.shared else ""))
     room = shutil.get_terminal_size().columns - len(INDENT) - 7
     for s in ways:
-        lines = _shell_lines(s.command, room)
+        lines = shell_lines(s.command, room)
         say()
         say(tr("  {backend} ({weights}):", backend=SERVER_NAMES.get(s.backend, s.backend), weights=s.weights))
-        say("\n".join(["    " + lines[0], *("      " + line for line in lines[1:])]))
+        print("\n".join(INDENT + "    " + ("  " if i else "") + line for i, line in enumerate(lines)))   # as is, to copy
+
+
+def needs(kind: str, cfg: dict, missing: list[str]) -> str:
+    """What a provider still needs (providers.gaps), or what is wrong with it, and the command that gives it."""
+    b = catalog()[kind]
+    title = tr(b.title)
+    if "login" in missing:
+        return tr("{provider} is not signed in: kalino login chatgpt", provider=title)
+    how = (tr("kalino --server http://…/v1 --model <name>") if kind == "server" else
+           f"kalino login {kind}" + (" --cap 5" if "cap" in missing else "")
+           + (" --model <name>" if "model" in missing else ""))
+    said = [w for f in missing if (w := wrong(kind, f, str(cfg.get(f) or "")))]
+    if said:
+        return f"{said[0]} ({how})"
+    fields = tr(", ").join(tr(f.title) for f in b.fields if f.name in missing)
+    return tr("{provider} still needs: {fields}; {how}", provider=title, fields=fields, how=how)
+
+
+def for_good(kind: str, cfg: dict) -> str:
+    """The command that makes a model named on the command line the one kalino starts with: a server is given there anew,
+    any other with its model, when that is not the one kept for it."""
+    other = kind != "server" and cfg.get("model") != saved(kind).get("model")
+    return f"kalino login {kind}" + (f" --model {cfg['model']}" if other else "")
 
 
 def no_model() -> None:
     """Said when there is no model and no terminal to pick one in: the commands that give one."""
-    print(tr("No model yet: run kalino login in a terminal to pick one, or name it: kalino login deepseek (or "
-             "claude, gemini, openai) with your key, kalino login chatgpt for a ChatGPT plan, or kalino --server "
-             "http://…/v1 for a model server of your own"))
+    say(tr("No model yet: run kalino login in a terminal to pick one, or name it: kalino login deepseek (or "
+           "claude, gemini, openai) with your key, kalino login chatgpt for a ChatGPT plan, or kalino --server "
+           "http://…/v1 for a model server of your own"))
     serve_hint()
 
 
@@ -527,13 +460,10 @@ def add_api() -> tuple[str, dict] | None:
     if not typed:
         return None
     url = api_address(typed)
-    key = ask_hidden(tr("API key: "), tr("Not shown as you type; kept on this machine, readable by you alone; Enter "
-                                         "for none"))
-    try:
-        names = ChatClient("", key, url).models()
-    except Exception as e:               # an API without a model list, a key it does not take: said, and typed
-        say(tr("{url} did not list its models: {error}", url=url, error=f"{type(e).__name__}: {e}"))
-        names = []
+    key = ask_key(tr("API key: "), optional=True)
+    names, why, _ = _asked("", {"url": url, "key": key}, tr("Asking {provider} which models it has", provider=url))
+    if why:                              # an API without a model list, a key it does not take: said, and typed
+        say(tr("{provider} did not list its models: {error}", provider=url, error=why))
     model = model_of(names)
     if not model:
         return None

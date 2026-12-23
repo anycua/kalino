@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import keyring
+from keyring.errors import NoKeyringError
 
 from .places import read_private, write_private
 
@@ -40,10 +41,20 @@ def write_secret(path: Path, data: dict) -> str:
     return ""
 
 
-def forget_secret(path: Path) -> None:
-    """Nothing kept for this path any more, in the keychain or the file."""
+def forget_secret(path: Path) -> str:
+    """Nothing kept for this path any more, in the keychain or the file: looked at again once it is deleted, since a
+    keychain may turn the deletion down (one locked, as over SSH, answers neither). Why something is or may be kept
+    still; empty when nothing is."""
+    path.unlink(missing_ok=True)
+    why = ""
     try:
         keyring.delete_password(SERVICE, str(path))
-    except Exception:                    # none kept there, or no keychain
-        pass
-    path.unlink(missing_ok=True)
+    except Exception as e:               # nothing was kept there, there is no keychain, or it will not: seen below
+        why = f"{type(e).__name__}: {e}"
+    try:
+        kept = keyring.get_password(SERVICE, str(path))
+    except NoKeyringError:               # no keychain here at all: nothing was ever put in one
+        return ""
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    return "" if kept is None else why or "the keychain still gives it"

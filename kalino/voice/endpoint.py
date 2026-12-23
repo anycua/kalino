@@ -4,9 +4,9 @@ Every window it is asked whether someone is speaking now. Once a pause has laste
 all the audio so far, whether the speaker has finished their turn; the turn ends when it says so (THETA), or after
 HOLD quiet windows whatever it says. These are the J48 numbers, measured on 600 synthesized and 100 recorded
 requests: asking after the pause cut speakers off about half as often as waiting out the same silence on the
-recordings. `Endpointer` keeps that rule; a subclass answers the two questions. The default one runs open models on
-this machine (kalino.voice.listen); `JevEndpointer` asks Jev-Tiny, served by Flide (System One API). Jev-Tiny's
-weights are CC BY-NC-SA 4.0: not for commercial use.
+recordings. `Endpointer` keeps that rule; a subclass answers the two questions. By default open models on this machine
+answer them (Silero VAD and Smart Turn: crates/voice, or kalino.voice.listen in Python); `JevEndpointer` asks
+Jev-Tiny, served by Flide (System One API). Jev-Tiny's weights are CC BY-NC-SA 4.0: not for commercial use.
 """
 from __future__ import annotations
 
@@ -21,7 +21,9 @@ import wave
 SR = 16000
 WINDOW = 2560          # samples: 160 ms
 QUIET = 0.35           # a window whose speech probability is below this is silence
+LULL = 2               # quiet windows that make a lull (0.32 s): the user may have finished (turns)
 NEED = 3               # quiet windows before asking whether the turn is over (0.48 s)
+PAUSE = 6              # the same with Silero, whose answer drops at once (0.96 s; kalino.voice.listen says why)
 THETA = 0.5
 HOLD = 9               # quiet windows that end the turn whatever the model says (1.44 s)
 SPEECH = {"speech": {"type": "noul", "instructions": "Is human speech active now?",
@@ -60,6 +62,11 @@ class Endpointer:
 
     def done(self, audio: bytes) -> float:
         raise NotImplementedError
+
+    @property
+    def lull(self) -> bool:
+        """Whether the last windows were quiet, LULL of them or more, after speech."""
+        return self.run >= LULL
 
     def feed(self, pcm: bytes) -> bool:
         """Little-endian 16-bit samples recorded since the last call; True once the turn is over."""

@@ -58,8 +58,11 @@ REASONS = ("revoked", "old_lease", "cancelled", "paused", "wrong_session", "stal
            "window_changed")
 
 
-def admit(state: GateState, action: Action, now: float, focused_window: str) -> str:
-    """"" if the action may start now, otherwise why it may not."""
+def admit(state: GateState, action: Action, now: float, focused_window: str, started: bool = False) -> str:
+    """"" if the action may start now, otherwise why it may not. `started`: a later step of a batch whose first has
+    run: the batch's own steps move the focus (Spotlight after cmd+space) and take their time, so the gate's own state
+    holds it back (a stop, a pause, new words; the user's hand pauses the gate), and a click another window in front:
+    its point is from the picture the batch was planned on, and would land in what came up."""
     if state.revoked:
         return "revoked"
     if action.lease != state.lease:
@@ -72,8 +75,9 @@ def admit(state: GateState, action: Action, now: float, focused_window: str) -> 
         return "wrong_session"
     if action.version != state.version:
         return "stale_version"
-    if now > action.expires_at:
+    if not started and now > action.expires_at:
         return "expired"
-    if window_bound(action.kind, action.args) and action.window != focused_window:
+    if (action.kind == "click" if started else window_bound(action.kind, action.args)) \
+            and action.window != focused_window:
         return "window_changed"
     return ""

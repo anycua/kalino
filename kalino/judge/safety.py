@@ -10,12 +10,12 @@ file is called.
 from __future__ import annotations
 
 import math
+import re
 
-from ..base import lang
+from ..base import keys, lang
 from ..base.lang import tr
-from ..base.protocol import Element, Step, normalize_combo, step_parts
+from ..base.protocol import Element, Step, step_parts
 
-ACT_KEYS = {"cmd+shift+d": "send"}      # Mail: send; and cmd with delete, which deletes in Finder and many apps
 CONTROL_ROLES = frozenset({"AXButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink", "AXMenuBarItem",
                            # the same controls as AT-SPI names them on Linux
                            "push button", "toggle button", "menu item", "check menu item", "radio menu item",
@@ -36,7 +36,28 @@ def kind_name(kind: str) -> str:
     return _KINDS[kind][1]
 
 
+# A command that takes files or a disk away for good, typed where a shell would run it: at the start of a line, or after
+# sudo, a pipe or another command ("npm run build && rm -rf dist"; "a farm" and "--rm" name none).
+_ERASES = re.compile(r"""(?:^|[;&|(`]|\bsudo\b)[ \t$>#%]*(
+    (?:rm|rmdir|shred|unlink) [ \t]+ [^\s;&|]+ (?:[ \t]+[^\s;&|]+)*
+    | git [ \t]+ (?:clean [ \t]+ -\w*f | reset [ \t]+ --hard) [^\n;&|]*
+    | find [ \t] [^\n;|]* -delete
+    | dd [ \t] [^\n;|]* \bof=\S+ | mkfs\S* [^\n;&|]* | diskutil [ \t]+ erase\w* [^\n;&|]*
+    | (?:del|erase|rd) [ \t]+ [^\n;&|]* | format [ \t]+ [a-z]: | (?:Remove-Item|ri) [ \t] [^\n;|]*
+)""", re.X | re.M | re.I)
+
+
 NEAR = 24.0      # screen units: a click this close to the one asked about clicks the same thing
+
+
+def act_of(combo: str) -> str:
+    """The kind of act a shortcut does ("" for none): cmd, which models call super as well, with a delete key deletes in
+    Finder and many apps, and with shift and D sends in Mail; cmd or ctrl with Enter sends in mail and chat apps."""
+    *held, key = combo.split("+")
+    cmd = bool({"cmd", "super"} & set(held))
+    if key == "enter" and (cmd or "ctrl" in held) or key == "d" and cmd and "shift" in held:
+        return "send"
+    return "delete" if key in ("backspace", "delete") and cmd else ""
 
 
 def same_act(why: str, yes: str) -> bool:
@@ -63,22 +84,23 @@ def same_step(a: Step, b: Step) -> bool:
 def refuse(step: Step, element: Element | None, words: bool = True,
            asks: tuple[str, ...] = ACT_KINDS) -> str:
     """Why this step may not run in this release, or "" if it may. Steps run together are refused if any is.
-    `words`: whether the model's own label for the step counts, as it must where nothing reads the control under a
-    click. Where the desktop reads it, the control decides: a click that selects a chart to delete it next deletes
-    nothing, and the button or menu item that deletes is checked when it is clicked (12-19, the Mac: "Let me first
-    delete the old chart by clicking on it" was refused twice, the user saying go ahead in between). `asks`: the
-    kinds of act asked about (ACT_KINDS)."""
+    `words`: whether the model's own words for the step count (its label, the name it gives what it clicks), as they
+    must where nothing reads the control under a click. Where the desktop reads it, the control decides: a click that
+    selects a chart to delete it next ("Let me first delete the old chart by clicking on it") deletes nothing, and the
+    button or menu item that deletes is checked when it is clicked. `asks`: the kinds of act asked about (ACT_KINDS)."""
     if step.kind == "seq":                # each act in it is named: a yes to the batch is a yes to them all
         whys = [refuse(Step(kind, args=args, label=step.label), element, words, asks)
                 for kind, args in step_parts(step.kind, step.args)]
         return tr(", ").join(w for w in whys if w)
     if step.kind == "keys":
-        combo = normalize_combo(str(step.args.get("combo", "")))
-        kind = ACT_KEYS.get(combo) or ("delete" if "cmd" in combo.split("+") and combo.endswith("+delete") else "")
-        return tr("the keys {combo}", combo=combo) if kind in asks else ""
+        combo = keys.combo(str(step.args.get("combo", "")))
+        return tr("the keys {combo}", combo=combo) if act_of(combo) in asks else ""
+    if step.kind == "type":
+        m = _ERASES.search(str(step.args.get("text", ""))) if "delete" in asks else None
+        return tr("“{text}”", text=m.group(1).strip()) if m else ""
     if step.kind not in ("press", "click"):
         return ""
-    texts = [step.label] if words else []
+    texts = [step.label, str(step.args.get("name") or "")] if words else []
     if element is not None and element.role in CONTROL_ROLES:
         texts += [element.label, element.value]
     for text in texts:

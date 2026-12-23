@@ -1,4 +1,5 @@
-"""A Mac, reached through its resident agent (client/mac/, kalino-agent): the client this project is for.
+"""A computer reached through its kalino-agent (client/mac, client/win, client/linux/src), whichever system it runs:
+what the agent serves (/health's routes) and what it says of its platform are all the core knows of that.
 
 The agent answers the questions client/linux/agent.py answers in the Ubuntu VM, in the same shapes: /observe gives the
 picture, the windows, the focused window and the clock in one call; an action goes as itself (kind, target, args)
@@ -35,7 +36,7 @@ import numpy as np
 from ..base.frames import Canvas, jpeg_bytes, png_bytes
 from ..base.lang import tr
 from ..base.lexicon import caption
-from ..base.places import MAC_AGENT_PORT
+from ..base.places import AGENT_PORT
 from ..base.protocol import (Action, Element, Observation, Overlay, Rect, Screen, Show, Window, element_path,
                              esc_counts, hand_counts)
 
@@ -43,6 +44,11 @@ IDLE = 10.0          # a connection unused this long is opened anew before an ac
 SQUARES = "application/x-kalino-squares"   # an answer as its JSON, a newline, then the picture's squares (a PNG)
 FIRST_PICTURE = 5.0  # seconds to wait for the /watch stream's first picture before asking without it
 SUBTITLE_CHARS = 40  # the subtitle shows at most the last this many characters of what was heard
+# The route each method asks the agent on, for the methods not every agent serves (the Windows agent reads no
+# controls): one the agent's /health does not list is not offered (serves).
+ROUTES = {"elements_at": "GET /element", "near": "GET /near", "user_hand": "GET /user", "user_escapes": "GET /esc",
+          "listen": "POST /listen", "hears": "GET /listen", "inbox": "GET /inbox", "sign_in": "POST /signin", "providers": "POST /show",
+          "show": "POST /show", "chat": "POST /show", "subtitle": "POST /show", "voice": "POST /show"}
 
 
 def _wire(a: Action) -> dict:
@@ -56,12 +62,15 @@ def _element(e: dict) -> Element:
                    tuple(e.get("actions") or ()), bool(e.get("selected")))
 
 
-class MacDesktop:
+class AgentDesktop:
     def __init__(self, url: str, shots: Path, token: str = "", timeout: float = 60.0, jpeg: bool = True,
                  width: int = 0, elements: bool = False, overlay: bool = True, tiles: bool = True,
-                 check: bool = False, push: bool = True, codec: str = "webp"):
+                 check: bool = False, push: bool = True, codec: str = "webp", here: bool = False):
+        """`here`: the agent is on this computer, not at the end of a link. Its pictures are then asked for as they are
+        needed, written the quick way; the stream and the smaller squares are for a link that is slow, and would have
+        the agent write pictures all along, whatever the user watches meanwhile."""
         u = urllib.parse.urlsplit(url if "//" in url else "http://" + url)
-        self.host, self.port = u.hostname or "127.0.0.1", u.port or MAC_AGENT_PORT
+        self.host, self.port = u.hostname or "127.0.0.1", u.port or AGENT_PORT
         self.token = token
         self.shots = shots
         self.timeout = timeout
@@ -71,8 +80,8 @@ class MacDesktop:
         self.overlay = overlay           # a ring where each action lands, and the core's status line
         self.tiles = tiles               # pictures as the squares that changed (else whole, written by the agent)
         self.check = check               # the agent sends a sum of each picture, checked against the one put back
-        self.push = push and tiles       # keep the /watch stream open and take the squares from it
-        self.codec = codec               # how the squares are written: webp, or png from an agent that has no WebP
+        self.push = push and tiles and not here       # keep the /watch stream open and take the squares from it
+        self.codec = "png" if here else codec         # how the squares are written: webp is smaller, png ten times quicker
         self._subtitle: str | None = None  # the subtitle waiting to go out while one is on its way
         self._chats: queue.Queue[dict] = queue.Queue()   # the conversation panel's lines, sent in order
         self._chatting = False                           # the thread sending them is started (under the lock)
@@ -86,6 +95,8 @@ class MacDesktop:
         self.waits: list[dict] = []      # per action: how long it waited, whether the screen changed, grabs
         self.lookups: list = []          # per click, how long reading the controls under it took (ms)
         self.rests: list[dict] = []      # per look: the agent's answer once the screen had come to rest
+        self.routes: set[str] | None = None   # the routes the agent serves, once its /health has listed them
+        self.closed = threading.Event()  # close(): the stream's reader and the panel's sender stop
         self._local = threading.local()
         shots.mkdir(parents=True, exist_ok=True)
 
@@ -124,7 +135,7 @@ class MacDesktop:
                     raise
                 continue
             if r.status == 401:
-                raise PermissionError("the Mac agent refused the token")
+                raise PermissionError("the agent refused the token")
             if kind == SQUARES:
                 head, _, strip = payload.partition(b"\n")
                 d = json.loads(head)
@@ -133,16 +144,30 @@ class MacDesktop:
             return json.loads(payload or b"{}")
         raise AssertionError("unreachable")
 
+    def close(self) -> None:
+        """Done with the agent: the /watch stream's reader stops reopening it (within a second, or when the stream
+        next speaks), and lines for the conversation panel stop going out."""
+        self.closed.set()
+        self._chats.put({})
+
     def health(self) -> dict:
         """What the agent can and may do: its permissions ("missing" names the ones not granted), whether it is
-        capturing the screen."""
-        return self._call("GET", "/health")
+        capturing the screen, the routes it serves (serves reads them)."""
+        d = self._call("GET", "/health")
+        if isinstance(d.get("routes"), list):
+            self.routes = {str(r) for r in d["routes"]}
+        return d
+
+    def serves(self, name: str) -> bool:
+        """Whether the agent serves what method `name` asks it (ROUTES): yes until its /health has listed its routes,
+        and for a method every agent serves."""
+        return self.routes is None or name not in ROUTES or ROUTES[name] in self.routes
 
     # ------------------------------------------------------------- the user's menu
 
     def inbox(self, after: int) -> tuple[int, list[dict]] | None:
         """What the user did in the agent's menu since event `after` (-1: none yet, from now on), waiting a while for
-        some: (the last event's number, the events). None from an agent without a menu to read (the Windows one)."""
+        some: (the last event's number, the events). None from an agent without a menu to read (an older one)."""
         try:
             d = self._call("GET", f"/inbox?after={after}")
         except json.JSONDecodeError:
@@ -153,7 +178,7 @@ class MacDesktop:
 
     def providers(self, status: dict) -> None:
         """The providers the user can pick and the model in use, for the agent's menu."""
-        self._call("POST", "/show", {"provider": status})
+        self._call("POST", "/show", {"providers": status})
 
     def sign_in(self, url: str, port: int, path: str) -> None:
         """Open a sign-in page in the browser on the agent's machine, its answer caught there on 127.0.0.1:port at
@@ -201,7 +226,7 @@ class MacDesktop:
         then starts again from every square). An agent without the stream: pictures come in the answers."""
         q = {**({"width": self.width} if self.width else {}), "codec": self.codec, **({"check": 1} if self.check else {})}
         path = "/watch?" + urllib.parse.urlencode(q)
-        while True:
+        while not self.closed.is_set():
             c = http.client.HTTPConnection(self.host, self.port, timeout=30)   # heartbeats come every 5 s
             try:
                 c.request("GET", path, headers={"Authorization": f"Bearer {self.token}"} if self.token else {})
@@ -213,7 +238,7 @@ class MacDesktop:
                     return
                 if r.status != 200:
                     raise ConnectionError(f"/watch answered {r.status}")
-                while True:
+                while not self.closed.is_set():
                     n = int.from_bytes(_exactly(r, 4), "big")
                     if n:
                         head, _, strip = _exactly(r, n).partition(b"\n")
@@ -222,7 +247,7 @@ class MacDesktop:
                 pass
             finally:
                 c.close()
-            time.sleep(1.0)
+            self.closed.wait(1.0)
 
     def _put(self, d: dict, strip: bytes, via: str) -> None:
         """Squares onto the canvas, checked by their sum when they carry one."""
@@ -313,13 +338,13 @@ class MacDesktop:
                                **(d.get("phases") or {})})
         return d
 
-    def execute(self, a: Action) -> tuple[str, str]:
-        """Run one action and wait for the screen to come to rest; ("done", "") or ("failed", why). A wait ends as
-        soon as the screen changes."""
+    def execute(self, a: Action, rest: bool = True) -> tuple[str, str]:
+        """Run one action and, with `rest`, wait for the screen to come to rest; ("done", "") or ("failed", why). A
+        wait ends as soon as the screen changes."""
         if a.kind == "wait":
             d = self._run({"watch": float(a.args.get("seconds", 1.0))})
         else:
-            d = self._run({"action": _wire(a), "settle": True, **self._show(a)})
+            d = self._run({"action": _wire(a), "settle": rest, **self._show(a)})
         return ("done", "") if d.get("ok") else ("failed", str(d.get("error", ""))[-300:])
 
     def execute_look(self, a: Action, obs_id: str, t: float) -> tuple[str, str, Observation | None]:
@@ -344,15 +369,23 @@ class MacDesktop:
         return bool(d.get("moved", True))
 
     def chat(self, who: str, text: str, key: str = "", detail: str = "", tone: str = "") -> None:
-        """A line in the conversation panel on the Mac's screen: the user's words ("user", each piece of talk with a
+        """A line in the conversation panel on the screen: the user's words ("user", each piece of talk with a
         `key` of its own, sent again as more words come; the panel shows the pieces said one after another in one
         line until another line comes between), what the assistant does or says ("assistant", with `detail` under
         it; the same `key` again rewrites that line where it is), or how things stand ("note", its `tone` one of TONES or none). Lines go out in order, on a thread of
         their own."""
+        line = {"who": who, "text": text, "key": key, "detail": detail, "tone": tone}
+        self._shown_in_order({"chat": {k: v for k, v in line.items() if v}})
+
+    def voice(self, speaking: bool) -> None:
+        """Whether the user is speaking, as the recognizer hears them apart from what the computer plays: the agent's icon
+        moves with their voice alone."""
+        self._shown_in_order({"voice": speaking})
+
+    def _shown_in_order(self, what: dict) -> None:
         if not self.overlay:
             return
-        self._chats.put({k: v for k, v in {"who": who, "text": text, "key": key, "detail": detail,
-                                           "tone": tone}.items() if v})
+        self._chats.put(what)
         with self._subtitle_lock:                       # one sender, or two could swap lines
             start, self._chatting = not self._chatting, True
         if start:
@@ -360,16 +393,22 @@ class MacDesktop:
 
     def _send_chats(self) -> None:
         while True:
-            line = self._chats.get()
+            what = self._chats.get()
+            if self.closed.is_set():
+                return
             try:
-                self._call("POST", "/show", {"chat": line})
+                self._call("POST", "/show", what)
             except Exception:
                 pass
 
     def listen(self, on: bool, unless_within: float | None = None) -> None:
-        """Start or stop hearing the user (the Mac's menu bar shows it): not heard, the microphone carries silence.
+        """Start or stop hearing the user (the agent's icon shows it): not heard, the microphone carries silence.
         A stop with `unless_within` leaves the user heard if they asked to be in the last that many seconds."""
         self._call("POST", "/listen", {"on": on} if unless_within is None else {"on": on, "unless_within": unless_within})
+
+    def hears(self) -> bool:
+        """Whether the user is heard as it stands."""
+        return self._call("GET", "/listen").get("hears") is not False
 
     def subtitle(self, text: str) -> None:
         """The subtitle at the bottom of the screen: the words heard so far. Only the latest goes out: words that
@@ -404,7 +443,7 @@ class MacDesktop:
             self._call("POST", "/show", body)
         except (ConnectionError, TimeoutError):
             # The agent is gone (quit from the menu bar): the run learns of it on its own and ends; an overlay line
-            # that finds no agent is nothing to report (12-19: its traceback filled the terminal after the quit).
+            # that finds no agent is nothing to report.
             pass
 
 

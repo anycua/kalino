@@ -1,7 +1,33 @@
-"""A hosted model's reply to one request, the same for every provider: its items as they came, and what it took."""
+"""A hosted model as a planner asks it, the same for every provider: what its client offers (Client), its reply to one
+request with its items as they came and what it took, and what its refusals mean."""
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
+from typing import Callable, Protocol
+
+from .spend import Ledger
+
+
+class Client(Protocol):
+    """A hosted model's client (models.claude, models.chatgpt, models.chat). What a request holds (`asked`: the
+    conversation, the tools, how to think) is each API's own."""
+    model: str
+    url: str                   # where it is asked; "" for its maker's own
+    ledger: Ledger | None      # what its calls are counted against; None where none is paid for
+
+    def send(self, *, stop: threading.Event | None = None, grew: Callable[[str, str], None] | None = None,
+             **asked) -> Reply:
+        """One request. `stop` is set once it is given up. `grew` hears the reply as it comes: "text" and a piece of
+        its words, "call" and a piece of a call's arguments (JSON), after "tool" and the call's name where the API
+        says it first."""
+
+    def compact(self, **asked) -> tuple[Reply, list[dict]]:
+        """A summary of the conversation a request held: the reply, and what goes first in the requests after it in
+        the conversation's place ([] when no whole summary came)."""
+
+    def connect(self) -> None:
+        """Opens a connection in the background, for a request about to come."""
 
 
 class Dropped(Exception):
@@ -29,6 +55,9 @@ class Reply:
 
 CUT_SHORT = ("length", "max_tokens", "max_output_tokens")   # a reply's stop when it ran out of tokens
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")      # reasoning effort, least to most
+# The effort a planner asks for the least thinking a model takes with (its think "off"); where an API switches thinking
+# off (chat.SWITCHED), it is off.
+LEAST = "minimal"
 
 
 def effort_instead(refusal: str, asked: str) -> str:

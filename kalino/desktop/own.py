@@ -1,160 +1,156 @@
-"""This machine's own desktop, for kalino start: the agent that comes with the package started on it, and what it
-needs first. On a Mac that is kalino-agent (built from client/mac/, carried in kalino/mac/); on Linux (X11) it is
-client/linux/agent.py.
+"""This machine's own desktop, for kalino start. SYSTEMS is the one table of what differs from one system to the next:
+where the agent is, what it needs first, how it is started, where its menu is and what the user is told on the way.
+Nothing else asks which system this is; the rest takes this system's row (HERE).
 
-The agent runs as a process of its own and listens on 127.0.0.1 only; every request carries the token in
-places.AGENT_TOKEN, made once and readable by the user alone. On Linux it types and clicks through X's XTEST extension
-(OSD_INPUT=xtest), so it needs python-xlib and Pillow and nothing the system has to install; on a Mac it works under
-the four permissions the user grants the terminal (its /health names the missing ones). Processes started here live
-as long as this one: they stop at the end of the with block, or when this process dies (on Linux the kernel tells
-them, PR_SET_PDEATHSIG; on a Mac each watches for it, told which process by PARENT in its environment).
+The agent comes with the package: kalino-agent, built from client/mac/ on a Mac, client/win/ on Windows and client/linux/
+on Linux (X11). It runs as a process of its own and listens on 127.0.0.1 only; every request carries the token in
+places.AGENT_TOKEN, made once and readable by the user alone. On a Mac it works under the permissions the user grants
+the terminal (its /health names the missing ones). Processes started here live as long as this one: they stop at the end
+of the with block, or when this process dies (on Linux the kernel tells them, PR_SET_PDEATHSIG; elsewhere each watches
+for it, told which process by PARENT in its environment).
 """
 from __future__ import annotations
 
 import ctypes
-import gettext
-import importlib.util
 import json
 import os
-import re
-import secrets
-import signal
 import platform as host
 import posixpath
+import secrets
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..base import lang
 from ..base.lang import tr
 from ..base.lexicon import FOLDERS
 from ..base.places import AGENT_TOKEN
+from . import DIRECT
 
 PACKAGE = Path(__file__).resolve().parents[1]
-CHECKOUT = PACKAGE.parent / "client"     # the clients' sources, when the package runs from a checkout
-LINUX_AGENTS = (PACKAGE / "linux" / "agent.py",          # the one the package carries (client/linux, put there by the build)
-                CHECKOUT / "linux" / "agent.py")         # a checkout's
-AGENT = next((p for p in LINUX_AGENTS if p.is_file()), LINUX_AGENTS[-1])
-MAC_AGENTS = (PACKAGE / "mac" / "kalino-agent",                                   # the one the package carries
-              CHECKOUT / "mac" / ".build" / "release" / "kalino-agent")          # a checkout's
+CLIENTS = PACKAGE.parent / "client"      # the clients' sources, when the package runs from a checkout
+WINDOWS_APPS = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")   # a user's own programs there
 MAC_SINCE = 15           # the oldest macOS the Mac agent runs on (client/mac/Package.swift)
 PARENT = "KALINO_PARENT"   # in a child's environment: the process it lives as long as
 UP_WITHIN = 30.0         # seconds the agent may take to answer /health once started
-MENUS = (Path.home() / ".local" / "share" / "applications", Path("/usr/local/share/applications"),
-         Path("/usr/share/applications"), Path("/var/lib/flatpak/exports/share/applications"),
-         Path("/var/lib/snapd/desktop/applications"))     # where menus find applications, the one that wins first
-BRAND = re.compile(r"([A-Za-z][\w.+-]*) +[^\x00-\x7f]")     # "Firefox Web Browser" translated: the brand before it
-LOCALE_DIRS = ("/usr/share/locale-langpack", "/usr/share/locale")   # the menus' translations (Ubuntu's language packs)
-DOCK = ("gsettings", "get", "org.gnome.shell", "favorite-apps")    # the apps GNOME's dock shows, by desktop id
+STARTS = 3               # times it is started, each on another free port, when it ends before it answers
 
 
-def mac_agent(where: tuple[Path, ...] | None = None) -> Path | None:
-    """The Mac agent this install has (in MAC_AGENTS unless `where` says), the package's own first; None without
-    one."""
-    return next((p for p in (MAC_AGENTS if where is None else where) if p.is_file() and os.access(p, os.X_OK)), None)
+# ---------------------------------------------------------------------------------------------- the systems
+
+def _a_mac_new_enough(env: Mapping[str, str]) -> list[str]:
+    version = host.mac_ver()[0].strip()
+    major = version.split(".")[0]
+    return [] if major.isdigit() and int(major) >= MAC_SINCE else \
+        [tr("Kalino needs macOS {since} or later; this Mac has {version}", since=MAC_SINCE, version=version or "?")]
 
 
-def problems(env: dict | None = None, platform: str = sys.platform, mac: str | None = None,
-             agents: tuple[Path, ...] | None = None) -> list[str]:
-    """Why the agent cannot run on this desktop, in words for the user; empty when it can. `mac` is the Mac's
-    version (this one's when left out)."""
-    env = os.environ if env is None else env
-    if platform == "darwin":
-        version = mac if mac is not None else host.mac_ver()[0]
-        out = []
-        major = version.split(".")[0].strip()
-        if not major.isdigit() or int(major) < MAC_SINCE:
-            out.append(tr("The Mac agent needs macOS {since} or later; this Mac has {version}", since=MAC_SINCE,
-                          version=version.strip() or "?"))
-        if mac_agent(agents) is None:
-            out.append(tr("This install has no Mac agent (kalino-agent): install kalino again, or build it from "
-                          "client/mac/ (see client/mac/README.md)"))
-        return out
-    if not platform.startswith("linux"):
-        return [tr("Kalino drives a Mac or a Linux (X11) desktop; this is {platform}", platform=platform)]
-    out = []
+def _an_x11_session(env: Mapping[str, str]) -> list[str]:
     if env.get("XDG_SESSION_TYPE") == "wayland":
-        out.append(tr("This is a Wayland session: the agent needs X11; pick Xorg when logging in (such as Ubuntu on Xorg "
-                       "under the gear at the bottom right of the GDM login screen)"))
-    elif not env.get("DISPLAY"):
-        out.append(tr("No graphical desktop (no DISPLAY): run this in a terminal opened in the desktop session"))
-    if importlib.util.find_spec("Xlib") is None:
-        out.append(tr("python-xlib is missing: pip install python-xlib"))
+        return [tr("This is a Wayland session, and Kalino works only in an X11 one for now. Log out, and on the login "
+                   "screen pick a session with Xorg or X11 in its name. The newest GNOME has none to pick.")]
+    return [] if env.get("DISPLAY") else \
+        [tr("No graphical desktop (no DISPLAY): run this in a terminal opened in the desktop session")]
+
+
+def _none_of_these(env: Mapping[str, str]) -> list[str]:
+    return [tr("Kalino drives a Mac, Windows or a Linux (X11) desktop; this is {platform}", platform=sys.platform)]
+
+
+@dataclass(frozen=True)
+class System:
+    """One system Kalino runs on: all that differs from the others. Its lines are English, put into the user's
+    language (tr) where they are shown; one that is empty is not said there."""
+    platform: str                    # what its agent calls it in /health
+    program: str                     # a program's file, around its own name
+    library: str                     # a shared library's
+    agents: tuple[Path, ...]         # where the agent may be: the one the package carries, then one built here
+    source: str                      # where in the sources it is built from
+    needs: Callable[[Mapping[str, str]], list[str]] = lambda env: []    # why it cannot run here, by the environment
+    flags: Mapping[str, object] = field(default_factory=lambda: {"start_new_session": True})   # Popen's, for a child
+    #                                  out of reach of the terminal's Ctrl-C (this process stops it)
+    ends_children: bool = False      # the kernel ends a child with the process that started it
+    menu: str = ""                   # the place of the agent's menu, where a model can be picked; it may have none
+    pick: str = ""                   # how a model is picked once Kalino runs
+    hush: str = ""                   # how the user stops being heard, and is heard again
+    wake: str = ""                   # how the user begins to be heard, when the agent does not listen from the start
+    allow: str = ""                  # where the user grants the agent its permissions, on a system that asks for them
+    # what the user is told when nothing records the microphone; the start goes on typed, as with kalino --no-mic
+    recorder: str = "No microphone found: type what to do for now."
+
+    def agent(self) -> Path | None:
+        """The agent this install has, the package's own first; None without one."""
+        return next((p for p in self.agents if p.is_file() and (p.suffix or os.access(p, os.X_OK))), None)
+
+
+SYSTEMS = {
+    "darwin": System(
+        "macOS", "{}", "lib{}.dylib",
+        (PACKAGE / "mac" / "kalino-agent", CLIENTS / "mac" / ".build" / "release" / "kalino-agent"), "client/mac/",
+        needs=_a_mac_new_enough, menu="the menu bar",
+        pick="click the icon at the top right of the menu bar, then Connect a model",
+        hush="Tap right Command to stop listening, twice to listen again.",
+        wake="Tap right Command, then speak; tap it again to stop listening.",
+        allow="System Settings > Privacy & Security"),
+    "win32": System(
+        "Windows", "{}.exe", "{}.dll",
+        (PACKAGE / "win" / "kalino-agent.exe",
+         CLIENTS / "win" / "target" / "x86_64-pc-windows-gnu" / "release" / "kalino-agent.exe",
+         WINDOWS_APPS / "Kalino" / "kalino-agent.exe"),           # where client/win/README.md has one built put
+        "client/win/",
+        # its own group, which the console's Ctrl-C does not reach, and no window (CREATE_NEW_PROCESS_GROUP and
+        # CREATE_NO_WINDOW, which subprocess names on Windows alone)
+        flags={"creationflags": 0x0000_0200 | 0x0800_0000}, menu="the tray",
+        # Windows 11 keeps a new icon behind the ^ until the user takes it out
+        pick="right-click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there), then "
+             "Connect a model",
+        hush="Click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there) to stop "
+             "listening, twice to listen again.",
+        wake="Click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there), then speak; "
+             "click it again to stop listening."),
+    "linux": System(
+        "Linux", "{}", "lib{}.so",
+        (PACKAGE / "linux" / "kalino-agent", CLIENTS / "linux" / "target" / "release" / "kalino-agent"), "client/linux/",
+        needs=_an_x11_session, ends_children=True, pick="run kalino login in another terminal",
+        recorder="Nothing here can record the microphone: install pulseaudio-utils (it has parec), then run kalino "
+                 "again."),
+}
+HERE = SYSTEMS.get(sys.platform) or replace(SYSTEMS["linux"], agents=(), needs=_none_of_these)
+
+
+def system_of(platform: str) -> System:
+    """The row of the system an agent says it runs on (/health's platform); this machine's when it says none."""
+    return next((s for s in SYSTEMS.values() if s.platform == platform), HERE)
+
+
+def problems(env: Mapping[str, str] | None = None) -> list[str]:
+    """Why the agent cannot run on this desktop, in words for the user; empty when it can."""
+    out = HERE.needs(os.environ if env is None else env)
+    if HERE.agents and HERE.agent() is None:
+        out.append(tr("This install has no {program}: install kalino again, or build it from {source} (its README.md "
+                      "says how)", program=HERE.agents[0].name, source=HERE.source))
     return out
 
 
-def _entry(path: Path) -> dict[str, str]:
-    """The [Desktop Entry] group of a .desktop file (its actions' groups left out)."""
-    out, inside = {}, False
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return out
-    for line in lines:
-        line = line.strip()
-        if line.startswith("["):
-            inside = line == "[Desktop Entry]"
-        elif inside and "=" in line and not line.startswith("#"):
-            k, v = line.split("=", 1)
-            out.setdefault(k.strip(), v.strip())
-    return out
+# ---------------------------------------------------------------------------------------------- the words to listen for
 
-
-def _apps(menus: tuple[Path, ...], locales: tuple[str, ...]) -> dict[str, list[str]]:
-    """Each application this desktop's menus show, by desktop id: the names people call it, its name in each language
-    the file has where the entry gives one (or the menus translate it), then its own."""
-    apps: dict[str, list[str]] = {}
-    for folder in menus:
-        for f in sorted(folder.glob("*.desktop")) if folder.is_dir() else ():
-            e = _entry(f)
-            if e.get("Type", "Application") != "Application" or "true" in (e.get("NoDisplay"), e.get("Hidden")):
-                continue
-            domain = e.get("X-GNOME-Gettext-Domain") or e.get("X-Ubuntu-Gettext-Domain")
-            keys = [f"Name[{loc}]" for loc in lang.LOCALES]
-            for loc, key in zip(lang.LOCALES, keys):
-                if domain and e.get("Name") and not e.get(key):   # translated where the menus translate it
-                    for where in locales:
-                        said = gettext.translation(domain, localedir=where, languages=[loc], fallback=True) \
-                            .gettext(e["Name"])
-                        if said != e["Name"]:
-                            e[key] = said
-                            break
-            names = [e[k] for k in (*keys, "Name") if e.get(k)]
-            brand = BRAND.match(names[0]) if names else None
-            apps.setdefault(f.name, names + ([brand.group(1)] if brand else []))
-    return apps
-
-
-def app_names(menus: tuple[Path, ...] = MENUS, locales: tuple[str, ...] = LOCALE_DIRS) -> list[str]:
-    """The names of the applications this desktop's menus show, each once."""
-    return list(dict.fromkeys(n for names in _apps(menus, locales).values() for n in names))
-
-
-def dock() -> list[str]:
-    """The desktop ids of the apps in the dock (GNOME's favorites); none where the desktop keeps no such list."""
-    try:
-        out = subprocess.run(DOCK, capture_output=True, text=True, timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return re.findall(r"'([^']+[.]desktop)'", out)
-
-
-def vocabulary(menus: tuple[Path, ...] = MENUS, locales: tuple[str, ...] = LOCALE_DIRS,
-           docked: list[str] | None = None, named: list[str] | None = None) -> list[str]:
-    """The words worth naming to the recognizer: the folders, then the dock's apps by their names (`named` when the
-    agent gave them, as a Mac's does; else found through this desktop's menus). Few on purpose: the small model loses
-    a word in a long list (all 105 menu names put Preview's Chinese name at 3.4% CER, where 8 words gave 1.5%), and
-    the recognizer keeps the first words of a long one."""
-    if named is None:
-        apps = _apps(menus, locales)
-        named = [n for i in (dock() if docked is None else docked) for n in apps.get(i, [])]
+def vocabulary(named: Sequence[str] = ()) -> list[str]:
+    """The words worth naming to the recognizer: the folders, then the dock's apps as the agent names them (/health's
+    dock). Few on purpose: the small model loses a word in a long list (all 105 names of one desktop's menus put
+    Preview's Chinese name at 3.4% CER, where 8 words gave 1.5%), and the recognizer keeps the first words of a long
+    one."""
     folders = [w for path in FOLDERS for w in lang.translations(posixpath.basename(path))]
-    return list(dict.fromkeys(folders + named))
+    return list(dict.fromkeys([*folders, *named]))
 
+
+# ---------------------------------------------------------------------------------------------- processes beside this one
 
 def token(path: Path = AGENT_TOKEN) -> str:
     """The agent's token, made the first time (its folder and the file readable by the user alone)."""
@@ -171,6 +167,7 @@ def token(path: Path = AGENT_TOKEN) -> str:
 
 
 def free_port() -> int:
+    """A port nothing holds now; whoever comes first may take it before the process it is meant for listens on it."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
@@ -186,19 +183,18 @@ def beside(cmd: list[str], log: Path, env: dict | None = None) -> subprocess.Pop
     process stops it)."""
     log.parent.mkdir(parents=True, exist_ok=True)
     env = {**(os.environ if env is None else env), PARENT: str(os.getpid())}
-    linux = {"preexec_fn": _die_with_parent} if sys.platform.startswith("linux") else {}
+    flags = {**HERE.flags, **({"preexec_fn": _die_with_parent} if HERE.ends_children else {})}
     with open(log, "ab") as f:
-        return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
-                                start_new_session=True, **linux)
+        return subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, **flags)
 
 
 def follow_parent(env: dict | None = None, every: float = 1.0) -> threading.Thread | None:
-    """In a child beside started, where the kernel does not end it with its parent (a Mac): a thread that ends this
-    process once that parent is gone. None where there is nothing to watch."""
+    """In a child beside started, where the kernel does not end it with its parent: a thread that ends this process once
+    that parent is gone. None where there is nothing to watch."""
     env = os.environ if env is None else env
     given = (env.get(PARENT) or "").strip()
     parent = int(given) if given.isdigit() else 0       # anything else names no process to follow
-    if parent <= 1 or sys.platform.startswith("linux"):
+    if parent <= 1 or HERE.ends_children:
         return None
 
     def watch() -> None:
@@ -222,44 +218,86 @@ def stop(proc: subprocess.Popen | None) -> None:
         proc.wait()
 
 
+# ---------------------------------------------------------------------------------------------- the agent
+
 class Agent:
-    """The agent on this desktop for the length of a with block: its address in `url`, what /health said in
+    """The agent on this desktop for the length of a with block: its address in `url`, what /health said last in
     `health`, its output in `log`."""
 
-    def __init__(self, log: Path, port: int = 0, token_file: Path = AGENT_TOKEN, platform: str = sys.platform):
-        self.log, self.token_file, self.mac = log, token_file, platform == "darwin"
+    def __init__(self, log: Path, port: int = 0, token_file: Path = AGENT_TOKEN):
+        self.log, self.token_file = log, token_file
+        self.asked = bool(port)          # a port asked for by number is not swapped for another
         self.port = port or free_port()
-        self.url = f"http://127.0.0.1:{self.port}"
+        self.starts = 0                  # how many more times it may be started
+        self.stopped = False
         self.health: dict = {}
         self.proc: subprocess.Popen | None = None
 
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def _begin(self) -> None:
+        """Starts the agent's process, to listen on self.port."""
+        self.starts -= 1
+        try:
+            self.proc = beside([str(HERE.agent()), "--port", str(self.port), "--token-file", str(self.token_file)],
+                               self.log, {**os.environ, **lang.agent_env()})
+        except OSError as e:             # not a program this system runs (a Mac agent on an Intel Mac), or taken away
+            raise RuntimeError(tr("Kalino's agent did not start:") + f"\n{e}") from None
+
+    def ask(self, path: str) -> dict:
+        """What the agent answers to a GET."""
+        req = urllib.request.Request(self.url + path, headers={"Authorization": f"Bearer {token(self.token_file)}"})
+        with DIRECT.open(req, timeout=2) as r:
+            return json.loads(r.read())
+
     def __enter__(self) -> Agent:
-        key = token(self.token_file)
-        env = {**os.environ, **lang.agent_env()}
-        if self.mac:
-            self.proc = beside([str(mac_agent()), "--port", str(self.port), "--token-file", str(self.token_file)],
-                               self.log, env)
-        else:
-            self.proc = beside([sys.executable, str(AGENT), str(self.port), "--token-file", str(self.token_file)],
-                               self.log, {**env, "OSD_INPUT": "xtest"})
+        token(self.token_file)           # made before the agent looks for it
+        self.starts = 1 if self.asked else STARTS
+        self._begin()
         deadline = time.monotonic() + UP_WITHIN
         while True:
             try:
-                req = urllib.request.Request(self.url + "/health", headers={"Authorization": f"Bearer {key}"})
-                with urllib.request.urlopen(req, timeout=2) as r:
-                    self.health = json.loads(r.read())
+                self.health = self.ask("/health")
                 return self
             except OSError:
-                if self.proc.poll() is not None or time.monotonic() > deadline:
+                ended = self.proc.poll() is not None
+                if ended and self.starts and not self.stopped:   # another process may have taken the port before the
+                    self.port = free_port()                      # agent listened on it, and be gone again by now
+                    self._begin()
+                elif ended or time.monotonic() > deadline:
                     stop(self.proc)
-                    raise RuntimeError(tr("The agent did not start:") + "\n" + self.log.read_text(errors="replace")[-1500:]) from None
+                    raise RuntimeError(tr("Kalino's agent did not start:") + "\n"
+                                       + self.log.read_text(errors="replace")[-1500:]) from None
                 time.sleep(0.1)
 
-    def live_args(self) -> list[str]:
-        """How kalino live reaches this agent."""
-        if self.mac:                       # live waits for a Mac's screen to settle by itself
-            return ["--computer", self.url, "--computer-token-file", str(self.token_file)]
-        return ["--agent", self.url, "--agent-token-file", str(self.token_file), "--settle"]
+    def again(self) -> None:
+        """The agent stopped and started anew: one that came up without a permission stays without it."""
+        stop(self.proc)
+        self.__enter__()
+
+    def granted(self, names: Mapping[str, str]) -> set[str]:
+        """Those of these permissions (key -> the name /health gives it) that a new process of the agent finds granted
+        (its --check prints a line for each): one already running keeps the answer it got at first for some."""
+        try:
+            said = subprocess.run([str(HERE.agent()), "--check"], env={**os.environ, **lang.agent_env()}, timeout=10,
+                                  stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace").stdout
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        return {key for key, name in names.items() if f"✓ {name}:" in said}
+
+    def hears(self) -> bool:
+        """Whether the user is heard as it stands (/listen): some agents wait to be told."""
+        try:
+            return self.ask("/listen").get("hears") is not False
+        except (OSError, ValueError):
+            return True
+
+    def reach(self) -> dict:
+        """How a session reaches this agent, by the names of its settings (session.Options)."""
+        return {"computer": self.url, "computer_token_file": str(self.token_file), "here": True}
 
     def __exit__(self, *exc) -> None:
+        self.stopped = True
         stop(self.proc)

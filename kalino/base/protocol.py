@@ -1,14 +1,9 @@
 """Kalino action protocol.
 
-Every message that crosses a boundary is defined here, once:
-
-  into the core     Start, Speech, Typed, Control, Choice, Observed, Planned,
-                    Probed, Executed, FocusChanged, Link, Timer
-  out of the core   Observe, Plan, Probe, CancelPlan, Dispatch, Gate, Show, Say,
-                    StartTimer, Drop
-
-The macOS client mirrors these shapes in Swift; `to_wire` and `from_wire`
-give the JSON form both sides exchange.
+Every message that crosses a boundary is defined here, once: EVENTS go into
+the core and EFFECTS come out of it (the wire section lists both). `to_wire`
+and `from_wire` give their JSON form; the agents mirror the shapes they
+exchange with the core (actions and observations).
 
 Conventions: times are session-clock seconds. Geometry is in global screen
 points with a top-left origin, as the Accessibility API reports it. Element
@@ -17,10 +12,13 @@ refs are opaque and valid only inside the observation that produced them.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import types
 import typing
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+from . import keys
 
 PROTOCOL_VERSION = "0.1"
 
@@ -102,8 +100,8 @@ class Screen:
 class Observation:
     obs_id: str
     t: float
-    clock: str                       # the Mac's wall clock, ISO 8601 with offset
-    tz: str                          # the Mac's IANA time zone
+    clock: str                       # the desktop's wall clock, ISO 8601 with offset
+    tz: str                          # the desktop's IANA time zone
     frontmost: str                   # frontmost app
     focused: str                     # focused window id, "" when none
     windows: tuple[Window, ...]      # front to back
@@ -168,16 +166,20 @@ WINDOW_BOUND = frozenset({"press", "select", "set_value", "keys", "click", "move
 # Their target is an element ref from the observation.
 ELEMENT_BOUND = frozenset({"press", "select", "set_value"})
 # The args each kind needs. A click, mouse_down or mouse_up without x and y happens where the pointer is.
-_NEEDS = {"open_with": ("app",), "set_value": ("value",), "keys": ("combo",), "move": ("x", "y"),
-          "drag": ("x", "y"), "type": ("text",), "scroll": ("amount",), "wait": ("seconds",),
-          "key_down": ("key",), "key_up": ("key",)}
+ACTION_NEEDS = {"activate_app": ("app",), "open_with": ("app",), "set_value": ("value",), "keys": ("combo",),
+                "move": ("x", "y"), "drag": ("x", "y"), "type": ("text",), "scroll": ("amount",), "wait": ("seconds",),
+                "key_down": ("key",), "key_up": ("key",)}
 
 
 LONGEST_LOOP = 4     # the longest block of steps period() looks for
 OFF_SCREEN = "the point is outside the screen"   # why an action whose point lies off the screen last seen fails
+# why a batch stops after some of its steps ran: the gate held back the rest (a stop, a pause, new words), or one failed
+RAN_IN_PART = "the first {n} of its {all} steps ran, the rest did not ({why})"
 # why a batch stops before a click whose control the steps before it changed (a page that opened under it)
-CHANGED_UNDER = ("after the steps before it, the control under click {n} is another: {why}; the steps after it did "
-                 "not run")
+CHANGED_UNDER = "the control under click {n} is another after the steps before it: {why}"
+# why a batch stops before a click that names what it clicks where neither the control under it nor one near it has that
+# name after the steps before it (judge.aim.found)
+NAMED_GONE = "the control under click {n} is not {name} after the steps before it"
 
 
 def period(steps: list[str]) -> tuple[int, int]:
@@ -204,17 +206,20 @@ def window_bound(kind: str, args: dict[str, Any]) -> bool:
     """Aimed at the focused window, so void once focus moves elsewhere: a seq is when any of its steps is."""
     return any(k in WINDOW_BOUND for k, _ in step_parts(kind, args))
 
-_MODIFIERS = ("cmd", "ctrl", "opt", "shift")
-_KEY_ALIASES = {"command": "cmd", "control": "ctrl", "option": "opt", "alt": "opt",
-                "backspace": "delete", "enter": "return"}
+# Keys that only move, page or erase in the app in front, which takes them in order however fast they come. Any other
+# (a shortcut, Enter, Esc) may bring up what the next step goes to: a search field, a new tab, a page.
+_IN_PLACE = frozenset({"up", "down", "left", "right", "pageup", "pagedown", "home", "end", "tab", "backspace", "delete",
+                       # select all, cut, paste, bold, italics, underline: in the text the app has the focus in
+                       *(f"{held}+{key}" for held in ("cmd", "super", "ctrl") for key in "axvbiu")})
 
 
-def normalize_combo(combo: str) -> str:
-    """Canonical key combo: modifiers in a fixed order, then keys. 'Shift+Cmd+K' -> 'cmd+shift+k'."""
-    parts = [_KEY_ALIASES.get(p, p) for p in combo.lower().replace(" ", "").split("+") if p]
-    mods = [m for m in _MODIFIERS if m in parts]
-    keys = [p for p in parts if p not in _MODIFIERS]
-    return "+".join(mods + keys)
+def in_place(kind: str, args: dict[str, Any]) -> bool:
+    """Whether what follows a step may follow at once: it brings nothing new up that the next step would go to (the app
+    in front takes input in the order it comes). An app opened does; so does a key press, but for the keys that move,
+    page, erase or edit in place, shift held or not."""
+    if kind == "keys":
+        return keys.combo(str(args.get("combo", ""))).removeprefix("shift+") in _IN_PLACE
+    return kind not in ("activate_app", "open_with")
 
 
 @dataclass(frozen=True)
@@ -229,7 +234,7 @@ class Step:
 
 def switch_step(app: str, label: str) -> Step:
     """The step that brings an app to the front, confirmed by its being frontmost."""
-    return Step("activate_app", app, expect={"frontmost": app}, label=label)
+    return Step("activate_app", args={"app": app}, expect={"frontmost": app}, label=label)
 
 
 DECISION_KINDS = ("act", "choose", "say", "done")
@@ -237,7 +242,8 @@ DECISION_KINDS = ("act", "choose", "say", "done")
 
 @dataclass(frozen=True)
 class Decision:
-    """A model reply: one step to take, candidates to offer, or a message."""
+    """A model reply: one step to take, candidates to offer, or a message ("say" with no text: nothing to do or to
+    say, what was heard being no request)."""
     kind: str
     step: Step | None = None
     text: str = ""
@@ -264,14 +270,14 @@ def check_decision(d: Decision) -> str:
         for kind, args in steps:
             if kind == "seq" or kind not in ACTION_KINDS:
                 return f"unknown action {kind!r} in seq"
-            if kind in ELEMENT_BOUND or kind in ("activate_app", "open_with"):
+            if kind in ELEMENT_BOUND or kind == "open_with":
                 return f"{kind} cannot run in a seq"
-            missing = [a for a in _NEEDS.get(kind, ()) if a not in args]
+            missing = [a for a in ACTION_NEEDS.get(kind, ()) if a not in args]
             if missing:
                 return f"{kind} needs args {missing}"
-    if (s.kind in ELEMENT_BOUND or s.kind in ("activate_app", "open_with")) and not s.target:
+    if (s.kind in ELEMENT_BOUND or s.kind == "open_with") and not s.target:
         return f"{s.kind} needs a target"
-    missing = [a for a in _NEEDS.get(s.kind, ()) if a not in s.args]
+    missing = [a for a in ACTION_NEEDS.get(s.kind, ()) if a not in s.args]
     if missing:
         return f"{s.kind} needs args {missing}"
     unknown = sorted(set(s.expect) - set(EXPECT_KEYS))
@@ -330,17 +336,24 @@ class Start:
 
 @dataclass(frozen=True)
 class Speech:
-    """Streaming recognition: a partial replaces the previous partial of the
-    segment being spoken; a final closes the segment."""
+    """Streaming recognition: a partial replaces the previous partial of the segment being spoken; a final closes the
+    segment. A partial at a `lull` (the user has just fallen silent) has the words as the final will, unless they
+    speak on."""
     t: float
     text: str
     final: bool = False
+    lull: bool = False
 
 
 @dataclass(frozen=True)
 class Typed:
     t: float
     text: str
+
+
+class TypedWords(str):
+    """What the user typed, among what a plan is made from: these words are for Kalino without a doubt, as those an open
+    microphone hears are not."""
 
 
 CONTROL_KINDS = ("pause", "resume", "cancel", "stop", "halt")
@@ -389,7 +402,15 @@ class Choice:
 class Observed:
     t: float
     request: str
-    observation: Observation
+    observation: Observation | None
+    error: str = ""             # why there is no observation: the screen could not be read
+
+
+@dataclass(frozen=True)
+class Coming:
+    """The reply to a plan is still being written: it has as long as it keeps coming."""
+    t: float
+    request: str
 
 
 @dataclass(frozen=True)
@@ -397,7 +418,7 @@ class Planned:
     t: float
     request: str
     decision: Decision | None = None
-    error: str = ""                  # "network", "timeout", or a model error
+    error: str = ""                  # why there is none: one of lexicon.Trouble, or another error as it came
 
 
 @dataclass(frozen=True)
@@ -426,6 +447,14 @@ class YesChecked:
     request: str
     yes: bool = False
     error: str = ""
+
+
+@dataclass(frozen=True)
+class TalkChecked:
+    """Whether the words heard were said to somebody else (CheckTalk)."""
+    t: float
+    request: str
+    talk: bool = False
 
 
 @dataclass(frozen=True)
@@ -487,7 +516,7 @@ class Observe:
 class Plan:
     request: str
     version: int
-    transcript: tuple[str, ...]
+    transcript: tuple[str, ...]      # the user's utterances; TypedWords those typed
     observation: Observation
     history: tuple[Record, ...] = ()
     partial: bool = False            # the last transcript entry is still being spoken
@@ -533,6 +562,14 @@ class CheckYes:
     step: str                        # the step in the model's words
     asked: str                       # what they were asked, as they saw it
     answer: str                      # what the user said
+
+
+@dataclass(frozen=True)
+class CheckTalk:
+    """Words an open microphone heard with nothing going on: a request of its own reads whether they were said to
+    somebody else (planner.brief.TALK_QUESTION)."""
+    request: str
+    words: str
 
 
 @dataclass(frozen=True)
@@ -623,8 +660,10 @@ class Drop:
 
 # ---------------------------------------------------------------------- wire
 
-EVENTS = (Start, Speech, Typed, Control, Choice, Observed, Planned, Probed, Executed, FocusChanged, Link, Timer)
-EFFECTS = (Observe, Plan, Probe, CancelPlan, Dispatch, Gate, Show, Say, StartTimer, Drop, Accepted)
+EVENTS = (Start, Speech, Typed, Control, Choice, Observed, Coming, Planned, Probed, DoneChecked, YesChecked,
+          TalkChecked, Executed, Settled, FocusChanged, Link, Timer)
+EFFECTS = (Observe, Plan, Probe, CheckDone, CheckYes, CheckTalk, CancelPlan, Dispatch, Gate, Show, Say, StartTimer, Long,
+           Accepted, Drop)
 MESSAGES = {cls.__name__: cls for cls in EVENTS + EFFECTS}
 
 
@@ -637,6 +676,13 @@ def to_wire(msg: Any) -> dict[str, Any]:
 def from_wire(data: dict[str, Any]) -> Any:
     cls = MESSAGES[data["type"]]
     return decode(cls, {k: v for k, v in data.items() if k != "type"})
+
+
+@functools.cache
+def _hints(tp: Any) -> dict[str, Any]:
+    """A dataclass's fields and their types, read once a class: typing.get_type_hints reads the annotations anew each
+    time, and decode asks at every message and at every field that is a dataclass."""
+    return typing.get_type_hints(tp)
 
 
 def decode(tp: Any, value: Any) -> Any:
@@ -653,7 +699,7 @@ def decode(tp: Any, value: Any) -> Any:
     if origin is dict:
         return dict(value)
     if dataclasses.is_dataclass(tp):
-        hints = typing.get_type_hints(tp)
+        hints = _hints(tp)
         unknown = sorted(set(value) - set(hints))
         if unknown:
             raise ValueError(f"{tp.__name__}: unknown fields {unknown}")

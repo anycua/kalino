@@ -1,5 +1,5 @@
 """Where Kalino keeps things on this machine: settings and sign-ins (each file readable by the user alone), and the
-records of each run (screenshots, trace, timings); and where the Mac's agent listens."""
+records of each run (screenshots, trace, timings); and where an agent listens."""
 from __future__ import annotations
 
 import json
@@ -8,8 +8,9 @@ from pathlib import Path
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "kalino"
 DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "kalino"
-AGENT_TOKEN = CONFIG / "agent.token"     # the agent's token: the local agent's, or a copy of the Mac agent's
-MAC_AGENT_PORT = 28765                   # kalino-agent's port on a Mac unless started with --port (client/mac/, main.swift)
+PRICES_FILE = CONFIG / "prices.json"     # the user's prices for models Kalino has none for (models/spend.py)
+AGENT_TOKEN = CONFIG / "agent.token"     # the agent's token: this computer's, or a copy of another's
+AGENT_PORT = 28765                       # kalino-agent's port unless started with --port
 
 
 def write_private(path: Path, data: dict) -> None:

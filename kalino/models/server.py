@@ -45,7 +45,8 @@ def server_kind(url: str, key: str = "", timeout: float = 5.0) -> str:
     return ""
 
 
-def local_models(urls: tuple[str, ...] = DEFAULT_URLS, timeout: float = 0.5, key: str = "") -> list[tuple[str, str, str]]:
+def local_models(urls: tuple[str, ...] = DEFAULT_URLS, timeout: float = 0.5,
+                 key: str = "") -> list[tuple[str, str, str]]:
     """The models served at these addresses (this machine's servers' default ones unless given), as (url, model,
     kind): what a user who started vllm serve, llama-server or ollama serve with its defaults has running. A server
     that asks for a key other than `key` is passed over (its key is the user's to give)."""

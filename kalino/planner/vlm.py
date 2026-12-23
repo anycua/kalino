@@ -23,23 +23,22 @@ cached prefix stay as they were.
 With dialect="qwen4" the same conversation goes out in Qwen4's own message format (its native encoder renders
 it): the tool in the request's tools field, each call as a structured tool call, the picture after it in a tool
 message, words heard since in a user message after it. Qwen4's encoder writes its reasoning effort ahead of the
-system message, so thinking switched per request in the template splits the cache, and warm() is not used there. With
-think_switch "budget" every request is rendered thinking and one that is not to think gets a thinking budget of 0
-tokens: all share one prefix, and warm() works (the encoder continues no message; it closes the last one, which
-leaves the prefix through the picture as it was). A server whose Qwen4 renderer continues a final message
-(server_continues) takes bare's opening of a call as the reply so far, as qwen3's template does.
+system message, so thinking switched per request in the template splits the cache. With think_switch "budget" every
+request is rendered thinking and one that is not to think gets a thinking budget of 0 tokens: all share one prefix.
+A server whose Qwen4 renderer continues a final message (server_continues) takes bare's opening of a call as the reply
+so far, as qwen3's template does; warm() is not used where thinking is switched in the template.
 
-The planner keeps one conversation for the whole session, so the prefix cache holds from beat to beat. Speech comes
-in as it is recognized: the first message carries what had been heard by then, and whenever the words change, the
-next picture comes with them, marked as still being spoken or finished: each utterance once, after what came before
-it, as a chat reads (brief.laid_out). Those lines state what was heard and nothing else. Once the user finishes an
-utterance, it reads whole with the picture that first heard it and the pieces it came in go, as a typed one reads; with regroup="beat" that happens at every picture while they speak too (marked as still
-coming), which costs recomputing the conversation after the first message whenever the words change. That
-recomputing is done ahead where it can be: once the words stop changing, warm() sends the conversation as it will
-read when they are final, through the newest picture a request has carried, as a prefill, so the request after the
-final finds all of it in the server's prefix cache and computes only the words after the picture (the same screen
-gives the same picture, byte for byte). The system prompt of a spoken session says how speech comes in, that a step can start as soon as
-the words heard make it clear, and that `wait` waits for more words; which steps are clear is the model's call.
+The planner keeps one conversation for the whole session, so the prefix cache holds from one request to the next. What
+the user says after the first message comes with the next picture, each utterance once, as a chat reads
+(brief.laid_out). Where the core plans from words still being spoken (CoreConfig.early probe or model), they come as
+they are recognized, marked as still being spoken or finished, and the system prompt says how (alongside: a step can
+start as soon as the words heard make it clear, and `wait` waits for more words). Once the user finishes an
+utterance, it reads whole with the picture that first heard it and the pieces it came in go, as a typed one reads; with
+regroup="beat" that happens at every picture while they speak too (marked as still coming), which costs recomputing the
+conversation after the first message whenever the words change. That recomputing is done ahead where it can be: once
+the words stop changing, warm() sends the conversation as it will read when they are final, through the newest picture
+a request has carried, as a prefill, so the request after the final finds all of it in the server's prefix cache and
+computes only the words after the picture (the same screen gives the same picture, byte for byte).
 """
 from __future__ import annotations
 
@@ -55,17 +54,20 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator, Sequence
 from dataclasses import replace, dataclass, field
 
-from ..base.frames import changed_parts, glance, pixels_of, same_screen, shrunk
+from ..base import keys
+from ..base.frames import changed_parts, data_url, glance, pixels_of, same_screen, shrunk
 from ..base.lang import tr
-from ..base.lexicon import bare
+from ..base.lexicon import bare, thing_clicked
 from ..base.protocol import (LONGEST_LOOP, OFF_SCREEN, CheckDone, CheckYes, Decision, Plan, Record, Step,
-                             period as loop_of)
+                             check_decision, period as loop_of)
 from ..models.server import OLLAMA, VLLM
-from .brief import (BATCH_TEXT, CLICKS, COLLAPSED, SPEECH_TEXT, UNFINISHED, WATCH_TEXT, Call, Words, check_answer, data_url,
-                    done_question, folded, laid_out, miscalled, named, not_carried_out, round_and_round, screen_date,
-                    yes_answer, yes_question)
+from .brief import (ALONGSIDE_TEXT, BATCH_TEXT, CLICKS, COLLAPSED, OPEN_APP, SPEECH_TEXT, STAY_QUIET, TALK_QUESTION,
+                    UNFINISHED, WATCH_TEXT, Call, Machine, ModelPlanner, Tool, Words, check_answer, done_question, folded,
+                    identity, is_talk, laid_out, miscalled, named, not_carried_out, number, only_waits, open_app,
+                    own_tools, round_and_round, screen_date, to_type, wait_seconds, yes_answer, yes_question)
 
 ACTION_TEXT = """* `key`: Performs key down presses on the arguments passed in order, then performs key releases in reverse order.
 * `key_down`: Press and hold a single key without releasing it.
@@ -87,9 +89,10 @@ ACTION_TEXT = """* `key`: Performs key down presses on the arguments passed in o
 * `terminate`: Terminate the current task and report its completion status.
 * `call_user`: Ask user for information or confirmation."""
 
+NO_LAUNCHER = " You must click on desktop icons to start applications."
 DESCRIPTION = "\n".join([
     "Use a mouse and keyboard to interact with a computer, and take screenshots.",
-    "* This is an interface to a desktop GUI. You do not have access to a terminal or applications menu. You must click on desktop icons to start applications.",
+    "* This is an interface to a desktop GUI. You do not have access to a terminal or applications menu." + NO_LAUNCHER,
     "* Some applications may take time to start or process actions, so you may need to wait and take successive screenshots to see the results of your actions.",
     "* The screen's resolution is 1000x1000.",
     "* Whenever you intend to move the cursor to click on an element like an icon, you should consult a screenshot to determine the coordinates of the element before moving the cursor.",
@@ -122,6 +125,13 @@ TOOL = {
     },
 }
 
+# Where points lie, said in the system prompt beside the tool's "The screen's resolution is 1000x1000", and again when a
+# point fell off the screen. Without it Qwen4 now and then gives a point's x in the screenshot's own pixels while its
+# y stays on the grid (the click lands 1.92 times as far right on a 1920 screen, or off it). Recorded OSWorld steps
+# asked again did that in 10 of 649 clicks as typed, 4 of 655 with this line (5 of 661
+# without the prompt's last two rules, which raised it), and in 36 of 642 as heard, 20 of 639 with it.
+GRID = "Points are on the screenshot's 1000x1000 grid: x and y each from 0 to 999."
+
 # Delta frames (VLMPlanner.delta): a screenshot after an action can come as the parts of the screen that changed.
 CHANGED = "Changed parts of the screen:"
 DELTA_TEXT = ("- A screenshot may show only the parts of the screen that changed since the last one, after the words "
@@ -140,13 +150,22 @@ PART = {"type": "integer",
                         "`coordinate` is then in that part's own 1000x1000 coordinates.")}
 
 
-def tool(delta: bool = False) -> dict:
-    """The computer_use tool; with delta frames a call may name the changed part its point lies in (PART)."""
-    if not delta:
+def tool(delta: bool = False, own: Sequence[Tool] = ()) -> dict:
+    """The computer_use tool; with delta frames a call may name the changed part its point lies in (PART); the calls of
+    our own (brief.own_tools) are actions of it like the others."""
+    if not (delta or own):
         return TOOL
     f = TOOL["function"]
-    return {**TOOL, "function": {**f, "parameters": {**f["parameters"],
-                                                     "properties": {**f["parameters"]["properties"], "part": PART}}}}
+    props = {**f["parameters"]["properties"], **({"part": PART} if delta else {})}
+    for t in own:
+        a = props["action"]
+        props["action"] = {**a, "description": f"{a['description']}\n* `{t.name}`: {t.text}", "enum": [*a["enum"], t.name]}
+        props |= {arg: {**what, "description": f"Required only by `action={t.name}`: {what['description']}."}
+                  for arg, what in t.args.items()}
+    text = f["description"].replace(NO_LAUNCHER, "") if OPEN_APP in own else f["description"]
+    return {**TOOL, "function": {**f, "description": text, "parameters": {**f["parameters"], "properties": props}}}
+
+
 # What Qwen3.8's chat template writes at the top of the system message when the request thinks, by reasoning effort
 # (medium writes nothing). Thinking switched per request would otherwise make two conversations that part at the
 # first token, each with its own cache; in auto this stands in the system message of every request instead.
@@ -170,18 +189,22 @@ def tools_text(spec: dict) -> str:
             "multiple lines\n</parameter>\n</function>\n</tool_call>\n\n")
 
 
-def system_prompt(today: str, spoken: bool = False, tools: bool = True, batch: bool = False,
-                  terse: bool = False, delta: bool = False, quiet: bool = False, whole: bool = False) -> str:
-    """The system message. tools=False leaves the tool out, for a format whose encoder writes it from the request's
-    tools field (Qwen4). batch: a reply may make several calls, run one after another before the next screenshot
-    (the scaffold's own text asks for a single one). terse: the line before the call is a few words. delta: says how
+def system_prompt(today: str, spoken: bool = False, tools: dict | None = TOOL, batch: bool = False,
+                  terse: bool = False, delta: bool = False, quiet: bool = False, whole: bool = False,
+                  machine: Machine = Machine(), alongside: bool = False, runs_on: str = "") -> str:
+    """The system message. tools: the computer_use tool (see tool), or None for a format whose encoder writes it from the
+    request's tools field (Qwen4). batch: a reply may make several calls, run one after another before the next
+    screenshot (the scaffold's own text asks for a single one). terse: the line before the call is a few words. delta: says how
     a screenshot made of the changed parts reads, and a call may name the part its point lies in (VLMPlanner.delta);
     with whole, the parts come with the whole screen after them, smaller, and points are read off that.
-    quiet: a UI step is the call alone, no words."""
+    quiet: a UI step is the call alone, no words. machine: named where its agent says what it is. alongside: spoken
+    words come while they are being said, and a step chosen from them runs at once (brief.ALONGSIDE_TEXT). runs_on: the
+    model it goes to, named where the planner knows it; who the model is (brief.identity) goes beside the machine, where
+    that says what it is."""
     calls = "One or more <tool_call>...</tool_call> blocks" if batch else "A single <tool_call>...</tool_call> block"
     return (
         "You are a multi-purpose intelligent assistant. Based on my requests, you can use tools to help me complete various tasks.\n\n"
-        + (tools_text(tool(delta and not whole)) if tools else "") +
+        + (tools_text(tools) if tools else "") +
         "<IMPORTANT>\nReminder:\n"
         "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
         "- Required parameters MUST be specified\n"
@@ -189,6 +212,10 @@ def system_prompt(today: str, spoken: bool = False, tools: bool = True, batch: b
            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n") +
         "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
         f"- The current date is {today}.\n"
+        # Who it is and what it runs on, beside the computer it drives, where that computer says what it is: a desktop
+        # that says nothing of itself (an OSWorld guest) keeps the prompt OSWorld's runs were measured with.
+        + (f"- You are {identity(runs_on)}.\n- You operate {machine.called}.\n" if machine.platform else "") +
+        f"- {GRID}\n"
         f"- Collapsed screenshots appear as text: {COLLAPSED}\n"
         + ((DELTA_WHOLE_TEXT if whole else DELTA_TEXT) if delta else "") +
         "</IMPORTANT>\n\n"
@@ -214,17 +241,23 @@ def system_prompt(today: str, spoken: bool = False, tools: bool = True, batch: b
            "- Do not output anything after a tool call.\n") +
         "- Use call_user when you need user information or confirmation.\n"
         "- Use terminate when you want to explicitly end the task with a success or failure status.\n"
-        # 12-19, the Mac: asked in Chinese, Qwen4 said "The user's new instruction seems unrelated to the previous
-        # PowerPoint task. Let me ask for clarification." to the user, and ended in English.
+        # Not told so, the model speaks to the user of the user ("The user's new instruction seems unrelated ..."), and
+        # in English whatever they speak.
         "- A final response, and the text of call_user, go to me as they are: speak to me, in the language I use.\n"
         f"- {WATCH_TEXT}\n"
         "- If the task is infeasible, say so explicitly in the response."
-    ) + ("\n\n" + SPEECH_TEXT if spoken else "")
+    ) + ("\n\n" + SPEECH_TEXT + ("\n\n" + ALONGSIDE_TEXT if alongside else "") if spoken else "")
 
 
-def instruction_prompt(instruction: str, previous: str) -> str:
+def opening(words: str, spoken: bool, before: int = 0) -> str:
+    """The text of the first message: the user's words (brief.laid_out) as the scaffold asks for the next move by them.
+    Words an open microphone heard come alone, as later ones do: asked for a move, the model makes one of any talk.
+    `before`: the steps left out before it."""
+    previous = f"{before} earlier steps, not shown." if before else "None"
+    if spoken:
+        return f"\n{words}" + (f"\n\nPrevious actions:\n{previous}" if before else "")
     return ("\nPlease generate the next move according to the UI screenshot, instruction and previous actions.\n\n"
-            f"Instruction: {instruction}\n\nPrevious actions:\n{previous}")
+            f"{words}\n\nPrevious actions:\n{previous}")
 
 
 # ------------------------------------------------------------------ parsing
@@ -258,6 +291,32 @@ def parse_calls(text: str) -> tuple[str, list[dict]]:
 
 
 STRINGS = {k for k, v in TOOL["function"]["parameters"]["properties"].items() if v.get("type") == "string"}
+TEXT_SO_FAR = re.compile(r"<parameter=text>\n(.*?)(?:\n</parameter>|$)", re.DOTALL)      # what a call types, written so far
+
+
+def _words(reply: str) -> str:
+    """A reply's words, without its calls."""
+    return re.sub(r"<tool_call>.*", "", reply, flags=re.DOTALL)
+
+
+INTENT = re.compile(r"^(?:(?:now|so|actually|first|then|next|ok|okay),? )*(?:let me|let's|i'll|i will|i need to|i should|i can) "
+                    r"(?:(?:now|first|just|also|try|start by) )*", re.IGNORECASE)
+
+
+def meant(thinking: str) -> str:
+    """What the model is about to do, for a reply with no words before its call: the last sentence of its thinking, as
+    a line for the overlay ("Let me click on "Power" first." is "Click on "Power" first.")."""
+    last = re.split(r"(?<=[.!?])\s+|\n", thinking.strip())[-1]
+    said = INTENT.sub("", last)
+    return said[:1].upper() + said[1:]
+
+
+def in_own_form(reply: str) -> str:
+    """A reply with a call written <invoke name="...">, as Qwen4 now and then does, in Qwen's own form."""
+    def call(m: re.Match) -> str:
+        return tool_call_text(m[1], dict(re.findall(r'<parameter name="([^"]*)">(.*?)</parameter>', m[2], re.DOTALL)))
+    return re.sub(r'<invoke name="([^"]*)">(.*?)</invoke>', call, re.sub(r"</?function_calls>\s*", "", reply),
+                  flags=re.DOTALL)
 
 
 def _xml_call(block: str) -> dict | None:
@@ -294,13 +353,6 @@ def _json_call(block: str) -> dict | None:
     return None
 
 
-def _number(v, default: float = 0.0) -> float:
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
 def _xy(call: dict) -> tuple[float, float] | None:
     """The point a call gives in its coordinate, as written (the model's 0..999 square, or a part's)."""
     xy = call.get("coordinate")
@@ -308,7 +360,7 @@ def _xy(call: dict) -> tuple[float, float] | None:
         xy = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", xy)]
     if not (isinstance(xy, (list, tuple)) and len(xy) >= 2):
         return None
-    return _number(xy[0]), _number(xy[1])
+    return number(xy[0]), number(xy[1])
 
 
 def on_screen(calls: list[dict], parts: tuple | None) -> list[dict]:
@@ -330,23 +382,21 @@ def on_screen(calls: list[dict], parts: tuple | None) -> list[dict]:
     return out
 
 
-def _keys(raw) -> list[str]:
+def _keys(raw) -> str:
+    """The combo a call gives, as a list of keys or as text, in its one form (keys.combo)."""
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except json.JSONDecodeError:
-            raw = re.split(r"\s*\+\s*", raw)
-    if not isinstance(raw, list):
-        raw = [raw]
-    out: list[str] = []
-    for k in raw:
-        out += [p.strip(" \"'[]").lower() for p in re.split(r"\s*\+\s*", str(k)) if p.strip(" \"'[]")]
-    return out
+            pass
+    said = "+".join(str(k) for k in raw) if isinstance(raw, list) else str(raw)
+    return keys.combo(said.translate(str.maketrans("", "", " \"'[]")))
 
 
-class EmptyReply(Exception):
+class UnusableReply(Exception):
     """The reply holds neither an action nor words for the user, or it holds the chat format's own markers, or it is
-    garbled: the generation went wrong. The core treats it as a failed request."""
+    garbled, or its call is none of the actions or lacks what they need: the generation went wrong. The core treats it
+    as a failed request."""
 
 
 # How a reply begins when the server computed it on corrupted state: vLLM 0.28 serving a hybrid model (Qwen3.8's
@@ -373,23 +423,28 @@ def to_decision(line: str, call: dict | list[dict] | None, width: float, height:
     Several calls run as one action, in order ("seq"); what is not an action among them (a screenshot, a last
     word) waits for the next turn, which brings the new picture."""
     calls = call if isinstance(call, list) else ([] if call is None else [call])
-    if len(calls) > 1:
-        steps = []
-        for c in calls:
-            d = _decision(line, c, width, height)
-            if d.kind == "act" and d.step is not None and not (d.step.kind == "wait" and not d.step.args.get("seconds")):
-                steps.append(d.step)
-        if len(steps) > 1:
-            return _worded(Decision("act", Step("seq", args={"steps": [{"kind": s.kind, "args": s.args} for s in steps]},
-                                                label=line)), line)
-        if steps:
-            return _worded(Decision("act", steps[0]), line)
-    return _worded(_decision(line, calls[0] if calls else None, width, height, text), line)
+    steps = []
+    for c in calls if len(calls) > 1 else ():
+        d = _decision(line, c, width, height)
+        if d.kind == "act" and d.step is not None and not (d.step.kind == "wait" and not d.step.args.get("seconds")):
+            steps.append(d.step)
+    if len(steps) > 1:
+        d = Decision("act", Step("seq", args={"steps": [{"kind": s.kind, "args": s.args} for s in steps]}, label=line))
+    elif steps:
+        d = Decision("act", steps[0])
+    else:
+        d = _decision(line, calls[0] if calls else None, width, height, text)
+    if wrong := check_decision(d):
+        raise UnusableReply(wrong)
+    return _worded(d, line)
 
 
 def _worded(d: Decision, line: str) -> Decision:
-    """An action with its words for the overlay (brief.named)."""
-    return d if d.kind != "act" or d.step is None else replace(d, step=named(d.step, line))
+    """An action with its words for the overlay (brief.named), a click with the name they give what it clicks."""
+    if d.kind != "act" or d.step is None:
+        return d
+    name = thing_clicked(line) if d.step.kind == "click" else ""
+    return replace(d, step=named(replace(d.step, args={**d.step.args, "name": name}) if name else d.step, line))
 
 
 def _decision(line: str, call: dict | None, width: float, height: float, text: str = "") -> Decision:
@@ -397,7 +452,7 @@ def _decision(line: str, call: dict | None, width: float, height: float, text: s
     if call is None:
         said = text.strip() or line
         if not said or "<|im_start|>" in said or "<parameter" in said or said.startswith(GARBLED):
-            raise EmptyReply(said[:80] or "the reply is empty")
+            raise UnusableReply(said[:80] or "the reply is empty")
         return Decision("say", text=said)
     action = re.sub(r"[\s-]+", "_", str(call.get("action", "")).strip().lower())   # "Left_click", "left click"
 
@@ -417,41 +472,39 @@ def _decision(line: str, call: dict | None, width: float, height: float, text: s
         button, count = CLICKS[action]
         args = {**point(), "button": button, "count": count}
         if call.get("text"):
-            args["hold"] = "+".join(_keys(call["text"]))
+            args["hold"] = _keys(call["text"])
         return Decision("act", Step("click", args=args, label=label))
     if action in ("mouse_move", "left_click_drag"):
-        at = point()
-        if not at:
-            return Decision("say", text=tr("The model's {action} gave no point.", action=action))
-        return Decision("act", Step("move" if action == "mouse_move" else "drag", args=at, label=label))
+        return Decision("act", Step("move" if action == "mouse_move" else "drag", args=point(), label=label))
     if action in ("left_mouse_down", "left_mouse_up"):
         return Decision("act", Step("mouse_down" if action == "left_mouse_down" else "mouse_up", args=point(),
                                     label=label))
     if action == "type":
-        return Decision("act", Step("type", args={"text": str(call.get("text", ""))}, label=label))
+        return Decision("act", Step("type", args={"text": str(call["text"])} if "text" in call else {}, label=label))
+    combo = _keys(call.get("keys", []))
     if action == "key":
-        return Decision("act", Step("keys", args={"combo": "+".join(_keys(call.get("keys", [])))}, label=label))
+        return Decision("act", Step("keys", args={"combo": combo} if combo else {}, label=label))
     if action in ("key_down", "key_up"):
-        keys = _keys(call.get("keys", []))
-        if not keys:
-            return Decision("say", text=tr("The model's {action} gave no key.", action=action))
-        return Decision("act", Step(action, args={"key": keys[0]}, label=label))
+        return Decision("act", Step(action, args={"key": combo.split("+")[0]} if combo else {}, label=label))
     if action in ("scroll", "hscroll"):
-        args = {"amount": int(_number(call.get("pixels"))), "axis": "h" if action == "hscroll" else "v", **point()}
+        args = {"amount": int(number(call.get("pixels"))), "axis": "h" if action == "hscroll" else "v", **point()}
         if call.get("text"):
-            args["hold"] = "+".join(_keys(call["text"]))
+            args["hold"] = _keys(call["text"])
         return Decision("act", Step("scroll", args=args, label=label))
     if action == "wait":
-        return Decision("act", Step("wait", args={"seconds": max(0.0, min(_number(call.get("time"), 1.0), 10.0))},
-                                    label=label))
+        return Decision("act", Step("wait", args={"seconds": wait_seconds(call.get("time"))}, label=label))
     if action == "screenshot":      # nothing to do: the next turn brings a new picture anyway
         return Decision("act", Step("wait", args={"seconds": 0.0}, label=label))
+    if action == OPEN_APP.name:
+        return Decision("act", replace(next(iter(open_app(call)), Step("activate_app")), label=label))
+    if action == STAY_QUIET.name:
+        return Decision("say")
     if action == "call_user":
         return Decision("say", text=str(call.get("text", "")) or line)
     if action == "terminate":
         ok = str(call.get("status", "success")).lower() not in ("failure", "fail", "failed", "infeasible")
         return Decision("done", text=line) if ok else Decision("say", text=line or tr("This was not done."))
-    return Decision("say", text=tr("The model gave an action it does not know: {action}", action=action))
+    return Decision("act", Step(action, label=label))       # none of the tool's: to_decision refuses it
 
 
 # ---------------------------------------------------------------- the planner
@@ -479,7 +532,7 @@ class Turn:
 
 
 @dataclass
-class VLMPlanner:
+class VLMPlanner(ModelPlanner):
     url: str                   # .../v1
     model: str
     key: str = ""
@@ -502,9 +555,11 @@ class VLMPlanner:
     server_continues: bool = False  # qwen4: the server continues a final message (CONT=1), so bare writes the
                                     # opening there too (BARE_QWEN4); vLLM's own Qwen4 renderer refuses it
     spoken: bool = False       # the request is spoken: the system prompt says how speech comes in
+    alongside: bool = False    # spoken words come while they are being said (see the module docstring)
     regroup: str = "end"       # when an utterance goes back whole where it began: "end" once said, "beat" at every picture
     warm_up: bool = True       # prefill the settled conversation once the words stop changing (see warm)
-    warmups: list = field(default_factory=list)   # (seconds, prompt_tokens, cached_tokens) of each warm-up
+    machine: Machine = Machine()    # the computer it drives: named in the system prompt, its own calls offered (tool)
+    runs_on: str = ""          # the model it runs on as the system prompt names it ("qwen4-35b-a3b"); "" names none
     max_tokens: int = 4096
     timeout: float = 120.0
     image_max: int = 20        # screenshots kept as pictures; older ones collapse to text (the scaffold's numbers)
@@ -519,8 +574,9 @@ class VLMPlanner:
                                # those parts alone (frames.changed_parts), read against the screen last shown
     delta_whole: int = 0       # delta: above 0, the parts come with the whole screen after them this many pixels wide
                                # (frames.shrunk), and the model reads its points off that
-    calls: list[Call] = field(default_factory=list)
     _heard: Words = Words()    # the words the model saw last
+    _warmed: tuple = ()        # the words last warmed, how many turns the conversation had then, and the picture
+    _latest: str = ""          # the newest picture a request carried since the last reply joined the conversation
     _turns: list[Turn] = field(default_factory=list)
     _folded: int = 0
     _dropped: int = 0          # the first turns, left out of the conversation altogether (see _trim)
@@ -530,15 +586,17 @@ class VLMPlanner:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _cancelled: set[str] = field(default_factory=set)
     _open: dict = field(default_factory=dict)      # request -> its reply's stream while it comes in (see cancel)
-    _warmed: tuple = ()        # the words last warmed, how many turns the conversation had then, and the picture
-    _latest: str = ""          # the newest picture a request carried since the last reply joined the conversation
     _held: set = field(default_factory=set)        # uuids of the pictures the server has had
     _uids: dict = field(default_factory=dict)      # picture (base64) -> its uuid
-    resalted: list = field(default_factory=list)   # requests whose reply came back garbled and were asked again
     _salt: str = ""            # the prefix-cache salt every request carries once a reply has come back garbled
     _first: dict = field(default_factory=dict)     # request -> when the first word of its latest reply came
     _canvas: object = None     # delta: the screen as the model was last shown it (an RGB array)
     _base: int = 0             # delta: the step whose picture last went whole; parts are read against it and after
+    _released: int = 0         # the first turns whose pictures are let go (see _release)
+
+    @property
+    def address(self) -> str:
+        return self.url
 
     def __call__(self, req: Plan) -> Decision:
         return self._step(req)
@@ -574,26 +632,46 @@ class VLMPlanner:
                 if turn.parts is None:
                     self._base = len(self._turns)
             ahead = self._fold_ahead()
+            self._release()
         if ahead:
             self._background(ahead)
+
+    def _release(self) -> None:
+        """Let go of the pictures that will not go out again: those of the turns collapsed for good (folding only
+        grows), but the newest turn's, which the next request compares with its own (see _thinks), and those of
+        requests given up. Once a reply joins the conversation the requests asked alongside it are void, so none still
+        out can need one of them sent whole (see _whole). Kept, they would fill the memory of a long session (about
+        200 KB a step)."""
+        upto = min(self._folded, len(self._turns) - 1)
+        for t in self._turns[self._released:upto]:
+            t.image = ""
+            if t.parts:
+                t.parts = tuple((place, "", rest) for place, _, rest in t.parts)
+        self._released = max(self._released, upto)
+        kept = {url for t in self._turns[self._released:] for url in self._pictures(t)}
+        for url in self._uids.keys() - kept:
+            self._held.discard(self._uids.pop(url))
+
+    def _pictures(self, t: Turn) -> list[str]:
+        """What a turn's picture goes out as: whole, or its changed parts (and the whole after them, smaller)."""
+        if t.parts is None:
+            return [t.image]
+        return [url for _, url, _ in t.parts] + ([shrunk(t.image, self.delta_whole)] if t.parts and self.delta_whole else [])
 
     def _fold_ahead(self) -> list[dict] | None:
         """When the next request collapses pictures: the conversation as it will read, through the newest picture
         (the one the reply just accepted answered), to prefill while the action runs. A fold changes the conversation
-        from its first collapsed picture on, so the request after it computes the pictures kept all over again (12-18,
-        2048: one move in ten took 2.3 to 3.2 s, the rest 1.2 s); begun here, that work overlaps the action and the
-        look after it. Only when the warm-up reads the template as the next request will (thinking always on, always
-        off, or by budget).
+        from its first collapsed picture on, so the request after it computes the pictures kept all over again, and
+        takes two to three times as long as the others; begun here, that work overlaps the action and the look after
+        it. Only where it reads the template as the next request will (thinking always on, always off, or by budget).
         It stops at the picture, before the reply: llama-server continues a conversation that ends on a reply, and
         refuses one with a call in it (400), and a reply closed by a message after it leaves the hybrid model no
-        state to go back to (12-19, 20 steps on GB10, the request after the fold: 1272 of 25767 tokens cached).
-        Through the picture, the request after computes the reply and the new picture alone: 2162 tokens, 2.3 s
-        in place of 24.9 s. On vLLM the reply is the only extra."""
+        state to go back to: the request after would find next to nothing cached. Through the picture, it computes the
+        reply and the new picture alone, a tenth of the time. On vLLM the reply is the only extra."""
         if (not self.warm_up or self.delta > 0 or self._fold() <= self._folded
                 or not (self.think in ("on", "off") or self._budgeted())):
             return None
-        last = self._turns[-1]
-        messages = self._messages(last.image, self._layout() + [""])
+        messages = self._messages(self._turns[-1].image, self._layout() + [""])
         reply = max(i for i, m in enumerate(messages) if m["role"] == "assistant")
         return _warm_cut(messages[:reply], True) if any(map(_pictured, messages[:reply])) else None
 
@@ -630,61 +708,56 @@ class VLMPlanner:
                 self._trim(over=True)
                 messages = self._messages(image, words, note, parts)
             reply, reasoning, usage, finish = self._post(messages, req.request, think=think)
+        around = run[-period] if period else ""      # the call that would go on round the loop the note told of
+        asked: set[str] = set()
+        while req.request not in self._cancelled:
+            why = next((w for w in self._amiss(reply, finish, think, around, req.partial) if w not in asked), "")
+            if not why:
+                break
+            asked.add(why)
+            self.calls.append(self._call(req.request, t0, usage, reply, why, think))    # it goes in the trace only
+            t0, think = time.monotonic(), THINK_AGAIN.get(why, think or self.think == "auto")
+            reply, reasoning, usage, finish = self._post(messages, req.request, think=think,
+                                                         temperature=0.0 if why in THINK_AGAIN else SAMPLED)
         line, call = parse_calls(reply)
-        if think and finish == "length" and not call and req.request not in self._cancelled:
-            # Thinking ran to the reply's cap and the reply never began (12-20: 4096 tokens of thinking, asked three
-            # times, the same each time under greedy decoding, then stuck). Ask once more without thinking; the first
-            # reply goes in the trace only, marked "overthought".
-            self.calls.append(self._call(req.request, t0, usage, reply, "overthought", think))
-            t0, think = time.monotonic(), False
-            reply, reasoning, usage, finish = self._post(messages, req.request, think=False)
-            line, call = parse_calls(reply)
-        if (self.recheck and self.think == "auto" and not think and not call and not req.partial
-                and req.request not in self._cancelled):
-            # The last word of the task, said without thinking: ask for it again with thinking (the same conversation,
-            # so the server reuses its prefix); the first reply goes in the trace only, marked "rethought".
-            self.calls.append(self._call(req.request, t0, usage, reply, "rethought", False))
-            t0, think = time.monotonic(), True
-            reply, reasoning, usage, finish = self._post(messages, req.request, think=True)
-            line, call = parse_calls(reply)
-        if (period and call and json.dumps(call, sort_keys=True) == run[-period]
-                and req.request not in self._cancelled):
-            # The reply goes on round the loop the note told of. Each round adds a copy of the same reply to the
-            # history, and greedy decoding copies it again even after thinking says otherwise (12-17 R2: a click on
-            # the same dock icon 250 times, every think after the first naming the sidebar entry to click instead).
-            # Ask once more, sampled (LOOP_TEMPERATURE); the first reply goes in the trace only, marked "looped".
-            self.calls.append(self._call(req.request, t0, usage, reply, "looped", think))
-            t0, think = time.monotonic(), think or self.think == "auto"
-            reply, reasoning, usage, finish = self._post(messages, req.request, think=think,
-                                                         temperature=LOOP_TEMPERATURE)
-            line, call = parse_calls(reply)
-        s = req.observation.screen
-        if (call and miscalled(line, to_decision(line, on_screen(call, shown), s.width, s.height).step)
-                and req.request not in self._cancelled):
-            # The words name one mouse button and the call clicks with another (12-19: "middle-click the tab" called
-            # as left_click). Ask once more, sampled and thinking when it may; the first reply goes in the trace only,
-            # marked "miscalled". If the words and the call still differ, the call runs and the overlay says what it
-            # does (brief.named).
-            self.calls.append(self._call(req.request, t0, usage, reply, "miscalled", think))
-            t0, think = time.monotonic(), think or self.think == "auto"
-            reply, reasoning, usage, finish = self._post(messages, req.request, think=think,
-                                                         temperature=LOOP_TEMPERATURE)
-            line, call = parse_calls(reply)
+        line = line or (meant(reasoning) if call else "")
         full = (f"<think>\n{reasoning}\n</think>\n\n" if reasoning else "") + reply
         self.calls.append(replace(self._call(req.request, t0, usage, full,
                                              "cancelled" if req.request in self._cancelled else finish, think),
                                   parts=-1 if parts is None else len(parts)))
-        d = to_decision(line, on_screen(call, shown), s.width, s.height,
-                        re.sub(r"<tool_call>.*", "", reply, flags=re.DOTALL))
-        # Waiting while the user speaks changes nothing on the screen: the next beat asks again, with the words
-        # heard by then in place of these. A reply the core no longer wants leaves no trace either.
-        waiting = req.partial and (d.kind != "act" or d.step is None or d.step.kind == "wait")
+        s = req.observation.screen
+        d = to_decision(line, on_screen(call, shown), s.width, s.height, _words(reply))
         with self._lock:
-            if req.request not in self._cancelled and not waiting:
+            if req.request not in self._cancelled and not only_waits(req, d):       # else it leaves no trace
                 turn = Turn(image, reply, reasoning, words=now, seen=len(req.history), called=bool(call),
                             ended=d.kind != "act", parts=parts, glance=glanced)
                 self._pending[req.request] = (turn, note, canvas)
         return d
+
+    def _amiss(self, reply: str, finish: str, think: bool, around: str, partial: bool = False) -> Iterator[str]:
+        """What is wrong with a reply, for each of which it is asked for once more.
+        overthought: its thinking ran to the reply's cap and the reply never began, as it would each time.
+        rethought (recheck): the last word of the task, said without thinking (not while the user is still speaking:
+        then it is no last word).
+        looped: it goes on round a loop (`around`, its next call). Each round adds a copy of the same reply to the
+        history, and greedy decoding copies it again even when the thinking before it says to do something else.
+        unusable: it holds neither a call that can run nor words for the user.
+        miscalled: its words name one mouse button and its call clicks with another. If they still differ, the call runs
+        and the overlay says what it does (brief.named)."""
+        line, call = parse_calls(reply)
+        if think and finish == "length" and not call:
+            yield "overthought"
+        if self.recheck and self.think == "auto" and not think and not call and not partial:
+            yield "rethought"
+        if around and json.dumps(call, sort_keys=True) == around:
+            yield "looped"
+        try:
+            step = to_decision(line, call, 1000, 1000, _words(reply)).step
+        except UnusableReply:
+            yield "unusable"
+        else:
+            if call and miscalled(line, step):
+                yield "miscalled"
 
     def check_done(self, c: CheckDone) -> tuple[bool, str]:
         """A second look at the model's last word on a task (protocol.CheckDone): the user's words, its words and the
@@ -702,12 +775,18 @@ class VLMPlanner:
         return check_answer(self._answer(body)[0])
 
     def check_yes(self, c: CheckYes) -> bool:
-        """Whether the user's words say yes to the step put to them (protocol.CheckYes), in a request of its own
-        without thinking (brief.YES_QUESTION)."""
-        body = {"model": self.model, "max_tokens": 64, "temperature": 0.0,
-                "messages": [{"role": "user", "content": yes_question(c)}],
-                "chat_template_kwargs": {"enable_thinking": False}, **self._ollama(False)}
-        return yes_answer(*self._answer(body))
+        """Whether the user's words say yes to the step put to them (brief.YES_QUESTION)."""
+        return yes_answer(*self._question(yes_question(c), 64))
+
+    def heard_talk(self, words: str) -> bool:
+        """Whether words heard with nothing going on were said to somebody else (brief.TALK_QUESTION)."""
+        return is_talk(self._question(TALK_QUESTION.format(words=words), 8)[0])
+
+    def _question(self, text: str, tokens: int) -> tuple[str, str]:
+        """The answer to a question asked by itself, without thinking or a picture."""
+        return self._answer({"model": self.model, "max_tokens": tokens, "temperature": 0.0,
+                             "messages": [{"role": "user", "content": text}],
+                             "chat_template_kwargs": {"enable_thinking": False}, **self._ollama(False)})
 
     def _answer(self, body: dict) -> tuple[str, str]:
         """The text of a reply asked for in one piece (the second looks), and why it stopped."""
@@ -716,10 +795,11 @@ class VLMPlanner:
         return choice["message"].get("content") or "", choice.get("finish_reason") or ""
 
     def _request(self, body: dict) -> urllib.request.Request:
-        return urllib.request.Request(self.url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
-                                      method="POST", headers={"Content-Type": "application/json",
-                                                              **({"Authorization": f"Bearer {self.key}"} if self.key
-                                                                 else {})})
+        req = urllib.request.Request(self.url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
+                                     method="POST", headers={"Content-Type": "application/json"})
+        if self.key:                               # a redirect does not take it along to another host
+            req.add_unredirected_header("Authorization", f"Bearer {self.key}")
+        return req
 
     def _call(self, request: str, t0: float, usage: dict, reply: str, finish: str, think: bool) -> Call:
         first = self._first.pop(request, None)
@@ -748,6 +828,31 @@ class VLMPlanner:
         self._background(messages)
         return True
 
+    def prefill(self, req: Plan) -> bool:
+        """Read the request `req` would make into the server's cache: its words taken as final, its picture the screen
+        as it is now, the conversation laid out as the request after the final will have it; continued by one token, so
+        the reply is not asked for. The plan from the same words on the same screen then finds all of it cached but the
+        opening of the reply. Nothing joins the conversation, and a failure changes nothing. False where the request
+        after would not read it the same: thinking switched per request (auto) in Qwen4's template, which writes it on
+        the first line, or parts of a screen (delta), which depend on the screen last shown."""
+        if not self.warm_up or self.delta > 0 or (self.dialect == "qwen4" and self.think == "auto" and not self._budgeted()):
+            return False
+        now = Words.of(req)
+        image = data_url(req.observation)
+        glanced = glance(image)
+        with self._lock:
+            if not self._today:
+                self._today = screen_date(req.observation)
+            note = self._note(req.history, glanced, req.unfinished)
+            words = self._layout(now)
+            self._trim()
+            run = self._run()
+            period, rounds = loop_of(run) if self._came_back(glanced) else (0, 0)
+            self._hush(period * rounds)
+            messages = self._messages(image, words, note, None)
+        self._prefill(messages)
+        return True
+
     def _background(self, messages: list[dict]) -> None:
         threading.Thread(target=self._prefill, args=(messages,), daemon=True).start()
 
@@ -771,29 +876,23 @@ class VLMPlanner:
             self.warmups.append((round(time.monotonic() - t0, 3), 0, 0))
 
     def _thinks(self, now: Words, note: str, image: str) -> bool:
-        """Whether this request asks the model to think. "auto" thinks when the words have just come whole (a
-        typed request, or the user has just finished speaking) and when the model may be stuck: its last action
-        was not carried out, left the screen as it was, or repeated the one before; while the user is still
+        """Whether this request asks the model to think. "auto" thinks when the user has just said something (a new
+        utterance, or the words of one it saw still coming have come whole), and when the model may be stuck: its last
+        action was not carried out, left the screen as it was, or repeated the one before; while the user is still
         speaking, only the last of these (a model that copies its last step while the words come goes on copying it
         after they end), and on ordinary steps it acts without (with recheck, a last word said without thinking is
-        asked for again, see _step). With final_think "changed", the user finishing is no reason by itself: words that
-        come final as the model last acted on them while they spoke make an ordinary step."""
+        asked for again, see _step). With final_think "changed", the words coming whole is no reason by itself: words
+        that come final as the model last acted on them while they spoke make an ordinary step."""
         if self.think != "auto":
             return self.think != "off"
         if now.partial:
             return self._repeated()
-        if not self._turns or now != self._heard:
-            unchanged = (self.final_think == "changed" and self._turns and self._heard.partial
-                         and now.ids == self._heard.ids
-                         and bare(" ".join(now.said)) == bare(" ".join(self._heard.said)))
-            if not unchanged:        # under "changed", words that only came final are an ordinary step
-                return True
-        if note:
+        whole = self._heard.partial and not (self.final_think == "changed" and now.ids == self._heard.ids
+                                             and bare(" ".join(now.said)) == bare(" ".join(self._heard.said)))
+        if note or not self._turns or now.upto != self._heard.upto or whole:
             return True
         last = self._turns[-1]
-        if last.called and last.image == image:
-            return True
-        return self._repeated()
+        return last.called and last.image == image or self._repeated()
 
     def _repeated(self) -> bool:
         """Whether the model's last two calls are the same call."""
@@ -802,7 +901,7 @@ class VLMPlanner:
 
     def _layout(self, now: Words | None = None) -> list[str]:
         """The user's words with each picture: the turns' and, given what has been heard by now, the new one's."""
-        return laid_out([t.words for t in self._turns] + ([now] if now is not None else []), self.regroup)
+        return laid_out([t.words for t in self._turns] + ([now] if now is not None else []), self.spoken, self.regroup)
 
     def _note(self, history: tuple[Record, ...], glanced: object = None, unfinished: str = "") -> str:
         """What to tell the model with the next picture about its last action: nothing when it went through,
@@ -817,19 +916,19 @@ class VLMPlanner:
         new = history[self._turns[-1].seen:]
         why = not_carried_out(new, "The previous action")
         if why and new and new[-1].reason == OFF_SCREEN:
-            # 12-20: told only that, a model that wrote a point in pixels went on looking for the screen's edge
-            return f"{why} {OFF_GRID}"
+            # Told only that, a model that wrote its point in pixels goes on looking for the screen's edge.
+            return f"{why} {GRID}"
         if why:
             return why
         return round_and_round(self._run()) if self._came_back(glanced) else ""
 
     def _came_back(self, glanced: object) -> bool:
         """Whether the latest calls go round a loop (protocol.period) and the screen is back where it was one round
-        ago: the same keys over and over while the screen moves on (arrow keys in a game) are no loop. 12-18, 2048
-        on the Mac: a third of the moves were taken for a loop and asked again, 0.65 s each, the same move back."""
+        ago: the same keys over and over while the screen moves on (arrow keys in a game) are no loop, and asked again
+        they come back the same."""
         p = loop_of(self._run())[0]
         # Back where it was one round ago, or two: cmd+tab pressed again and again goes between two apps, the
-        # screen coming back every other press (12-18, 25 presses on the way to a third app).
+        # screen coming back every other press.
         return bool(p) and any(len(self._turns) >= k and same_screen(self._turns[-k].glance, glanced)
                                for k in range(p, LONGEST_LOOP + 1, p))
 
@@ -883,14 +982,18 @@ class VLMPlanner:
             return {"thinking_token_budget": 0}
         return {"thinking_token_budget": self.think_cap} if think and self.think_cap and self.dialect == "qwen4" else {}
 
+    def _tool(self) -> dict:
+        return tool(self.delta > 0 and not self.delta_whole, own_tools(self.machine, self.spoken))
+
     def _tools(self) -> dict:
         """The request's tools field: Qwen4's encoder writes the tool from it (qwen3 has it in the system prompt)."""
-        return {"tools": [tool(self.delta > 0 and not self.delta_whole)]} if self.dialect == "qwen4" else {}
+        return {"tools": [self._tool()]} if self.dialect == "qwen4" else {}
 
     def _system(self) -> str:
-        text = system_prompt(self._today, self.spoken, tools=self.dialect == "qwen3", batch=self.batch,
-                             terse=self.terse, delta=self.delta > 0, quiet=self.quiet or self.bare,
-                             whole=self.delta > 0 and self.delta_whole > 0)
+        text = system_prompt(self._today, self.spoken, tools=self._tool() if self.dialect == "qwen3" else None,
+                             batch=self.batch, terse=self.terse, delta=self.delta > 0, quiet=self.quiet or self.bare,
+                             whole=self.delta > 0 and self.delta_whole > 0, machine=self.machine,
+                             alongside=self.alongside, runs_on=self.runs_on)
         lead = (REASONING_INSTRUCTIONS.get(self.effort or "xhigh", "")
                 if self.think == "auto" and self.dialect == "qwen3" else "")
         return f"{lead}\n\n{text}" if lead else text
@@ -904,10 +1007,9 @@ class VLMPlanner:
 
     def _hush(self, n: int) -> None:
         """The last n turns go round a loop: from now on they go back as their calls alone. Their words and thinking
-        are the same each time, and the model copies them once more word for word whatever the next picture says,
-        sampled too (12-18: a click on X's compose box nine times, each reply the same 339 tokens, the asks again at
-        LOOP_TEMPERATURE as well); with the calls alone there is nothing to copy. The prefix changes from the first of
-        them, once a loop."""
+        are the same each time, and the model copies them once more word for word whatever the next picture says, even
+        sampled; with the calls alone there is nothing to copy. The prefix changes from the first
+        of them, once a loop."""
         for t in self._turns[len(self._turns) - n:] if n else ():
             t.hushed = True
 
@@ -916,7 +1018,7 @@ class VLMPlanner:
         more than ROOM of it, or (over) the server refused one as too long. The older half of the turns whose pictures
         have collapsed go (each is a line of words and its calls by then), or the older half of all when none have;
         the first message then says how many steps are left out. It happens once in a long while, and the new prefix
-        holds until the next time (12-18: 2048 for 150 requests, the turns' thinking past the 131072-token window)."""
+        holds until the next time."""
         sizes = [c.prompt_tokens for c in self.calls[self._trimmed:] if c.prompt_tokens]
         if not (over or (sizes and sizes[-1] > ROOM * self.context)):
             return
@@ -980,10 +1082,10 @@ class VLMPlanner:
             picture = ([{"type": "text", "text": COLLAPSED}] if step <= self._folded
                        else self._shown(images[i], shown[i], firsts[i]))
             if i == self._dropped:
-                previous = f"{i} earlier steps, not shown." if i else "None"
                 said = "\n".join(w for w in words[1:i + 1] if w)      # with the steps left out too: none of it is lost
                 told = note if i == len(self._turns) else ""      # every turn before it dropped: the note goes here
-                msgs.append({"role": "user", "content": picture + [{"type": "text", "text": instruction_prompt(words[0], previous)}]
+                msgs.append({"role": "user", "content": picture
+                             + [{"type": "text", "text": opening(words[0], self.spoken, i)}]
                              + [{"type": "text", "text": "\n" + s} for s in (said, told) if s]})
             elif not self._turns[i - 1].called:
                 # The reply before was words to the user: the user speaks next, with a new picture, and what a second
@@ -1017,8 +1119,8 @@ class VLMPlanner:
         """Turn i's reply as it goes back: in qwen3 the text with its call in Qwen's XML form; in qwen4 the words
         before the call, and the calls as structured tool calls."""
         t = self._turns[i]
-        # A turn whose picture has collapsed goes back without its thinking, which is most of a reply (12-18, 2048:
-        # three quarters of what the model wrote); it goes at the fold, so the cached prefix breaks no more often.
+        # A turn whose picture has collapsed goes back without its thinking, which is most of a reply; it goes at the
+        # fold, so the cached prefix breaks no more often.
         reasoning = "" if i + 1 <= self._folded or t.hushed else t.reasoning
         if self.dialect == "qwen3":
             text = t.reply[t.reply.find("<tool_call>"):] if t.hushed and "<tool_call>" in t.reply else t.reply
@@ -1026,13 +1128,12 @@ class VLMPlanner:
                     **({"reasoning": reasoning} if reasoning else {})}
         calls = parse_calls(t.reply)[1]
         # Under bare a reply with calls goes back as its calls alone. Qwen4 writes words before a call much as its
-        # own earlier replies in the conversation have them, whatever the system prompt asks (12-17 bench, 41 steps:
-        # 75 tokens a reply with the words kept, 49 with them gone, the call alone).
+        # own earlier replies in the conversation have them, whatever the system prompt asks: with them kept a reply
+        # is half as long again.
         words = "" if (self.bare or t.hushed) and calls else re.sub(r"<tool_call>.*?(?:</tool_call>|$)", "", t.reply,
                                                       flags=re.DOTALL).strip()
         # The thinking goes under both names: vLLM's Qwen4 build reads "reasoning" and drops "reasoning_content",
-        # llama-server reads "reasoning_content" alone (12-18, the same request: vLLM 5588 tokens with it, 5526
-        # without; llama.cpp had never shown the model its earlier thinking).
+        # llama-server reads "reasoning_content" alone.
         return {"role": "assistant", "content": words, "reasoning": reasoning, "reasoning_content": reasoning,
                 **({"tool_calls": [{"id": f"call_{i}_{k}", "type": "function",
                                     "function": {"name": "computer_use", "arguments": json.dumps(c, ensure_ascii=False)}}
@@ -1080,6 +1181,14 @@ class VLMPlanner:
                 if self._open.get(request) is r:
                     del self._open[request]
 
+    def _tell(self, request: str, content: str, calls: dict[int, dict]) -> None:
+        """Tells `writing` how far a reply has come: the text its calls type, in the form its server gives them, else
+        its words. One that is still thinking has come nowhere, and is on its way all the same."""
+        if self.writing is None or not request:
+            return
+        typed = to_type(" ".join(c["arguments"] for c in calls.values())) or "\n".join(TEXT_SO_FAR.findall(content))
+        self.writing(request, typed or content.split("<tool_call>", 1)[0].strip(), bool(typed))
+
     def _salted(self) -> dict:
         """The cache salt, once there is one (see GARBLED)."""
         return {"cache_salt": self._salt} if self._salt else {}
@@ -1125,6 +1234,7 @@ class VLMPlanner:
                             f = tc.get("function") or {}
                             slot["name"] += f.get("name") or ""
                             slot["arguments"] += f.get("arguments") or ""
+                    self._tell(request, content, calls)
                     if (reasoning or content)[:64].lstrip().startswith(GARBLED):
                         garbled = True
                         break
@@ -1146,7 +1256,7 @@ class VLMPlanner:
                 self._salt = "osd-" + os.urandom(8).hex()
                 self.resalted.append(request)
             return self._post(messages, request, think, again=False, temperature=temperature)
-        reply = (opening + content).strip()
+        reply = in_own_form((opening + content).strip())
         # Put a lifted call back in Qwen's own form, so the history shows the model what it wrote.
         for k in sorted(calls):
             try:
@@ -1157,8 +1267,10 @@ class VLMPlanner:
         return reply, reasoning.strip(), usage, finish
 
 
-OFF_GRID = "Points are on a 1000x1000 grid, the screen's or the part's: x and y each from 0 to 999."
-LOOP_TEMPERATURE = 0.8   # a reply that goes on round a loop is asked again at this temperature (see VLMPlanner._step)
+# A reply with something wrong with it (VLMPlanner._amiss) is asked for once more, the conversation the same, so the
+# server reuses its prefix: with or without thinking as here, or else sampled, for greedy decoding would give it again.
+THINK_AGAIN = {"overthought": False, "rethought": True}
+SAMPLED = 0.8            # the temperature
 REPLY_THINKING = 512     # tokens the second look at an ending in words may think (see VLMPlanner.check_done)
 ROOM = 0.75              # share of the server's window a request may fill before the oldest turns go (VLMPlanner._trim)
 

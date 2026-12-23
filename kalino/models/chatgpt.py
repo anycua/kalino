@@ -12,7 +12,7 @@ file, readable by the user alone): access tokens last an hour, refresh tokens ro
 reads and refreshes that one grant, one at a time (flock on a lock file beside it).
 Requests go to the public Responses API with the access token, never stored, over WebSockets: on this route a
 connection is the prompt cache's group, and over HTTP every request is given a group of its own, so none reads
-another's cache (12-20: 0 tokens read in every HTTP request, 2415 of 2418 from the second request on a WebSocket). A
+another's cache (no token of any, against all but the new ones from the second request on a WebSocket). A
 connection serves one request at a time, so requests under way at once each take one of their own (Sockets). A plan
 error is reported as it is: there is no other way to pay to fall back on. compact() has the API summarize a
 conversation (a compaction_trigger item after it): one compaction item comes back, encrypted, and goes first in the
@@ -21,7 +21,6 @@ requests after it in place of what it summarized.
 from __future__ import annotations
 
 import base64
-import fcntl
 import hashlib
 import http.server
 import json
@@ -35,12 +34,14 @@ import uuid
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 
 import jwt
 from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.protocol import State
 from websockets.sync.client import connect
 
+from ..base import locks
 from ..base.places import CONFIG
 from ..base.vault import read_secret as _read, write_secret as _write
 from . import api
@@ -56,8 +57,7 @@ SOCKET_LIFE = 55 * 60.0          # seconds a connection is used for: the API end
 SOCKETS = 4                      # connections at most: one for each request under way at once
 # Seconds a request given up may go on before its connection is closed. A step's reply is in by about two, so one
 # still coming is long (a program typed out takes half a minute) and would hold one of the SOCKETS that long, while
-# the requests after it wait (12-20: four such held all of them for 30 s); one that ends sooner keeps its connection,
-# and its cache, for the next request.
+# the requests after it wait; one that ends sooner keeps its connection, and its cache, for the next request.
 DROP_AFTER = 4.0
 CONNECTION_LIMIT = "websocket_connection_limit_reached"
 FINAL = ("response.completed", "response.incomplete", "response.failed")
@@ -113,11 +113,17 @@ def _post(url: str, form: dict) -> dict:
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")[:500]
         raise SignInError(f"{url} answered {e.code}: {body}") from None
+    except OSError as e:                     # no network, a proxy, a certificate: said in a line
+        raise SignInError(f"{urllib.parse.urlsplit(url).netloc} could not be reached "
+                          f"({getattr(e, 'reason', e)})") from None
 
 
 def verify_id_token(id_token: str, client_id: str, nonce: str = "") -> dict:
     """The ID token's claims once its signature (OpenAI's JWKS), issuer, audience, expiry and nonce check out."""
-    key = jwt.PyJWKClient(JWKS).get_signing_key_from_jwt(id_token).key
+    try:
+        key = jwt.PyJWKClient(JWKS).get_signing_key_from_jwt(id_token).key
+    except jwt.PyJWKClientConnectionError as e:
+        raise SignInError(f"OpenAI's signing keys could not be fetched ({e})") from None
     claims = jwt.decode(id_token, key, algorithms=["RS256"], audience=client_id, issuer=ISSUER,
                         options={"require": ["exp", "iss", "aud", "sub"]})
     if nonce and claims.get("nonce") != nonce:
@@ -247,7 +253,7 @@ class Session:
         """A new access token; one process at a time, and none when another one has just refreshed."""
         self.store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)    # the grant may be in the keychain alone
         with self._lock, open(self.store.with_name(self.store.name + ".lock"), "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            locks.hold(lock)
             g = self.grant()
             if used and g["refresh_token"] != used and g.get("expires_at", 0) - 120 > time.time():
                 return g["access_token"]                     # someone else refreshed it meanwhile
@@ -263,9 +269,8 @@ class Session:
 
 
 # What each kind of output item takes back as input (store is off, so items go back whole): only these, the fields an
-# input item takes (the output's others, its status and the id of an item never stored, the plan turns down; 12-19
-# the SDK's parsed_arguments drew its 400 on every request after the first), and a message's parts only their kind
-# and words.
+# input item takes (the plan turns down the output's others, its status and the id of an item never stored), and a
+# message's parts only their kind and words.
 TAKES_BACK = {"function_call": ("type", "call_id", "name", "arguments"), "message": ("type", "role", "content"),
               "reasoning": ("type", "id", "summary", "encrypted_content")}
 PART_TAKES_BACK = ("type", "text", "refusal")
@@ -335,16 +340,38 @@ class Sockets:
                 finally:
                     self._waiting -= 1
         try:
+            return self._dial(token, timeout)
+        except BaseException:
+            self.give(None)
+            raise
+
+    def ahead(self, token: Callable[[], str], timeout: float) -> None:
+        """One opened in the background for a request about to come, when none is open or being opened: the first
+        request, or one after a pause the API ended the last in."""
+        with self._turn:
+            free = [s for s in self._idle if s.ws.state is State.OPEN and time.monotonic() - s.opened < SOCKET_LIFE]
+            if self._busy or free:
+                return
+            self._busy += 1
+
+        def dial() -> None:
+            s = None
+            try:
+                s = self._dial(token(), timeout)
+            except Exception:                         # the request itself will find out, and say so
+                pass
+            self.give(s, keep=True)
+        threading.Thread(target=dial, name="connect", daemon=True).start()
+
+    def _dial(self, token: str, timeout: float) -> _Socket:
+        """A new connection. APIError when the API refuses it."""
+        try:
             return _Socket(connect(self.url, additional_headers={"Authorization": "Bearer " + token},
                                    user_agent_header=api.USER_AGENT, open_timeout=timeout, max_size=None,
                                    close_timeout=1, legacy=True),     # kept open across requests: no with block
                            time.monotonic())
         except InvalidStatus as e:
-            self.give(None)
             raise api.APIError(e.response.status_code, e.response.body.decode("utf-8", "replace"), self.url) from None
-        except BaseException:
-            self.give(None)
-            raise
 
     def clear(self) -> None:
         """Closes the free connections: opened with a token since refreshed, or found closed by the API."""
@@ -355,8 +382,8 @@ class Sockets:
 
     def give(self, s: _Socket | None, keep: bool = False, apart: bool = False) -> None:
         """A connection back once its request is over: kept for the next one (below the others when `apart`), or
-        closed, outside the lock and in the background (closing waits on the API's answer to it: 12-21, a close
-        under the lock held every request for 10 s, and requests given up went one every 10 s)."""
+        closed, outside the lock and in the background: closing waits on the API's answer to it, and under the lock
+        would hold up every request meanwhile."""
         with self._turn:
             self._busy -= 1
             if s is not None and keep:
@@ -374,8 +401,7 @@ def _close(s: _Socket) -> None:
 def developer(instructions: str) -> dict:
     """The instructions as the conversation's first message, a developer message: from GPT-6.2 on, the request's own
     instructions field is put after the input and never cached, so a long one is paid in full every step and the
-    cached prefix stops short of it (12-20: 0 tokens read in a three-turn conversation; as this message, the whole
-    prefix)."""
+    cached prefix stops short of it."""
     return {"role": "developer", "content": [{"type": "input_text", "text": instructions}]}
 
 
@@ -392,6 +418,8 @@ class ChatGPTClient:
     without: set = field(default_factory=set)       # request fields the plan turned down once
     efforts: dict = field(default_factory=dict)     # an effort the model turned down -> the one it takes instead
     sockets: Sockets = field(default_factory=Sockets)
+    ledger: ClassVar[None] = None  # the subscription pays: nothing to count
+    url: ClassVar[str] = ""        # OpenAI's own
 
     def models(self, url: str = API) -> list[str]:
         """The models the account's plan offers, in the order its catalog gives them, hidden ones left out. The
@@ -408,13 +436,15 @@ class ChatGPTClient:
                 raise PlanError(str(e.status), f"the plan's models were not listed: {e.text[:300]}") from None
         return [m["slug"] for m in got.get("models", []) if m.get("slug") and m.get("visibility", "list") == "list"]
 
+    def connect(self) -> None:
+        self.sockets.ahead(self.session.token, self.timeout)
+
     def _exchange(self, body: dict, began: float, apart: bool = False, stop: threading.Event | None = None,
                   grew: Callable[[str, str], None] | None = None) -> tuple[dict, dict[int, dict], float]:
         """One request on a connection: the response its final event carries, the items each
         response.output_item.done gave, and the seconds until the first item began. An error event, or a final
         response.failed, raises APIError; `stop` set (the request given up) once it has gone on DROP_AFTER, Dropped,
-        its connection closed. `grew` hears each piece of the reply as it comes: "text" (its words) or "call" (a
-        call's arguments, JSON), and the piece."""
+        its connection closed. `grew`: see reply.Client."""
         s = self.sockets.take(self.session.token(), self.timeout, apart, stop)
         done: dict[int, dict] = {}
         first, heard, keep = 0.0, False, False
@@ -452,8 +482,7 @@ class ChatGPTClient:
              grew: Callable[[str, str], None] | None = None) -> Reply:
         """One request on the user's plan. Raises PlanError for a plan's refusal, never pays another way. The reply
         is the response that response.completed (or response.incomplete) carries; its output, when that comes
-        empty, the items each response.output_item.done gave. `stop`: set when the request is given up; `grew`: told
-        each piece of the reply as it comes (see _exchange)."""
+        empty, the items each response.output_item.done gave. `stop`, `grew`: see _exchange."""
         refreshed = False
         for _ in range(4):
             kw = {"model": self.model, "input": [developer(instructions)] + items, "tools": tools, "store": False,

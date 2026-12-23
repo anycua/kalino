@@ -1,4 +1,4 @@
-"""An Ubuntu desktop reached through OSWorld's in-guest server, the stand-in screen until a Mac is online.
+"""The Ubuntu desktop of an OSWorld guest, reached through its server: where runs and benchmarks are made.
 
 The server (port 5000 in the guest, forwarded to this machine) returns screenshots and runs commands. Window
 information comes from wmctrl and xprop, actions from pyautogui, run in the guest exactly as OSWorld's own agents
@@ -12,38 +12,21 @@ from __future__ import annotations
 import base64
 import json
 import re
-import struct
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import replace
 from pathlib import Path
 
+from ..base import keys
+from ..base.frames import picture_size
 from ..base.protocol import (Action, Element, Observation, Rect, Screen, Window, element_path, esc_counts, hand_counts,
                              step_parts)
+from . import DIRECT
 
 PRELUDE = "import pyautogui, time\npyautogui.FAILSAFE = False\n"
-# pyautogui's names for the keys the model and the protocol use.
-KEY_NAMES = {"cmd": "win", "command": "win", "super": "win", "meta": "win", "opt": "alt", "option": "alt",
-             "control": "ctrl", "return": "enter", "esc": "escape", "del": "delete", "pgup": "pageup",
-             "pgdn": "pagedown", "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right"}
-
-
-def picture_size(data: bytes) -> tuple[int, int]:
-    """Width and height of a PNG or a JPEG, from its header."""
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return struct.unpack(">II", data[16:24])
-    if data[:2] == b"\xff\xd8":
-        i = 2
-        while i + 9 < len(data):
-            if data[i] != 0xFF:
-                raise ValueError("a JPEG without its frame header")
-            marker, length = data[i + 1], struct.unpack(">H", data[i + 2:i + 4])[0]
-            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):       # a start of frame
-                h, w = struct.unpack(">HH", data[i + 5:i + 9])
-                return w, h
-            i += 2 + length
-    raise ValueError("neither a PNG nor a JPEG")
+# pyautogui's names for the keys it calls otherwise than the core does (base/keys.py).
+KEY_NAMES = {"cmd": "win", "super": "win", "menu": "apps"}
 
 
 def _window(wid: str, cls: str, title: str, x, y, w, h) -> Window:
@@ -66,7 +49,7 @@ class OSWorldDesktop:
                  settle: bool = False, jpeg: bool = False, width: int = 0, agent_token: str = ""):
         self.url = url.rstrip("/")
         self.agent = agent.rstrip("/")   # client/linux/agent.py in the guest: actions without starting a Python each time
-        self.agent_token = agent_token   # what the agent was started with --token-file (on someone's own desktop)
+        self.agent_token = agent_token   # the text of the file the agent was started with (--token-file), if any
         self.shots = shots
         self.after = after               # let the screen redraw before the core looks again
         self.settle = settle and bool(self.agent)   # instead: the agent waits for the screen to change and rest
@@ -89,7 +72,7 @@ class OSWorldDesktop:
             headers["Authorization"] = f"Bearer {self.agent_token}"
         req = urllib.request.Request(self.agent + path, method="GET" if body is None else "POST", headers=headers,
                                      data=None if body is None else json.dumps(body).encode())
-        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+        with DIRECT.open(req, timeout=timeout or self.timeout) as r:
             return json.loads(r.read())
 
     def elements_at(self, x: float, y: float) -> list[Element]:
@@ -184,8 +167,8 @@ class OSWorldDesktop:
 
     # -------------------------------------------------------------- acting
 
-    def execute(self, a: Action) -> tuple[str, str]:
-        """Run one action; ("done", "") or ("failed", why)."""
+    def execute(self, a: Action, rest: bool = True) -> tuple[str, str]:
+        """Run one action and, with `rest`, wait for the screen to come to rest; ("done", "") or ("failed", why)."""
         if a.kind == "wait":
             seconds = float(a.args.get("seconds", 1.0))
             if self.settle:                  # "wait for the change to happen": over as soon as the screen changes
@@ -196,7 +179,7 @@ class OSWorldDesktop:
         if code is None:
             return "failed", f"this desktop does not support {a.kind}"
         if self.settle:
-            return self._agent_run(code, settle=True)
+            return self._agent_run(code, settle=rest)
         if self.agent:
             status, why = self._agent_run(code)
             if status != "done":
@@ -205,7 +188,8 @@ class OSWorldDesktop:
             rc, out = self.python(code)
             if rc != 0:
                 return "failed", out[-300:]
-        time.sleep(self.after)
+        if rest:
+            time.sleep(self.after)
         return "done", ""
 
     def execute_look(self, a: Action, obs_id: str, t: float) -> tuple[str, str, Observation | None]:
@@ -297,5 +281,5 @@ class OSWorldDesktop:
 
 
 def _key(name: str) -> str:
-    k = name.strip().lower()
+    k = "".join(keys.names(name)) or name.strip().lower()
     return KEY_NAMES.get(k, k)

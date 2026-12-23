@@ -2,9 +2,10 @@
 language is in a languages file, under that language: the lines Kalino shows (each keyed by its English), what a
 computer set to that language calls things (an app, a folder), the words people say for a concept (stop, resume), the
 patterns that find words, punctuation. The core's file is languages.json beside this module; the agents read the same
-file (the Mac's is given its path, the Windows one builds it in). The language is picked once per process:
-KALINO_LANG, else "lang" in the settings file, else English, whatever the system is set to (as Claude Code and Codex
-show English). What users say is understood in every language, whatever the one shown.
+file (the Mac's is given its path, the Windows one builds it in). The language is picked once per process: the one its
+command line names (kalino --lang zh, which is kept for the next ones), else KALINO_LANG, else "lang" in the settings
+file, else English, whatever the system is set to (as Claude Code and Codex show English). What users say is understood
+in every language, whatever the one shown.
 """
 from __future__ import annotations
 
@@ -12,11 +13,13 @@ import functools
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
-from .places import CONFIG, read_private
+from .places import CONFIG, read_private, write_private
 
 SETTINGS = CONFIG / "settings.json"
+OPTION = "--lang"                    # the command line's: cli takes it, this reads it before cli can
 FILE = Path(__file__).with_name("languages.json")
 SOURCE = "en"                        # the language the code is written in, the key of each line and name
 
@@ -95,9 +98,27 @@ def code_of(setting: str) -> str:
     return re.split(r"[_.\-@]", setting.lower(), maxsplit=1)[0]
 
 
+def _named() -> str:
+    """The language this process's command line names, if it does. Read here, ahead of cli: many lines are put into
+    words as their modules load."""
+    for i, word in enumerate(sys.argv[1:], 1):
+        if word == OPTION:
+            return sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+        if word.startswith(OPTION + "="):
+            return word.partition("=")[2]
+    return ""
+
+
+def _kept() -> str:
+    try:
+        return str(read_private(SETTINGS).get("lang", ""))
+    except (ValueError, AttributeError):     # written by hand, and wrongly: no language is kept there
+        return ""
+
+
 @functools.cache
 def current() -> str:
-    for v in (os.environ.get("KALINO_LANG", ""), str(read_private(SETTINGS).get("lang", ""))):
+    for v in (_named(), os.environ.get("KALINO_LANG", ""), _kept()):
         if code_of(v) in LANGUAGES:
             return code_of(v)
     return SOURCE
@@ -107,6 +128,20 @@ def use(code: str) -> None:
     """Show lines in this language from now on (a run whose cases were recorded in it)."""
     os.environ["KALINO_LANG"] = code
     current.cache_clear()
+
+
+def remember(code: str) -> str:
+    """Show lines in this language from now on, in this process and the ones after it (the settings file, which holds
+    no more than this today, is made anew when it cannot be read). What KALINO_LANG says, when that is another one: it
+    goes before what is kept, in the processes after this."""
+    over = os.environ.get("KALINO_LANG", "")
+    try:
+        had = read_private(SETTINGS)
+    except ValueError:
+        had = {}
+    write_private(SETTINGS, {**(had if isinstance(had, dict) else {}), "lang": code})
+    use(code)
+    return over if over and code_of(over) != code else ""
 
 
 def agent_env() -> dict[str, str]:
