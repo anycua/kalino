@@ -8,7 +8,8 @@ import ScreenCaptureKit
 /// The main display as a stream of frames (ScreenCaptureKit), at one pixel a point, without the pointer. A frame
 /// comes only when something on the screen was redrawn, so each one is a redraw, the Mac's counterpart of X's
 /// DAMAGE: the agent waits on them for free and copies a frame out only when it looks. The agent's own windows
-/// (the overlay) are left out of the picture. The stream follows the main display: when another one is made main,
+/// (the overlay) are left out of the picture; its icon in the menu bar is drawn into it all the same, so each frame
+/// covers it (Redraws.own). The stream follows the main display: when another one is made main,
 /// one is plugged in or out, or its size changes, it captures the main one afresh, so the picture is always of the
 /// display whose points the actions are in.
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -126,7 +127,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if ours {
             let rects = (info[.dirtyRects] as? [NSDictionary] ?? []).compactMap { CGRect(dictionaryRepresentation: $0) }
-            redraws.note(box: redrawBox(rects))
+            redraws.note(rects: rects)
         }
     }
 
@@ -176,8 +177,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
         let row = CVPixelBufferGetBytesPerRow(buffer)
-        let bytes = [UInt8](UnsafeRawBufferPointer(start: base, count: row * height))
-        return Frame(width: width, height: height, bytesPerRow: row, pixels: bytes)
+        var frame = Frame(width: width, height: height, bytesPerRow: row,
+                          pixels: [UInt8](UnsafeRawBufferPointer(start: base, count: row * height)))
+        if let own = redraws.own {
+            frame.cover(own)
+        }
+        return frame
     }
 }
 #endif

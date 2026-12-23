@@ -12,9 +12,11 @@ final class Input {
     static let mark: Int64 = 0x05D_0A6E
     /// Lines a scroll of one moves, as one notch of a wheel moves a page on Linux.
     static let linesPerNotch: Int32 = 3
+    static let keyGap = 0.002                    // seconds between keys typed, as a fast hand leaves
     private let source = CGEventSource(stateID: .hidSystemState)
     private let lock = NSLock()
     private var left = CGPoint.zero                      // where the last action left the pointer
+    private var held = false                             // the left button, down by press()
 
     init() {
         source?.localEventsSuppressionInterval = 0       // the user's own mouse is never held back after ours
@@ -59,10 +61,16 @@ final class Input {
         return f
     }
 
+    /// A mouse event at `p`; moved `from` a point (a move or a drag), it carries how far, as a hand's does (an app
+    /// following the deltas, a game or a mirrored phone, sees the pointer move).
     private func mouse(_ type: CGEventType, at p: CGPoint, button: CGMouseButton, clicks: Int = 1,
-                       flags: CGEventFlags = []) {
+                       flags: CGEventFlags = [], from: CGPoint? = nil) {
         let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: p, mouseButton: button)
         e?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        if let from {
+            e?.setIntegerValueField(.mouseEventDeltaX, value: Int64((p.x - from.x).rounded()))
+            e?.setIntegerValueField(.mouseEventDeltaY, value: Int64((p.y - from.y).rounded()))
+        }
         if !flags.isEmpty {
             e?.flags = flags
         }
@@ -116,16 +124,20 @@ final class Input {
 
     func press(at p: CGPoint, down: Bool) {
         mouse(down ? .leftMouseDown : .leftMouseUp, at: p, button: .left)
+        held = down
         leave(p)
     }
 
+    /// The pointer to `p`; with the left button held (press), what is under it is dragged along.
     func move(to p: CGPoint, duration: Double = 0.15) {
         let start = Input.pointer()
         let steps = max(1, Int(duration / 0.016))
+        var was = start
         for i in 1...steps {
             let t = Double(i) / Double(steps)
-            mouse(.mouseMoved, at: CGPoint(x: start.x + (p.x - start.x) * t, y: start.y + (p.y - start.y) * t),
-                  button: .left)
+            let at = CGPoint(x: start.x + (p.x - start.x) * t, y: start.y + (p.y - start.y) * t)
+            mouse(held ? .leftMouseDragged : .mouseMoved, at: at, button: .left, from: was)
+            was = at
             if i < steps {
                 Thread.sleep(forTimeInterval: duration / Double(steps))
             }
@@ -138,11 +150,13 @@ final class Input {
         let start = Input.pointer()
         mouse(.leftMouseDown, at: start, button: .left)
         let steps = max(5, Int(duration / 0.016))
+        var was = start
         for i in 1...steps {
             let t = Double(i) / Double(steps)
             Thread.sleep(forTimeInterval: duration / Double(steps))
-            mouse(.leftMouseDragged, at: CGPoint(x: start.x + (p.x - start.x) * t, y: start.y + (p.y - start.y) * t),
-                  button: .left)
+            let at = CGPoint(x: start.x + (p.x - start.x) * t, y: start.y + (p.y - start.y) * t)
+            mouse(.leftMouseDragged, at: at, button: .left, from: was)
+            was = at
         }
         mouse(.leftMouseUp, at: p, button: .left)
         leave(p)
@@ -217,19 +231,36 @@ final class Input {
                 try key(name, down: true)
                 try key(name, down: false)
             case .text(let s):
-                for piece in Keys.pieces(s) {
-                    let units = Array(piece.utf16)
-                    for down in [true, false] {
-                        let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
-                        units.withUnsafeBufferPointer {
-                            e?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress)
-                        }
-                        post(e)
+                for stroke in Keys.strokes(s, layout: Layout.typed) {
+                    switch stroke {
+                    case .key(let code, let shift):
+                        key(code, down: true, flags: shift ? .maskShift : [])
+                        key(code, down: false, flags: shift ? .maskShift : [])
+                        Thread.sleep(forTimeInterval: Input.keyGap)
+                    case .text(let rest):
+                        characters(rest)
                     }
                 }
             }
         }
     }
+
+    /// Characters the keyboard has no key for, as typed characters (an event carries at most about 20).
+    private func characters(_ text: String) {
+        for piece in Keys.pieces(text) {
+            let units = Array(piece.utf16)
+            for down in [true, false] {
+                let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+                units.withUnsafeBufferPointer {
+                    e?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress)
+                }
+                post(e)
+            }
+        }
+    }
+
+    /// What clipboard managers know a copy by that only passes through, and keep out of their history (nspasteboard.org).
+    private static let passing = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 
     /// The text through the clipboard and cmd+v; what the clipboard held comes back half a second later, unless
     /// something else was copied meanwhile.
@@ -247,6 +278,7 @@ final class Input {
             }
             pb.clearContents()
             pb.setString(text, forType: .string)
+            pb.setData(Data(), forType: Input.passing)
             return (saved, pb.changeCount)
         }
         try combo("cmd+v")
@@ -269,45 +301,66 @@ final class Input {
 enum Layout {
     private static let lock = NSLock()
     private static var table: [Character: UInt16] = [:]
+    private static var typing: [Character: (code: UInt16, shift: Bool)] = [:]
     private static var read = 0.0
+    static let keypad: ClosedRange<UInt16> = 0x41...0x5C     // the number pad's keys: the main ones type the same
 
+    /// The key whose cap shows `ch` (a letter in lower case).
     static func code(_ ch: Character) -> UInt16? {
-        lock.lock()
-        if monotonic() - read > 5 {
-            table = onMain { load() }
-            read = monotonic()
-        }
-        let c = table[ch]
-        lock.unlock()
-        return c
+        fresh { table[ch] }
     }
 
-    private static func load() -> [Character: UInt16] {
+    /// The key that types `ch`, and whether with shift ("A", "@"); nil when the layout has none.
+    static func typed(_ ch: Character) -> (code: UInt16, shift: Bool)? {
+        fresh { typing[ch] }
+    }
+
+    private static func fresh<T>(_ look: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        if monotonic() - read > 5 {
+            (table, typing) = onMain { load() }
+            read = monotonic()
+        }
+        return look()
+    }
+
+    private static func load() -> ([Character: UInt16], [Character: (code: UInt16, shift: Bool)]) {
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
               let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
-            return [:]
+            return ([:], [:])
         }
         let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
-        var out: [Character: UInt16] = [:]
+        var caps: [Character: UInt16] = [:]
+        var typed: [Character: (code: UInt16, shift: Bool)] = [:]
         data.withUnsafeBytes { bytes in
             guard let layout = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else {
                 return
             }
-            for code in 0..<128 {
+            func char(_ code: Int, _ action: Int, _ state: UInt32) -> Character? {
                 var dead: UInt32 = 0
                 var chars = [UniChar](repeating: 0, count: 4)
                 var n = 0
-                let status = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDisplay), 0,
-                                            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask),
-                                            &dead, 4, &n, &chars)
-                guard status == noErr, n == 1, let ch = String(utf16CodeUnits: chars, count: n).lowercased().first,
-                      out[ch] == nil else {
+                let status = UCKeyTranslate(layout, UInt16(code), UInt16(action), state, UInt32(LMGetKbdType()),
+                                            OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, 4, &n, &chars)
+                return status == noErr && n == 1 ? String(utf16CodeUnits: chars, count: n).first : nil
+            }
+            for code in 0..<128 {
+                if let ch = char(code, kUCKeyActionDisplay, 0)?.lowercased().first, caps[ch] == nil {
+                    caps[ch] = UInt16(code)
+                }
+                guard !keypad.contains(UInt16(code)) else {
                     continue
                 }
-                out[ch] = UInt16(code)
+                for shift in [false, true] {             // shift's bit in the modifier state UCKeyTranslate takes
+                    if let ch = char(code, kUCKeyActionDown, shift ? UInt32(shiftKey >> 8) & 0xFF : 0),
+                       ch.isASCII, !ch.isNewline, ch != "\t", typed[ch] == nil {
+                        typed[ch] = (UInt16(code), shift)
+                    }
+                }
             }
         }
-        return out
+        return (caps, typed)
     }
 
     /// Whether the input source in use types ASCII as it is (an input method such as Pinyin does not).

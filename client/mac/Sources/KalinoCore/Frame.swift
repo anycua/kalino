@@ -14,12 +14,12 @@ public func monotonic() -> Double {
 }
 
 /// A picture of the screen: four bytes a pixel (BGRA, as ScreenCaptureKit delivers it), rows `bytesPerRow` apart.
-/// A frame is never changed once made, so the agent can keep the one it last showed the host.
+/// A frame is never changed once handed over, so the agent can keep the one it last showed the host.
 public struct Frame {
     public let width: Int
     public let height: Int
     public let bytesPerRow: Int
-    public let pixels: [UInt8]
+    public private(set) var pixels: [UInt8]
 
     public init(width: Int, height: Int, bytesPerRow: Int? = nil, pixels: [UInt8]) {
         let row = bytesPerRow ?? width * 4
@@ -94,6 +94,27 @@ public func differingBox(_ a: Frame, _ b: Frame, skip: Region? = nil) -> (x0: In
         }
     }
     return x1 < 0 ? nil : (x0, y0, x1, y1)
+}
+
+extension Frame {
+    /// Paint over `r`, each row of it in the colour just beside it (left of it, or right at the screen's left edge):
+    /// the agent's own icon in the menu bar, left out of the picture as its other windows are. In place, before the
+    /// frame is handed over: a copy would be the whole screen again.
+    public mutating func cover(_ r: Region) {
+        let x0 = max(0, r.x0), x1 = min(width, r.x1), y0 = max(0, r.y0), y1 = min(height, r.y1)
+        guard x1 > x0, y1 > y0, x0 > 0 || x1 < width else {
+            return
+        }
+        let row = bytesPerRow, from = x0 > 0 ? x0 - 1 : x1
+        pixels.withUnsafeMutableBytes { p in
+            for y in y0..<y1 {
+                let colour = p.loadUnaligned(fromByteOffset: y * row + from * 4, as: UInt32.self)
+                for x in x0..<x1 {
+                    p.storeBytes(of: colour, toByteOffset: y * row + x * 4, as: UInt32.self)
+                }
+            }
+        }
+    }
 }
 
 /// The box holding the parts of a frame the capture says were redrawn; nil when it says none (then it is not known).

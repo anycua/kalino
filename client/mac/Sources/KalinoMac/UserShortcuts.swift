@@ -5,8 +5,8 @@ import KalinoCore
 
 /// The shortcuts the user set for menu items (System Settings > Keyboard > Keyboard Shortcuts > App Shortcuts), for
 /// every app and for the app in front. A combo that presses one of them runs that menu item, whatever the model
-/// meant by it: 12-21, the model pressed command-L for Chrome's address bar on a Mac where command-L is Lock Screen
-/// in every app, and the screen locked. Such a combo is not pressed; the model is told what it would have done.
+/// meant by it: command-L, for a browser's address bar, locks the screen where the user set it to Lock Screen. Such a
+/// combo is not pressed; the model is told what it would have done.
 enum UserShortcuts {
     /// Menu item titles by key equivalent ("@l"), read from the user's settings now.
     static func set(app: String?) -> [(title: String, keys: String)] {

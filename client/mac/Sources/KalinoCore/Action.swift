@@ -12,13 +12,13 @@ public struct Action {
     public static let kinds: Set<String> = ["activate_app", "open_with", "press", "select", "set_value", "keys",
                                             "click", "move", "drag", "type", "scroll", "wait", "key_down",
                                             "key_up", "mouse_down", "mouse_up", "seq"]
-    /// The args each kind needs, as the protocol's _NEEDS has them.
-    static let needs: [String: [String]] = ["open_with": ["app"], "set_value": ["value"], "keys": ["combo"],
+    /// The args each kind needs, as the protocol's ACTION_NEEDS has them.
+    static let needs: [String: [String]] = ["activate_app": ["app"], "open_with": ["app"], "set_value": ["value"], "keys": ["combo"],
                                             "move": ["x", "y"], "drag": ["x", "y"], "type": ["text"],
                                             "scroll": ["amount"], "wait": ["seconds"], "key_down": ["key"],
                                             "key_up": ["key"]]
-    /// Their target is an element ref from the last observation, an app or a file.
-    static let targeted: Set<String> = ["press", "select", "set_value", "activate_app", "open_with"]
+    /// Their target is an element ref from the last observation, or a file.
+    static let targeted: Set<String> = ["press", "select", "set_value", "open_with"]
 
     public init(kind: String, target: String = "", args: [String: Any] = [:]) {
         self.kind = kind
@@ -80,7 +80,7 @@ public struct Action {
     }
 
     public func int(_ key: String) -> Int? {
-        number(key).map { Int($0.rounded()) }
+        Wire.int(args[key])
     }
 
     public func string(_ key: String) -> String? {
@@ -113,6 +113,11 @@ public enum AgentError: Error, CustomStringConvertible {
 
 /// Plain JSON values as Foundation hands them over, on a Mac and on Linux alike.
 public enum Wire {
+    /// A number as a whole one; nil for one too large for it (converted all the same, it would end the program).
+    public static func int(_ v: Any?) -> Int? {
+        number(v).flatMap { Int(exactly: $0.rounded()) }
+    }
+
     public static func number(_ v: Any?) -> Double? {
         switch v {
         case let n as Int:

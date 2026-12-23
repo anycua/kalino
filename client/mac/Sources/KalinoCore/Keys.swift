@@ -237,3 +237,34 @@ public enum Typed: Equatable {
     case text(String)
     case key(String)
 }
+
+/// A part of the text as the keyboard types it: a key pressed, with shift or not, or characters the keyboard has no
+/// key for, which go as typed characters.
+public enum KeyStroke: Equatable {
+    case key(UInt16, shift: Bool)
+    case text(String)
+}
+
+extension Keys {
+    /// `text` as the keyboard types it: each character `layout` has a key for goes as that key, so that an app
+    /// reading keys rather than characters (iPhone Mirroring) gets it too; runs of the others go as characters.
+    public static func strokes(_ text: String, layout: (Character) -> (code: UInt16, shift: Bool)?) -> [KeyStroke] {
+        var out: [KeyStroke] = []
+        var run = ""
+        for ch in text {
+            if let k = layout(ch) {
+                if !run.isEmpty {
+                    out.append(.text(run))
+                    run = ""
+                }
+                out.append(.key(k.code, shift: k.shift))
+            } else {
+                run.append(ch)
+            }
+        }
+        if !run.isEmpty {
+            out.append(.text(run))
+        }
+        return out
+    }
+}

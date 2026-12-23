@@ -34,6 +34,10 @@ public protocol Desktop: AnyObject {
     /// The microphone as 16 kHz mono 16-bit little-endian samples, handed over in about 0.1 s pieces until
     /// `take` answers false; nil when there is none.
     var microphone: ((_ take: ([UInt8]) -> Bool) throws -> Void)? { get }
+    /// What the computer plays, all of it together before it reaches the speakers, in samples like the microphone's
+    /// but pieces of about 0.02 s (Duplex.cushion covers one that comes late); silence while nothing plays. It ends
+    /// when `take` answers false, or when it cannot go on: then it is started again. nil when it cannot be recorded.
+    var playing: ((_ take: ([UInt8]) -> Bool) throws -> Void)? { get }
     /// Open a web page in the user's browser (a sign-in); whether it went.
     func open(_ url: String) -> Bool
 }
@@ -260,6 +264,8 @@ final class Resting {
 ///     GET  /health                                      -> {"ok", "version", "redraws", ...}
 ///     GET  /mic                                         -> the microphone, 16 kHz mono s16le, chunked, until the
 ///                                                          client goes away; silence while the user is not heard
+///     GET  /mic?played=1                                -> where /health has "played", stereo: left the microphone,
+///                                                          right what the computer plays (Duplex.swift)
 ///     GET  /listen, POST /listen {"on"}                 -> {"listening", "always", "hears"}: whether the user is
 ///                                                          heard (the menu bar and its shortcut set it on a Mac);
 ///                                                          {"on": false, "unless_within": s} leaves it on if the
@@ -269,6 +275,11 @@ final class Resting {
 ///                                                          the subtitle at the bottom (the words heard)
 public final class Agent {
     public static let version = "0.1"
+    /// The routes handle serves, listed in /health: the core asks only these (one it needs and finds missing, it does
+    /// without).
+    public static let routes = ["POST /run", "GET /observe", "GET /watch", "GET /settled", "GET /focus", "GET /element",
+                                "GET /near", "GET /user", "GET /esc", "GET /health", "GET /mic", "GET /state",
+                                "GET /listen", "POST /listen", "GET /inbox", "POST /signin", "POST /show"]
     let desktop: Desktop
     public let hand = Hand()
     public let ear = Ear(always: true)        // a Mac's menu bar sets it from the user's choice (MenuBar)
@@ -380,17 +391,26 @@ public final class Agent {
             case ("GET", "/esc"):
                 return .ok(hand.waitEscapes(after: Int(req.query["after"] ?? "0") ?? 0, timeout: 20))
             case ("GET", "/health"):
-                var h: [String: Any] = ["ok": true, "version": Agent.version, "redraws": desktop.redraws != nil]
+                var h: [String: Any] = ["ok": true, "version": Agent.version, "redraws": desktop.redraws != nil,
+                                        "played": desktop.playing != nil, "routes": Agent.routes]
                 h.merge(desktop.health()) { _, d in d }
                 return .ok(h)
             case ("GET", "/mic"):
                 guard let mic = desktop.microphone else {
                     return .json(["ok": false, "error": "no microphone"], status: 404)
                 }
-                return .stream(contentType: "audio/L16; rate=16000; channels=1") { [ear] write in
+                let playing = Wire.flag(req.query["played"]) ? desktop.playing : nil
+                return .stream(contentType: "audio/L16; rate=16000; channels=\(playing == nil ? 1 : 2)") { [ear] write in
                     self.streaming(1)
-                    defer { self.streaming(-1) }
-                    try? mic { write(ear.pass($0)) }
+                    defer {
+                        Loudness.shared.heed(true)                   // the next host may be one that does not say
+                        self.streaming(-1)
+                    }
+                    if let playing {
+                        try? Duplex.stream(mic, playing) { write(ear.pass($0)) }
+                    } else {
+                        try? mic { write(ear.pass($0)) }
+                    }
                 }
             case ("GET", "/state"):
                 return .ok(menuState().dict())
@@ -409,7 +429,7 @@ public final class Agent {
             case ("POST", "/signin"):
                 let body = try Wire.decode(req.body)
                 guard let url = body["url"] as? String, url.hasPrefix("https://"),
-                      let port = Wire.number(body["port"]).map({ Int($0) }), (1024...65535).contains(port),
+                      let port = Wire.int(body["port"]), (1024...65535).contains(port),
                       let path = body["path"] as? String, path.hasPrefix("/") else {
                     throw AgentError.bad("a sign-in needs an https url, a port from 1024 up and a path")
                 }
@@ -420,8 +440,12 @@ public final class Agent {
                 return .ok(["ok": true])
             case ("POST", "/show"):
                 let what = try Wire.decode(req.body)
-                remember(what)
-                desktop.show(what)
+                if let voice = what["voice"] {
+                    Loudness.shared.heed(Wire.flag(voice))
+                } else {
+                    remember(what)
+                    desktop.show(what)
+                }
                 return .ok(["ok": true])
             default:
                 return .json(["ok": false, "error": "not found"], status: 404)
@@ -725,9 +749,9 @@ public struct PictureAsk {
 
     public init(_ body: [String: Any]) {
         jpeg = body["format"] as? String == "jpeg"
-        width = Int(Wire.number(body["width"]) ?? 0)
+        width = Wire.int(body["width"]) ?? 0
         tiles = Wire.flag(body["tiles"])
-        base = Int(Wire.number(body["base"]) ?? 0)
+        base = Wire.int(body["base"]) ?? 0
         check = Wire.flag(body["check"])
         push = Wire.flag(body["push"])
         webp = body["codec"] as? String == "webp"

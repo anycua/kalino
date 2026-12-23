@@ -43,7 +43,14 @@ public final class HTTPServer {
     private let token: String
     private let handler: (HTTPRequest) -> HTTPResponse
     private var fd: Int32 = -1
+    private let lock = NSLock()               // guards stopping and open
     private var stopping = false
+    private var open = 0                      // connections being served
+    /// Connections open at once (the core keeps a few, plus a stream or two); past it a new one is closed as it comes.
+    public var most = 64
+    /// How long a connection may send nothing (between requests, or within one) or take nothing (a stream the client
+    /// no longer reads): the core opens a new connection after 10 s unused, so one idle this long has been left.
+    public var idle = 60.0
     public private(set) var port: UInt16
 
     public init(host: String = "127.0.0.1", port: UInt16, token: String = "",
@@ -100,7 +107,7 @@ public final class HTTPServer {
     public func serveForever() {
         while true {
             let client = accept(fd, nil, nil)
-            if stopping {
+            if lock.withLock({ stopping }) {
                 if client >= 0 {
                     close(client)
                 }
@@ -113,12 +120,31 @@ public final class HTTPServer {
                 }
                 return
             }
+            let admitted = lock.withLock { () -> Bool in
+                guard open < most else {
+                    return false
+                }
+                open += 1
+                return true
+            }
+            guard admitted else {
+                close(client)
+                continue
+            }
             var one: Int32 = 1
             setsockopt(client, Int32(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             #if canImport(Darwin)
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             #endif
-            let t = Thread { [self] in serve(client) }
+            var wait = timeval()
+            wait.tv_sec = Int(idle)
+            wait.tv_usec = .init((idle - idle.rounded(.down)) * 1e6)
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+            let t = Thread { [self] in
+                serve(client)
+                lock.withLock { open -= 1 }
+            }
             t.stackSize = 1 << 20
             t.start()
         }
@@ -133,7 +159,7 @@ public final class HTTPServer {
     /// Stop taking connections and give the port back (the ones open are served to their end): the waiting accept
     /// is woken by a connection of our own.
     public func stop() {
-        stopping = true
+        lock.withLock { stopping = true }
         #if canImport(Glibc)
         let s = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
         #else

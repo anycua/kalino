@@ -117,12 +117,7 @@ enum MenuCard {
         back.appearance = NSAppearance(named: .aqua)
         view.setFrameOrigin(NSPoint(x: 0, y: 8))
         back.addSubview(view)
-        back.layoutSubtreeIfNeeded()
-        guard let rep = back.bitmapImageRepForCachingDisplay(in: back.bounds) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        back.cacheDisplay(in: back.bounds, to: rep)
-        try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        try Picture.write(back, to: path)
     }
 }
 #endif

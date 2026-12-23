@@ -2,16 +2,16 @@
 import AppKit
 import KalinoCore
 
-/// The agent in the menu bar, at the top right, the way QVoice sits there: an icon (Kalino's mark, in the bar's own
-/// colour: with sound bars beside it that move with the user's voice while the user is heard, grey with no core
-/// connected) and a menu: the key to press, how things stand, start and stop listening, listen all the time, stop what is under
-/// way, show or hide the conversation panel (its own shortcut too), change the key, quit. What it shows is the agent's
-/// MenuState. It starts hearing the user all the time (on a small screen the icon may be hidden behind the notch, with
-/// no menu to turn listening on from), until the user taps the trigger key (TriggerKey); then a tap starts hearing
-/// the user and a tap stops it, the core stopping it a few seconds after a finished sentence, and tapped twice quickly
-/// the user is heard all the time again. Esc stops what is under way and the listening. While the user is
-/// not heard the microphone reaches the core as silence (Agent.ear).
-final class MenuBar: NSObject {
+/// The agent in the menu bar, at the top right, the way QVoice sits there: an icon, as wide as Kalino's mark and never
+/// wider (the mark in the bar's own colour: looking about while the user is heard and hopping as the user speaks
+/// (Mascot), grey with no core connected), and a menu: the key to press, how things stand, start and stop listening,
+/// listen all the time, stop what is under way, show or hide the conversation panel (its own shortcut too), change the
+/// key, quit. What it shows is the agent's MenuState. It starts hearing the user all the time (on a small screen the
+/// icon may be hidden behind the notch, with no menu to turn listening on from), until the user taps the trigger key
+/// (TriggerKey); then a tap starts hearing the user and a tap stops it, the core stopping it a few seconds after a
+/// finished sentence, and tapped twice quickly the user is heard all the time again. Esc stops what is under way and
+/// the listening. While the user is not heard the microphone reaches the core as silence (Agent.ear).
+final class MenuBar: NSObject, NSMenuDelegate {
     static let triggerKey = "triggerKeys"
     private let agent: Agent
     private let overlay: Overlay
@@ -21,7 +21,14 @@ final class MenuBar: NSObject {
     private(set) var trigger: Trigger!
     private lazy var models = ModelMenu(inbox: agent.inbox)
     private var keysWatched = true               // Input Monitoring allowed: the trigger key and Esc are seen
-    private var pulse: Timer?                    // while the user is heard: the sound bars drawn anew
+    private var pulse: Timer?                    // while the user is heard: when the mark is looked at next
+    private let mascot = Mascot()
+    private var pose = Pose()                    // the mark as drawn now
+    private var looks: NSKeyValueObservation?
+    var moved: (() -> Void)?                     // the icon went elsewhere on the bar, as others came or went
+    var seen = true {                            // the bar is on the screen: with it hidden, the mark keeps still
+        didSet { move() }
+    }
 
     init(agent: Agent, overlay: Overlay, chat: ChatPanel) {
         self.agent = agent
@@ -60,12 +67,36 @@ final class MenuBar: NSObject {
                 listen(!agent.ear.listening)
             }
         }, twice: { [weak self] in self?.always(true) })
-        chat.changed = { [weak self] in self?.draw() }
         chat.menu = menu                                 // the same menu from the panel: the item may not fit the bar
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: Mark.icon.size.width)
+        menu.delegate = self
+        fill()
         item.menu = menu
+        item.button?.imagePosition = .imageOnly
+        item.button?.imageScaling = .scaleNone
+        item.button?.image = Mark.icon
         self.item = item
+        looks = item.button?.observe(\.effectiveAppearance, options: [.initial]) { [overlay] button, _ in
+            overlay.barLook = button.effectiveAppearance
+        }
+        for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                if let window = self?.window, note.object as? NSWindow === window {
+                    self?.moved?()
+                }
+            }
+        }
+        Loudness.shared.heard { [weak self] loudness in      // a voice, on the microphone's thread: the mark wakes
+            if loudness >= Mascot.speaking {
+                DispatchQueue.main.async { self?.wake() }
+            }
+        }
         draw()
+    }
+
+    /// The window AppKit has the icon in, on the bar in use when there are several displays.
+    var window: NSWindow? {
+        item?.button?.window
     }
 
     /// Whether the user's keys are seen (Watch, with Input Monitoring): without them the trigger and Esc do nothing,
@@ -79,7 +110,6 @@ final class MenuBar: NSObject {
     /// What the core says about the model providers (POST /show {"providers"}); on the main thread.
     func providers(_ status: [String: Any]) {
         models.update(status)
-        draw()
     }
 
     /// Show the agent's state anew; from any thread.
@@ -101,26 +131,61 @@ final class MenuBar: NSObject {
         let s = agent.menuState()
         let stop = keysWatched ? Lang.tr("tap {keys} again to stop", ["keys": keyNames])
             : Lang.tr("click Stop listening in the menu to stop")
-        overlay.show(["caption": on ? (s.connected ? Lang.tr("Listening… ({stop})", ["stop": stop])
-                                       : Lang.tr("Core not connected; nothing said is heard")) : ""])
+        overlay.hint(on ? (s.connected ? Lang.tr("Listening… ({stop})", ["stop": stop])
+                           : Lang.tr("Core not connected; nothing said is heard")) : "")
     }
 
-    /// The icon and the menu as things stand; on the main thread.
+    /// The icon as things stand; on the main thread. The menu is filled as it opens (menuNeedsUpdate): filled as each
+    /// status came, it closed the submenu the user was in.
     private func draw() {
         let s = agent.menuState()
         if let button = item?.button {
-            button.image = s.hears ? Mark.hearing(Loudness.shared.recent) : Mark.icon
+            let says = "Kalino" + Lang.tr(": ") + s.line
             button.appearsDisabled = !s.connected
-            button.toolTip = "Kalino" + Lang.tr(": ") + s.line
+            button.toolTip = says
+            button.setAccessibilityLabel(says)
         }
-        if s.hears && pulse == nil {
-            pulse = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                self?.item?.button?.image = Mark.hearing(Loudness.shared.recent)
-            }
-        } else if !s.hears {
-            pulse?.invalidate()
-            pulse = nil
+        mascot.still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        move()
+    }
+
+    /// A voice while the mark keeps still until its next glance: it moves now.
+    private func wake() {
+        if let pulse, pulse.fireDate.timeIntervalSinceNow > 1 / Mascot.fps {
+            move()
         }
+    }
+
+    /// The mark as it stands now, drawn only when it looks different, and looked at again when it next may
+    /// (Mascot.rest). It is alive while someone hears the user: a core connected, the ear open; and while the bar is on
+    /// the screen.
+    private func move() {
+        let s = agent.menuState(), now = monotonic()
+        let alive = s.hears && s.connected && seen
+        let next = mascot.step(at: now, hears: alive, loudness: Loudness.shared.recent.last ?? 0).drawn
+        if next != pose {
+            pose = next
+            item?.button?.image = Mark.image(height: Mark.high, pose: next)
+        }
+        pulse?.invalidate()
+        pulse = nil
+        guard alive else {
+            return
+        }
+        let rest = mascot.rest(after: now)
+        let timer = Timer(timeInterval: rest, repeats: false) { [weak self] _ in self?.move() }
+        timer.tolerance = rest / 10
+        RunLoop.main.add(timer, forMode: .common)              // with a menu open too
+        pulse = timer
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        fill()
+    }
+
+    /// The menu as things stand.
+    private func fill() {
+        let s = agent.menuState()
         menu.removeAllItems()
         models.add(to: menu)
         menu.addItem(.separator())
@@ -168,8 +233,8 @@ final class MenuBar: NSObject {
     private func always(_ on: Bool) {
         agent.ear.always = on
         agent.ear.listening = false
-        overlay.show(["caption": on ? Lang.tr("Always listening: on (tap {keys} to turn it off)", ["keys": keyNames])
-                                    : Lang.tr("Always listening: off")])
+        overlay.hint(on ? Lang.tr("Always listening: on (tap {keys} to turn it off)", ["keys": keyNames])
+                        : Lang.tr("Always listening: off"))
         draw()
     }
 
@@ -179,11 +244,11 @@ final class MenuBar: NSObject {
     }
 
     @objc private func toggleChat() {
-        chat.toggle()                                    // the menu is drawn again (chat.changed)
+        chat.toggle()
     }
 
     @objc private func changeKey() {
-        overlay.show(["caption": Lang.tr("Press the key you want to start speaking with (Esc gives up)")])
+        overlay.hint(Lang.tr("Press the key you want to start speaking with (Esc gives up)"))
         trigger.capture { [weak self] code in
             self?.captured(code)
         }
@@ -191,11 +256,11 @@ final class MenuBar: NSObject {
 
     private func captured(_ code: Int) {
         if code == Int(Keys.named["escape"] ?? 0) {
-            overlay.show(["caption": ""])
+            overlay.hint("")
             return
         }
         if TriggerKey.typing(code) {
-            overlay.show(["caption": Lang.tr("{key} is a key for typing, not a good shortcut", ["key": TriggerKey.name(code)])])
+            overlay.hint(Lang.tr("{key} is a key for typing, not a good shortcut", ["key": TriggerKey.name(code)]))
             return
         }
         setKeys([code])
@@ -208,8 +273,7 @@ final class MenuBar: NSObject {
     private func setKeys(_ codes: [Int]) {
         UserDefaults.standard.set(codes, forKey: MenuBar.triggerKey)
         trigger.codes = codes
-        overlay.show(["caption": Lang.tr("Shortcut: {keys}", ["keys": keyNames])])
-        draw()
+        overlay.hint(Lang.tr("Shortcut: {keys}", ["keys": keyNames]))
     }
 
     @objc private func quit() {

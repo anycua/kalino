@@ -27,32 +27,14 @@ final class Mic {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let hardware = input.outputFormat(forBus: 0)
-        guard hardware.sampleRate > 0,
-              let want = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
-              let converter = AVAudioConverter(from: hardware, to: want) else {
+        guard hardware.sampleRate > 0, let sound = Resampled(from: hardware) else {
             throw AgentError.unable("no microphone to record from (is Microphone allowed?)")
         }
         let pieces = Pieces()
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(hardware.sampleRate / 10), format: hardware) { buf, _ in
-            let room = AVAudioFrameCount(Double(buf.frameLength) * 16000 / hardware.sampleRate) + 32
-            guard let out = AVAudioPCMBuffer(pcmFormat: want, frameCapacity: room) else {
-                return
+            if let bytes = sound.bytes(buf) {
+                pieces.put(bytes)
             }
-            var given = false
-            var error: NSError?
-            _ = converter.convert(to: out, error: &error) { _, status in
-                if given {
-                    status.pointee = .noDataNow
-                    return nil
-                }
-                given = true
-                status.pointee = .haveData
-                return buf
-            }
-            guard error == nil, let samples = out.int16ChannelData else {
-                return
-            }
-            pieces.put([UInt8](UnsafeRawBufferPointer(start: samples[0], count: Int(out.frameLength) * 2)))
         }
         engine.prepare()
         try engine.start()
@@ -76,8 +58,45 @@ final class Mic {
     }
 }
 
+/// Sound of any format as 16 kHz mono 16-bit little-endian samples, a buffer at a time.
+final class Resampled {
+    let from: AVAudioFormat
+    private let want: AVAudioFormat
+    private let converter: AVAudioConverter
+
+    init?(from: AVAudioFormat) {
+        guard let want = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
+              let converter = AVAudioConverter(from: from, to: want) else {
+            return nil
+        }
+        (self.from, self.want, self.converter) = (from, want, converter)
+    }
+
+    func bytes(_ buf: AVAudioPCMBuffer) -> [UInt8]? {
+        let room = AVAudioFrameCount(Double(buf.frameLength) * want.sampleRate / from.sampleRate) + 32
+        guard let out = AVAudioPCMBuffer(pcmFormat: want, frameCapacity: room) else {
+            return nil
+        }
+        var given = false
+        var error: NSError?
+        _ = converter.convert(to: out, error: &error) { _, status in
+            if given {
+                status.pointee = .noDataNow
+                return nil
+            }
+            given = true
+            status.pointee = .haveData
+            return buf
+        }
+        guard error == nil, let samples = out.int16ChannelData else {
+            return nil
+        }
+        return [UInt8](UnsafeRawBufferPointer(start: samples[0], count: Int(out.frameLength) * 2))
+    }
+}
+
 /// Recorded pieces between the audio thread and the one sending them.
-private final class Pieces: @unchecked Sendable {
+final class Pieces: @unchecked Sendable {
     private let cond = NSCondition()
     private var queue: [[UInt8]] = []
 

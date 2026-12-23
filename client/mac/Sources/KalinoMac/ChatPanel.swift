@@ -34,7 +34,6 @@ public final class ChatPanel {
     private var wraps: [Wrap] = []            // the words in it, each as wide as it takes, up to what its row leaves
     private var across: CGFloat = 0           // the conversation's width, the words wrap to
     private var key: HotKey?                  // Shortcut.conversation from any app; nil if another app holds it
-    var changed: (() -> Void)?                // the panel was shown or hidden (the menu's item says which it is now)
     var menu: NSMenu?                         // the menu bar item's menu, opened by the ⋯ at the panel's top left
 
     public init() {}
@@ -172,7 +171,7 @@ public final class ChatPanel {
         show(!shown)
     }
 
-    /// Show the panel or hide it; the menu hears of it (changed).
+    /// Show the panel or hide it.
     func show(_ on: Bool) {
         guard let panel, panel.isVisible != on else {
             return
@@ -182,7 +181,6 @@ public final class ChatPanel {
         } else {
             panel.orderOut(nil)
         }
-        changed?()
     }
 
     /// The agent's own pointer goes through the panel from now until the user's pointer comes back onto it. The
@@ -457,11 +455,8 @@ public final class ChatPanel {
         return row
     }
 
-    /// The panel as it looks with a short made-up conversation in it, drawn into a PNG, the menu's status card beside
-    /// it in FILE-menu.png, and the menu bar's icon in FILE-mark.png (for checking their look without a screen:
-    /// `kalino-agent --draw-chat FILE`).
-    public static func drawSample(to path: String) throws {
-        _ = NSApplication.shared
+    /// The panel as it looks with a short made-up conversation in it, drawn into a PNG (Sample).
+    static func drawSample(to path: String) throws {
         let c = ChatPanel()
         let view = c.content()
         view.appearance = NSAppearance(named: .aqua)
@@ -495,17 +490,7 @@ public final class ChatPanel {
             c.add(line)
         }
         view.layoutSubtreeIfNeeded()
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        view.cacheDisplay(in: view.bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        try png.write(to: URL(fileURLWithPath: path))
-        let base = path.hasSuffix(".png") ? String(path.dropLast(4)) : path
-        try MenuCard.drawSample(to: base + "-menu.png")
-        try Mark.drawSample(to: base + "-mark.png")
+        try Picture.write(view, to: path)
     }
 }
 
@@ -779,7 +764,7 @@ private final class Bubble: NSView {
     }
 }
 
-/// Who is speaking: the user (a person, blue grey) or the assistant (the menu bar's pointer, near black).
+/// Who is speaking: the user (a person, on blue grey) or the assistant (Kalino's mark, on near black).
 private final class Avatar: NSView {
     let user: Bool
 
@@ -798,12 +783,12 @@ private final class Avatar: NSView {
         NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
         let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
             .applying(.init(paletteColors: [.white]))
-        guard let mark = NSImage(systemSymbolName: user ? "person.fill" : "cursorarrow.rays",
-                                 accessibilityDescription: nil)?.withSymbolConfiguration(config) else {
+        guard let face = user ? NSImage(systemSymbolName: "person.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) : Mark.tinted(Mark.image(height: 13), .white) else {
             return
         }
-        let s = mark.size
-        mark.draw(in: NSRect(x: (bounds.width - s.width) / 2, y: (bounds.height - s.height) / 2, width: s.width,
+        let s = face.size
+        face.draw(in: NSRect(x: (bounds.width - s.width) / 2, y: (bounds.height - s.height) / 2, width: s.width,
                              height: s.height))
     }
 }

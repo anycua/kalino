@@ -4,9 +4,9 @@
 //                   [--draw-chat FILE] [--apps]
 //
 // --check prints which permissions are missing and exits (1 when any is). --apps prints the apps the agent names to
-// the recognizer (a JSON list, in the user's language) and exits. --draw-chat draws the conversation panel
-// with a made-up conversation in it into a PNG (the menu's status card and the menu bar's icon beside it) and exits,
-// to see how they look. --fake serves a stand-in desktop
+// the recognizer (a JSON list, in the user's language) and exits. --draw-chat draws what the agent shows into PNGs
+// (the conversation panel with a made-up conversation into FILE, and beside it the menu's status card, the mark, the
+// menu bar and the overlay: Sample) and exits, to see how they look. --fake serves a stand-in desktop
 // (KalinoCore.FakeDesktop), the only one a Linux build has. The token guards the port: any program on the Mac could
 // otherwise move the mouse through it. Without --token, a token is read from the token file, made there (mode 600)
 // the first time. Started with KALINO_PARENT=<pid> in its environment (kalino start does), it ends when that
@@ -22,7 +22,7 @@ func fail(_ why: String) -> Never {
     exit(2)
 }
 
-var port: UInt16 = 28765                  // the core's MAC_AGENT_PORT (kalino/base/places.py)
+var port: UInt16 = 28765                  // the core's AGENT_PORT (kalino/base/places.py)
 var token: String?
 var tokenFile = (ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 }
                  ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config").path)
@@ -95,10 +95,10 @@ if apps {
 }
 if let drawChat {
     do {
-        try ChatPanel.drawSample(to: drawChat)
+        try Sample.draw(to: drawChat)
         exit(0)
     } catch {
-        fail("cannot draw the conversation panel: \(error)")
+        fail("cannot draw the pictures: \(error)")
     }
 }
 #else

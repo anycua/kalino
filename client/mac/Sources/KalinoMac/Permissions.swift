@@ -53,7 +53,8 @@ public enum Permissions {
         }
     }
 
-    /// Print each permission and whether it is granted; true when all are. Asks for the missing ones.
+    /// Print each permission and whether it is granted; true when all are. It asks for none: what waits for them looks
+    /// again and again.
     @discardableResult
     public static func report() -> Bool {
         let s = state()
@@ -63,7 +64,6 @@ public enum Permissions {
         let gaps = missing(s)
         if !gaps.isEmpty {
             print(Lang.tr("Missing: grant them in System Settings > Privacy & Security, then start kalino-agent again."))
-            request()
         }
         return gaps.isEmpty
     }

@@ -3,7 +3,7 @@ import Foundation
 /// A stand-in desktop for tests and for `kalino-agent --fake`: a 640 by 400 screen that answers actions the way an
 /// app would, a little later and in two redraws (a click draws a square where it landed, typing draws a line of
 /// text, a key draws a mark in the corner), two windows, and a microphone playing a tone. It lets the host's side
-/// (kalino/desktop/mac.py) be tested against the real agent without a Mac.
+/// (kalino/desktop/agent.py) be tested against the real agent without a Mac.
 public final class FakeDesktop: Desktop {
     public let redraws: Redraws? = Redraws()
     public let width = 640, height = 400
@@ -30,8 +30,8 @@ public final class FakeDesktop: Desktop {
     func draw(x: Int, y: Int, w: Int, h: Int, grey: UInt8, later: Bool = true) {
         let paint = { [self] in
             lock.lock()
-            for row in max(0, y)..<min(height, y + h) {
-                for col in max(0, x)..<min(width, x + w) {
+            for row in 0..<height where y..<y + h ~= row {
+                for col in 0..<width where x..<x + w ~= col {
                     let i = (row * width + col) * 4
                     pixels[i] = grey
                     pixels[i + 1] = grey
@@ -63,10 +63,10 @@ public final class FakeDesktop: Desktop {
         during?(a)
         switch a.kind {
         case "click":
-            guard let p = a.point else {
+            guard let x = a.int("x"), let y = a.int("y") else {
                 return
             }
-            draw(x: Int(p.x) - 24, y: Int(p.y) - 24, w: 48, h: 48, grey: 250)
+            draw(x: x - 24, y: y - 24, w: 48, h: 48, grey: 250)
         case "type":
             let n = (a.string("text") ?? "").count
             draw(x: 20 + caret * 8, y: 300, w: n * 8, h: 16, grey: 200)
@@ -78,8 +78,9 @@ public final class FakeDesktop: Desktop {
         case "scroll":
             draw(x: 100, y: 100, w: 200, h: 100, grey: 90)
         case "activate_app":
-            guard let i = ["Finder", "Preview"].firstIndex(of: a.target) else {
-                throw AgentError.unable("no app named \(a.target)")
+            let app = a.string("app") ?? ""
+            guard let i = ["Finder", "Preview"].firstIndex(of: app) else {
+                throw AgentError.unable("no app named \(app)")
             }
             lock.lock()
             focused = i + 1
@@ -159,7 +160,7 @@ public final class FakeDesktop: Desktop {
 
     public func health() -> [String: Any] {
         ["fake": true, "permissions": ["screen": true, "accessibility": true, "input": true, "microphone": true],
-         "missing": [String]()]
+         "missing": [String](), "mic": true]
     }
 
     public func show(_ what: [String: Any]) {
@@ -179,25 +180,32 @@ public final class FakeDesktop: Desktop {
 
     /// A 440 Hz tone, 0.1 s a piece, on the wall clock.
     public var microphone: ((([UInt8]) -> Bool) throws -> Void)? {
-        { take in
-            var n = 0
-            let start = monotonic()
-            while true {
-                var piece = [UInt8]()
-                piece.reserveCapacity(3200)
-                for _ in 0..<1600 {
-                    let v = Int16(8000 * sin(2 * Double.pi * 440 * Double(n) / 16000))
-                    piece.append(UInt8(truncatingIfNeeded: v))
-                    piece.append(UInt8(truncatingIfNeeded: v >> 8))
-                    n += 1
-                }
-                let due = start + Double(n) / 16000 - monotonic()
-                if due > 0 {
-                    Thread.sleep(forTimeInterval: due)
-                }
-                if !take(piece) {
-                    return
-                }
+        { FakeDesktop.tone(440, 1600, $0) }
+    }
+
+    /// A tone an octave above the microphone's, 0.02 s a piece.
+    public var playing: ((([UInt8]) -> Bool) throws -> Void)? {
+        { FakeDesktop.tone(880, 320, $0) }
+    }
+
+    private static func tone(_ hz: Double, _ samples: Int, _ take: ([UInt8]) -> Bool) {
+        var n = 0
+        let start = monotonic()
+        while true {
+            var piece = [UInt8]()
+            piece.reserveCapacity(2 * samples)
+            for _ in 0..<samples {
+                let v = Int16(8000 * sin(2 * Double.pi * hz * Double(n) / 16000))
+                piece.append(UInt8(truncatingIfNeeded: v))
+                piece.append(UInt8(truncatingIfNeeded: v >> 8))
+                n += 1
+            }
+            let due = start + Double(n) / 16000 - monotonic()
+            if due > 0 {
+                Thread.sleep(forTimeInterval: due)
+            }
+            if !take(piece) {
+                return
             }
         }
     }

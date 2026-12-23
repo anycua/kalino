@@ -3,8 +3,8 @@ import AppKit
 import KalinoCore
 
 /// Kalino's mark, the mascot, as the menu bar shows it: a template image, which the bar gives its colour, the body
-/// solid, its shadow under it faint, its eyes cut out of it; while the user is heard, with sound bars beside it that go
-/// up and down with the user's voice (Loudness), in the bar's colour too.
+/// solid, its shadow under it faint, its eyes cut out of it; in a Pose (KalinoCore.Mascot): while the user is heard it
+/// looks about and blinks, and hops with the user's voice, always as wide as it is at rest.
 /// The outlines are the mascot's own (Kalino's mark, drawn in an 800 by 404 box), each an SVG path's d.
 enum Mark {
     static let box = CGSize(width: 800, height: 404)
@@ -44,46 +44,59 @@ enum Mark {
         """,
     ]
     static let high: CGFloat = 15                 // as high as the menu bar's icons
-    static let bar: CGFloat = 2.4, between: CGFloat = 1.6, lowest: CGFloat = 3     // a sound bar, the gap after one
-    /// The mark as the menu bar shows it (its width as the mark has it).
-    static let icon = image(height: high)
+    static let hop: CGFloat = 3.5                 // points the mark rises at the top of a hop (room kept above and
+                                                  // below: as tall as the bar's icons may be)
 
-    /// The mark with sound bars beside it, one for each loudness (0 to 1, the latest last), the first ones low when
-    /// there are fewer than Loudness.kept.
-    static func hearing(_ loudness: [Double]) -> NSImage {
-        image(height: high, bars: Array(repeating: 0, count: max(0, Loudness.kept - loudness.count)) + loudness)
+    /// How the mark is drawn, in box units.
+    struct Style {
+        var shadow = true                         // the shadow under its feet
+        var eyes: CGFloat = 1                     // how big its eyes are, against the outlines'
+        var set = CGPoint.zero                    // how far they are set from the outlines'
+        var glance = (left: CGFloat(36), right: CGFloat(24), up: CGFloat(30))    // how far they move looking all the
+                                                  // way aside, up or down, a point or so in the bar: less to the right,
+                                                  // where the head slopes away beside them
     }
 
-    /// The mark `height` points high, with a sound bar for each of `bars` after it.
-    static func image(height: CGFloat, bars: [Double] = []) -> NSImage {
+    /// The mark with no shadow and its eyes half as big again: a look to choose or not (Sample), shown nowhere else.
+    /// Such eyes sit a little lower and further left, to keep clear of the head's edge.
+    static let bold = Style(shadow: false, eyes: 1.5, set: CGPoint(x: -11, y: 11), glance: (left: 36, right: 8, up: 26))
+    /// The mark as the menu bar shows it at rest (its width as the mark has it).
+    static let icon = image(height: high)
+    private static let outlines = (shadow: shadow.map(path), body: path(body), eyes: eyes.map(path))
+
+    /// The mark `height` points high in `pose`, in an image `hop` points taller above and below for the hops.
+    static func image(height: CGFloat, pose: Pose = Pose(), style: Style = Style()) -> NSImage {
         let s = height / high
         let wide = (height * box.width / box.height).rounded()
-        let size = NSSize(width: wide + (bars.isEmpty ? 0 : CGFloat(bars.count) * (bar + between) * s + between * s),
-                          height: height)
+        let size = NSSize(width: wide, height: height + 2 * hop * s)
         let made = NSImage(size: size, flipped: true) { rect in
             guard let g = NSGraphicsContext.current?.cgContext else {
                 return false
             }
-            g.setFillColor(NSColor.black.cgColor)
-            for (i, level) in bars.enumerated() {
-                let h = (lowest + (high - lowest) * CGFloat(min(1, max(0, level)))) * s
-                let x = wide + (between * 2 + CGFloat(i) * (bar + between)) * s
-                g.addPath(CGPath(roundedRect: CGRect(x: x, y: (height - h) / 2, width: bar * s, height: h),
-                                 cornerWidth: bar * s / 2, cornerHeight: bar * s / 2, transform: nil))
-            }
-            g.fillPath()
+            let up = CGFloat(pose.up)
+            g.translateBy(x: 0, y: hop * s * (1 - up) + 0.06 * up * height)   // risen, its stretched top inside
             g.scaleBy(x: wide / box.width, y: height / box.height)
-            g.setFillColor(NSColor.black.withAlphaComponent(0.45).cgColor)
-            for d in shadow {
-                g.addPath(path(d))
+            g.setFillColor(NSColor.black.withAlphaComponent(0.45 * (1 - 0.6 * up)).cgColor)   // its shadow left below
+            for p in outlines.shadow where style.shadow {
+                g.addPath(p)
             }
             g.fillPath()
+            // up in the air it stretches a little, from the middle of its foot
+            g.translateBy(x: box.width / 2, y: box.height)
+            g.scaleBy(x: 1 - 0.03 * up, y: 1 + 0.06 * up)
+            g.translateBy(x: -box.width / 2, y: -box.height)
             g.setFillColor(NSColor.black.cgColor)
-            g.addPath(path(body))
+            g.addPath(outlines.body)
             g.fillPath()
             g.setBlendMode(.clear)
-            for d in eyes {
-                g.addPath(path(d))
+            for p in outlines.eyes {
+                let c = CGPoint(x: p.boundingBox.midX, y: p.boundingBox.midY)
+                let aside = pose.lookX < 0 ? style.glance.left : style.glance.right
+                var t = CGAffineTransform(translationX: c.x + style.set.x + aside * CGFloat(pose.lookX),
+                                          y: c.y + style.set.y + style.glance.up * CGFloat(pose.lookY))
+                t = t.scaledBy(x: style.eyes, y: style.eyes * (1 - 0.86 * CGFloat(pose.blink)))
+                    .translatedBy(x: -c.x, y: -c.y)
+                g.addPath(p.copy(using: &t) ?? p)
             }
             g.fillPath()
             return true
@@ -111,48 +124,14 @@ enum Mark {
         return p
     }
 
-    /// The mark as the menu bar shows it, on a light bar and on a dark one: as it is, while the user is heard, and with
-    /// no core (grey), drawn four times as big into a PNG (for checking its look without a screen:
-    /// `kalino-agent --draw-chat FILE` writes it to FILE-mark.png).
-    static func drawSample(to path: String) throws {
-        let scale: CGFloat = 4, gap: CGFloat = 12
-        let marks = [image(height: high * scale), image(height: high * scale, bars: [0.1, 0.6, 1, 0.35]),
-                     image(height: high * scale)]
-        let bars: [(NSColor, [NSColor])] = [            // a menu bar, and the colours it draws the three marks in
-            (NSColor(white: 0.93, alpha: 1), [.black, .black, NSColor(white: 0.62, alpha: 1)]),
-            (NSColor(white: 0.16, alpha: 1), [.white, .white, NSColor(white: 0.45, alpha: 1)]),
-        ]
-        let across = marks.reduce(gap) { $0 + $1.size.width + gap }, row = high * scale + 2 * gap
-        let size = NSSize(width: across, height: row * CGFloat(bars.count))
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width),
-                                         pixelsHigh: Int(size.height), bitsPerSample: 8, samplesPerPixel: 4,
-                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
-                                         bitsPerPixel: 0) else {
-            throw CocoaError(.fileWriteUnknown)
+    /// A template image in one colour, as the menu bar draws it in its own.
+    static func tinted(_ image: NSImage, _ colour: NSColor) -> NSImage {
+        NSImage(size: image.size, flipped: false) { rect in
+            image.draw(in: rect)
+            colour.set()
+            rect.fill(using: .sourceAtop)
+            return true
         }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        for (k, (back, colors)) in bars.enumerated() {
-            let y = CGFloat(bars.count - 1 - k) * row
-            back.setFill()
-            NSRect(x: 0, y: y, width: size.width, height: row).fill()
-            var x = gap
-            for (one, color) in zip(marks, colors) {
-                let tinted = NSImage(size: one.size, flipped: false) { rect in
-                    one.draw(in: rect)
-                    color.set()
-                    rect.fill(using: .sourceAtop)
-                    return true
-                }
-                tinted.draw(in: NSRect(x: x, y: y + gap, width: one.size.width, height: one.size.height))
-                x += one.size.width + gap
-            }
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        guard let png = rep.representation(using: .png, properties: [:]) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        try png.write(to: URL(fileURLWithPath: path))
     }
 }
 #endif

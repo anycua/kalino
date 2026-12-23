@@ -46,6 +46,24 @@ enum Picture {
         return Frame(width: w, height: h, pixels: pixels)
     }
 
+    /// A view, on no window, drawn into a PNG file, two pixels a point as on a Retina screen (Sample).
+    static func write(_ view: NSView, to path: String) throws {
+        view.layoutSubtreeIfNeeded()
+        let size = view.bounds.size, scale: CGFloat = 2
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale),
+                                         pixelsHigh: Int(size.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
+                                         bitsPerPixel: 0) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        rep.size = size
+        view.cacheDisplay(in: view.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try png.write(to: URL(fileURLWithPath: path))
+    }
+
     /// A picture as JPEG or PNG. Its pixels are opaque, so it is written as RGB: no alpha in the PNG.
     static func encode(_ f: Frame, jpeg: Bool) throws -> [UInt8] {
         let image = try cgImage(f, alpha: false)

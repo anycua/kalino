@@ -20,27 +20,75 @@ final class Windows {
         id == 0 ? "" : String(format: "0x%08x", id)
     }
 
+    /// The windows on the screen, front to back, as the window server describes them, each with its level and its box
+    /// in points from the top left of the main display.
+    private func onScreen() -> [(window: [String: Any], level: Int, box: CGRect)] {
+        let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        return all.compactMap { w in
+            guard let level = w[kCGWindowLayer as String] as? Int,
+                  let bounds = w[kCGWindowBounds as String] as? [String: Any],
+                  let box = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0 else {
+                return nil
+            }
+            return (w, level, box)
+        }
+    }
+
     /// Ordinary windows on screen, front to back, in points from the top left of the main display.
     func list() -> [[String: Any]] {
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]] else {
-            return []
-        }
-        var out: [[String: Any]] = []
-        for w in info {
-            guard (w[kCGWindowLayer as String] as? Int) == 0,
-                  let number = w[kCGWindowNumber as String] as? Int,
-                  let bounds = w[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  rect.width > 1, rect.height > 1,
-                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0 else {
-                continue
+        onScreen().compactMap { w, level, box in
+            guard level == 0, let number = w[kCGWindowNumber as String] as? Int, box.width > 1, box.height > 1 else {
+                return nil
             }
-            out.append(["id": Windows.hex(CGWindowID(number)), "app": w[kCGWindowOwnerName as String] as? String ?? "",
-                        "title": w[kCGWindowName as String] as? String ?? "", "x": rect.minX, "y": rect.minY,
-                        "w": rect.width, "h": rect.height, "pid": w[kCGWindowOwnerPID as String] as? Int ?? 0])
+            return ["id": Windows.hex(CGWindowID(number)), "app": w[kCGWindowOwnerName as String] as? String ?? "",
+                    "title": w[kCGWindowName as String] as? String ?? "", "x": box.minX, "y": box.minY,
+                    "w": box.width, "h": box.height, "pid": w[kCGWindowOwnerPID as String] as? Int ?? 0]
         }
-        return out
+    }
+
+    // ----------------------------------------------------------------------------------------------- menu bar
+
+    /// The menu bar in `strip` (points from the top left of the main display) as the window server has it: its own
+    /// window (nil: it is not on the screen, hidden) and its icons', each with the process it belongs to. The icons'
+    /// own up to macOS 15, Control Center's on 26; on 27 the bar is one window and no icon is listed. A window wider
+    /// than the bar holds no icon: with one, the apps that tidy the bar push icons off its end.
+    func menuBar(in strip: CGRect) -> (bar: CGRect?, icons: [(owner: pid_t, box: CGRect)]) {
+        let bar = Int(CGWindowLevelForKey(.mainMenuWindow)), icon = Int(CGWindowLevelForKey(.statusWindow))
+        let here = onScreen().filter { _, level, box in
+            (level == bar || level == icon) && (strip.minY...strip.maxY).contains(box.midY)
+                && box.height <= strip.height + 8 && box.minX >= strip.minX && box.maxX <= strip.maxX + 1
+        }
+        return (here.first { $0.level == bar && $0.box.width >= strip.width - 1 }?.box,
+                here.filter { $0.level == icon && $0.box.width > 1 && $0.box.width < strip.width }
+                    .map { (pid_t($0.window[kCGWindowOwnerPID as String] as? Int ?? 0), $0.box) })
+    }
+
+    /// Where the menus of the app `pid` end in the main display's menu bar, in points from its left; nil when the app
+    /// does not say, or has them on another display.
+    func menusEnd(_ pid: pid_t) -> Double? {
+        let read = { (el: AXUIElement, name: String) -> CFTypeRef? in
+            AXUIElementSetMessagingTimeout(el, 0.25)                 // each element's own: one app may hang half way
+            var value: CFTypeRef?
+            return AXUIElementCopyAttributeValue(el, name as CFString, &value) == .success ? value : nil
+        }
+        guard let bar = read(AXUIElementCreateApplication(pid), kAXMenuBarAttribute),
+              CFGetTypeID(bar) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let corner = read(bar as! AXUIElement, kAXPositionAttribute).flatMap { point($0) } ?? .zero
+        guard abs(corner.x) < 1, abs(corner.y) < 50 else {           // the main display's top left is (0, 0)
+            return nil
+        }
+        let menus = read(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        for menu in menus.suffix(3).reversed() {
+            if let at = read(menu, kAXPositionAttribute).flatMap({ point($0) }),
+               let extent = read(menu, kAXSizeAttribute).flatMap({ size($0) }), extent.width > 0 {   // the last shown
+                return at.x + extent.width
+            }
+        }
+        return nil
     }
 
     /// The app with the keyboard focus and its focused window.
@@ -323,7 +371,7 @@ final class Windows {
 
     // -------------------------------------------------------------------------------------------------- apps
 
-    static func appURL(_ name: String) -> URL? {
+    static func appURL(_ name: String) throws -> URL {
         if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: name) {
             return u
         }
@@ -332,21 +380,25 @@ final class Windows {
             return u
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities",
-                    "/Applications/Utilities", "/System/Library/CoreServices", home + "/Applications"] {
-            let u = URL(fileURLWithPath: dir).appendingPathComponent(name + ".app")
-            if FileManager.default.fileExists(atPath: u.path) {
-                return u
-            }
+        let paths = ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities",
+                     "/System/Library/CoreServices", home + "/Applications"].flatMap { dir in
+            ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".app") }
+                .sorted().map { dir + "/" + $0 }
         }
-        return nil
+        switch AppName.pick(name, among: paths.map { [($0 as NSString).lastPathComponent, MacDesktop.shownName($0)] }) {
+        case .one(let at):
+            return URL(fileURLWithPath: paths[at])
+        case .several(let fits):
+            throw AgentError.unable("several apps are named so: " + fits.map { MacDesktop.shownName(paths[$0]) }
+                .joined(separator: ", "))
+        case .none:
+            throw AgentError.unable("no app named \(name)")
+        }
     }
 
     /// Bring an app to the front, opening it if it is not running, as clicking its Dock icon does.
     func activate(_ name: String) throws {
-        guard let url = Windows.appURL(name) else {
-            throw AgentError.unable("no app named \(name)")
-        }
+        let url = try Windows.appURL(name)
         try wait { done in
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
@@ -362,9 +414,7 @@ final class Windows {
 
     /// Open a file with the named app.
     func open(_ path: String, with name: String) throws {
-        guard let app = Windows.appURL(name) else {
-            throw AgentError.unable("no app named \(name)")
-        }
+        let app = try Windows.appURL(name)
         let file = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
         guard FileManager.default.fileExists(atPath: file.path) else {
             throw AgentError.unable("no file at \(path)")

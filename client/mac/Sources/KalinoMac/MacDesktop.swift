@@ -15,6 +15,8 @@ public final class MacDesktop: Desktop {
     private let mic = Mic()
     private var watch: Watch?
     private var menuBar: MenuBar?
+    private lazy var bar = Bar(windows: windowsReader)
+    private var hiding: NSKeyValueObservation?         // an app in front hiding the menu bar, or showing it again
     private let chat = ChatPanel()
 
     /// The kinds that put the pointer somewhere on the screen.
@@ -27,7 +29,14 @@ public final class MacDesktop: Desktop {
     }
 
     public func grab() throws -> Frame {
-        try capture.grab()
+        renewBar()
+        return try capture.grab()
+    }
+
+    /// Have the menu bar read again once the last reading is old, for the next status line in it and the next picture,
+    /// which leaves the agent's own icon out: icons come and go with no word to us. Any thread; nothing waits for it.
+    private func renewBar() {
+        DispatchQueue.main.async { [weak self] in self?.bar.look(unless: Bar.good) }
     }
 
     public func perform(_ a: Action) throws {
@@ -62,7 +71,7 @@ public final class MacDesktop: Desktop {
         case "scroll":
             input.scroll(at: at, amount: a.int("amount") ?? 0, horizontal: a.string("axis") == "h", hold: hold)
         case "activate_app":
-            try windowsReader.activate(a.target)
+            try windowsReader.activate(a.string("app") ?? "")
         case "open_with":
             try windowsReader.open(a.target, with: a.string("app") ?? "")
         case "press":
@@ -117,7 +126,7 @@ public final class MacDesktop: Desktop {
     public func health() -> [String: Any] {
         let p = Permissions.state()
         let missing = Permissions.missing(p)
-        return ["mac": true, "permissions": p, "missing": missing, "missing_names": Permissions.names(missing),
+        return ["platform": "macOS", "apps": true, "permissions": p, "missing": missing, "missing_names": Permissions.names(missing),
                 "capturing": capture.running,
                 "capture_error": capture.failure ?? "", "keys_watched": watch?.keys ?? false, "input": "cgevent",
                 "mic": true, "dock": Self.dock()]
@@ -184,6 +193,7 @@ public final class MacDesktop: Desktop {
             return
         }
         overlay.show(what)
+        renewBar()                                         // the line shows at once, and moves if the bar has changed
     }
 
     /// A page in the user's browser (a sign-in the core started); false when the Mac would not open it.
@@ -204,6 +214,10 @@ public final class MacDesktop: Desktop {
         { [mic] take in try mic.stream(take) }
     }
 
+    public var playing: ((([UInt8]) -> Bool) throws -> Void)? {
+        { take in try SystemAudio().stream(take) }
+    }
+
     /// Serve, and run AppKit's loop on the main thread for the overlay and the watch on the user's hand. Never
     /// returns.
     public func run(agent: Agent, server: HTTPServer) -> Never {
@@ -213,8 +227,16 @@ public final class MacDesktop: Desktop {
         overlay.setUp()
         chat.setUp()
         let m = MenuBar(agent: agent, overlay: overlay, chat: chat)
+        bar.icon = { [weak m] in m?.window }
+        bar.changed = { [overlay, capture, weak m] now in
+            (capture.redraws.quiet, capture.redraws.own) = (now.strip, now.icon)
+            overlay.bar = now
+            m?.seen = now.room != nil
+        }
+        m.moved = { [bar] in bar.stirred() }
         m.setUp()
         menuBar = m
+        bar.stirred()
         agent.onChange = { [weak m] in m?.refresh() }
         let w = Watch(agent: agent, input: input)
         w.menuBar = m
@@ -224,9 +246,17 @@ public final class MacDesktop: Desktop {
         m.watching(keys: w.keys)
         capture.follow()                                   // after the overlay exists, so it is left out
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                               object: nil, queue: .main) { [overlay, capture] _ in
+                                               object: nil, queue: .main) { [overlay, capture, bar] _ in
             overlay.follow()                               // the displays changed: the main one is covered,
             capture.follow()                               // and captured, afresh
+            bar.stirred()
+        }
+        // Into a full-screen app the menu bar goes, and it comes back out of it; another app in front has other menus.
+        hiding = app.observe(\.currentSystemPresentationOptions) { [bar] _, _ in bar.stirred() }
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [bar] _ in
+                bar.stirred()
+            }
         }
         let missing = Permissions.missing(Permissions.state())
         if !missing.isEmpty {
