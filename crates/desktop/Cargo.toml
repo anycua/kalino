@@ -1,0 +1,18 @@
+[package]
+name = "kalino-desktop"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+description = "The core's side of the desktops Kalino drives: an agent over HTTP, this machine's own agent, an OSWorld guest"
+
+[dependencies]
+kalino-voice = { path = "../voice" }          # where an install keeps what goes with the program (install)
+kalino-agent-core = { path = "../agent" }
+kalino-base = { path = "../base" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+png = "0.18"

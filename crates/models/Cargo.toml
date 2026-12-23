@@ -1,0 +1,22 @@
+[package]
+name = "kalino-models"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+description = "How the Kalino core asks a model: the HTTPS connections, the providers' wire formats and the spending ledger"
+
+[dependencies]
+kalino-base = { path = "../base" }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.4"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.6"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+libc = "0.2"

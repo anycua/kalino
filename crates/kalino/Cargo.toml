@@ -1,0 +1,34 @@
+[package]
+name = "kalino"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+description = "The kalino program: its command line, the questions it asks in a terminal, the model picked and kept, and the start"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "kalino"
+path = "src/main.rs"
+
+[dependencies]
+kalino-base = { path = "../base" }
+kalino-models = { path = "../models" }
+kalino-desktop = { path = "../desktop" }
+kalino-judge = { path = "../judge" }
+kalino-planner = { path = "../planner" }
+kalino-engine = { path = "../engine" }
+kalino-voice = { path = "../voice" }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+signal-hook = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
+# The judge of a gateway that hears turns, asked over its socket (an open microphone's recordings, --open-mic)
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+
+
+[features]
+# Ears that load no model (speech where it is loud, words that say how long it was): for the tests of the whole start.
+stand-in-ears = []

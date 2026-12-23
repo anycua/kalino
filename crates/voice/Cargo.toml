@@ -1,0 +1,58 @@
+[package]
+name = "kalino-voice"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Kalino's speech recognition on the CPU (Qwen3-ASR-0.6B through ONNX Runtime), the same on every platform"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "kalino-hear"
+path = "src/main.rs"
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }
+rustfft = "6"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+sonora-aec3 = "=0.3.0"
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+unicode_categories = "0.1"
+
+# What the tokenizer and the word functions were written with: the tests hold them to these.
+[dev-dependencies]
+regex = "1"
+regex-syntax = "0.8"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+
+# As the core's workspace builds kalino (crates/Cargo.toml): for size, the installers carrying it whole.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"            # a thread that panics ends alone: its locks are taken over (poisoned ones too)
+strip = true
+
+# The voice's hot loops at full speed, the rest small: every frame of audio goes through them (the log-mel and
+# its FFT, the echo canceller, the tokenizer, the decoder's argmax over the vocabulary). Built for size they cost
+# the recognizer 27% more CPU per second of audio, and its final came later. The same list as crates/Cargo.toml's,
+# which builds the voice too.
+[profile.release.package.kalino-voice]
+opt-level = 3
+strip = true                # kalino-hear's crate: an override does not take the profile's strip, so it kept its symbols
+[profile.release.package.sonora-aec3]
+opt-level = 3
+[profile.release.package.sonora-common-audio]
+opt-level = 3
+[profile.release.package.sonora-fft]
+opt-level = 3
+[profile.release.package.sonora-simd]
+opt-level = 3
+[profile.release.package.rustfft]
+opt-level = 3
+[profile.release.package.transpose]
+opt-level = 3
+[profile.release.package.strength_reduce]
+opt-level = 3

@@ -1,0 +1,12 @@
+[package]
+name = "kalino-judge"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+description = "Judgements on what is about to run: the executor gate, safety checks, where a named click goes, a watcher"
+
+[dependencies]
+kalino-base = { path = "../base" }
+kalino-models = { path = "../models" }
+fancy-regex = "0.14"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

@@ -1,0 +1,80 @@
+# The core's crates, one workspace: one Cargo.lock and one target (crates/target) for all of them, each built from its
+# own folder or from here (cargo test -p kalino-base). The agents' crates and the ears' (agent, voice, and client/)
+# are built on their own, with their own lock files and targets, as the scripts that build them expect, and are only
+# reached from the core by path. A test holds the members to the order the crates are layered in.
+[workspace]
+resolver = "2"
+members = ["base", "desktop", "models", "judge", "planner", "engine", "kalino"]
+exclude = ["voice", "agent"]
+
+# The release's version, said here once: the core's crates take it (version.workspace = true), kalino --version reports
+# it and the packages are named with it. What says a version elsewhere (the crates built on their own, the Python
+# package) is held to it by a test.
+[workspace.package]
+version = "0.2.0"
+
+# A debug build (the tests') with its dependencies optimized: decoding and encoding pictures in them is many times
+# faster, and the crates' own code stays as the debugger reads it. The dependencies build once more, then not again.
+[profile.dev.package."*"]
+opt-level = 2
+
+# base's picture resizing (Pillow's convolution, ported) is the planner tests' slow part, so base is optimized too.
+[profile.dev.package.kalino-base]
+opt-level = 2
+
+# The kalino program as the installers carry it: small.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"            # a thread that panics ends alone: its locks are taken over (poisoned ones too)
+strip = true
+
+# But for the picture work of every step, built for speed: the JPEG encoder (the screen written for the model), the
+# JPEG decoder (its glance) and base (the canvas squares go back into, and resizing). Built small, a step took twice
+# as long as Python's, as measured.
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.kalino-base]
+opt-level = 3
+
+# And the rest of a step's own work on the screenshot: its data URL's base64 (the agents' shared crate writes it) and
+# the uuid a model server keeps it by (sha2).
+[profile.release.package.kalino-agent-core]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+# The voice's hot loops at full speed, the rest small: every frame of audio goes through them (the log-mel and
+# its FFT, the echo canceller, the tokenizer, the decoder's argmax over the vocabulary). Built for size they cost
+# the recognizer 27% more CPU per second of audio, and its final came later. The same list as crates/voice/Cargo.toml's,
+# which builds the voice too.
+[profile.release.package.kalino-voice]
+opt-level = 3
+[profile.release.package.sonora-aec3]
+opt-level = 3
+[profile.release.package.sonora-common-audio]
+opt-level = 3
+[profile.release.package.sonora-fft]
+opt-level = 3
+[profile.release.package.sonora-simd]
+opt-level = 3
+[profile.release.package.rustfft]
+opt-level = 3
+[profile.release.package.transpose]
+opt-level = 3
+[profile.release.package.strength_reduce]
+opt-level = 3
+
+# And the core itself: fat LTO's last step optimizes the whole program at the level of the crate being linked, and the
+# loops are vectorized there. With kalino built small, the crates above ran their loops as if built small too in the
+# program the installers carry (the decoder's argmax over the vocabulary, a screen written as JPEG); the crates left
+# small keep their size marks (LLVM's minsize) through that step and stay small.
+[profile.release.package.kalino]
+opt-level = 3
+strip = true                # an override does not take the profile's strip: without it the program kept its symbols

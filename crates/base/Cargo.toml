@@ -1,0 +1,16 @@
+[package]
+name = "kalino-base"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+description = "What every part of the Kalino core shares: where things are kept, locks, secrets, the user's language and words, the protocol, screenshots"
+
+[dependencies]
+kalino-agent-core = { path = "../agent" }
+fancy-regex = "0.14"
+image-webp = "0.2"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+zune-core = "0.5"
+zune-jpeg = "0.5"

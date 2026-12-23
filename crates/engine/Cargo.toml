@@ -1,0 +1,37 @@
+[package]
+name = "kalino-engine"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+description = "The Kalino core's engine: the run in the terminal, the state machine, and in time the runtime"
+
+[lib]
+path = "src/lib.rs"
+
+# The state machine on its own, over JSON lines: what the evaluation tools in Python drive the Rust core through.
+[[bin]]
+name = "kalino-core"
+path = "src/main.rs"
+
+[dependencies]
+kalino-base = { path = "../base" }
+kalino-desktop = { path = "../desktop" }
+kalino-judge = { path = "../judge" }
+kalino-models = { path = "../models" }
+kalino-planner = { path = "../planner" }
+kalino-voice = { path = "../voice" }
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
+
+[dev-dependencies]
+# The agents' own API with its fake desktop, for the tests of what the runtime has an agent do
+kalino-agent-core = { path = "../agent" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
