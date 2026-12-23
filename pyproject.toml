@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77", "truststore>=0.10"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -12,29 +12,52 @@ keywords = ["skydive", "skydive-alternative", "computer-use", "voice-agent", "fu
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-license-files = ["LICENSE", "client/linux/native/libjpeg-turbo-LICENSE.md", "client/mac/libwebp-COPYING"]
-dependencies = ["websockets>=17.1", "numpy", "pillow", "onnxruntime", "huggingface_hub", "pyjwt[crypto]>=2.9",
-                "tokenizers>=0.20,<1", "keyring>=25",
-                "python-xlib>=0.33; sys_platform == 'linux'"]     # the agent on this desktop (kalino start)
+license-files = ["LICENSE", "client/mac/libwebp-COPYING"]
+dependencies = ["websockets>=17.1", "numpy", "pillow", "pyjwt[crypto]>=2.9", "keyring>=25", "truststore>=0.10",
+                "msvc-runtime; sys_platform == 'win32'"]     # the C++ library ONNX Runtime's needs, which a new Windows lacks
 
 [project.urls]
 Homepage = "https://github.com/anycua/kalino"
 Issues = "https://github.com/anycua/kalino/issues"
 
+[project.optional-dependencies]
+ears = ["onnxruntime", "tokenizers>=0.20,<1", "huggingface_hub>=1.1"]     # speech recognition in Python, without kalino-hear
+
 [project.scripts]
 kalino = "kalino.cli:main"
 
+# What wheels are made for, by the wheel's tag: Rust's name for the platform, ONNX Runtime's wheel on PyPI and the
+# SHA-256 of the library in it. The programs a wheel carries are compiled, and that library fetched, by programs.py.
+[tool.kalino.wheels.macosx_15_0_arm64]
+rust = "aarch64-apple-darwin"
+onnxruntime = "onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl"
+library = "fa585fabbea65b823b9a8f7e27d46aee3989d1be7e36b528203d3a1fd613aae7"
+
+# The Rust packages carry ONNX Runtime built here for Windows, Microsoft's C++ runtime linked in: the library of this
+# wheel needs that runtime beside it, which a new Windows lacks
+[tool.kalino.wheels.win_amd64]
+rust = "x86_64-pc-windows-gnu"
+onnxruntime = "onnxruntime-1.32.0-cp312-cp312-win_amd64.whl"
+library = "443c0065fcdba17618ddef05050308f4b471893c5c7da0337d6957c9073ad8a7"
+
+[tool.kalino.wheels.manylinux_2_28_aarch64]
+rust = "aarch64-unknown-linux-gnu"
+onnxruntime = "onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_aarch64.whl"
+library = "49852228a93995158b2a813d4df487d47a1b76b0eaa894507ef49e91b6d7954a"
+
+[tool.kalino.wheels.manylinux_2_28_x86_64]
+rust = "x86_64-unknown-linux-gnu"
+onnxruntime = "onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl"
+library = "6c1585d1bbf45b0712ea4a21b705c5fcb4ba04ff2e30f1fbf81a49faf658638f"
+
 [tool.setuptools]
-# every package listed (a test checks none is left out); the Linux agent's sources are in client/linux,
-# and the package carries them as kalino/linux
+# every package listed (a test checks none is left out)
 packages = ["kalino", "kalino.base", "kalino.desktop", "kalino.engine", "kalino.judge", "kalino.models",
-            "kalino.planner", "kalino.voice", "kalino.linux"]
-package-dir = {"kalino.linux" = "client/linux"}
+            "kalino.planner", "kalino.voice"]
 
 [tool.setuptools.dynamic]
 version = {attr = "kalino.__version__"}
 
 [tool.setuptools.package-data]
-kalino = ["mac/kalino-agent"]          # built from client/mac (swift build -c release)
 "kalino.base" = ["languages.json"]
-"kalino.linux" = ["native/*.so", "native/*.c", "native/libjpeg-turbo-*"]
+"kalino.voice" = ["models.json"]

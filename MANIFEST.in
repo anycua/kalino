@@ -1,0 +1,8 @@
+# What a source archive needs beside the package, to build a wheel's programs from (programs.py)
+include programs.py
+graft client
+graft crates
+prune client/mac/.build
+prune client/*/target
+prune crates/*/target
+global-exclude *.py[cod]
