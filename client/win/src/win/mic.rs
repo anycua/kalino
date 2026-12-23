@@ -11,13 +11,25 @@ fn failed<T>(what: &str, e: windows::core::Error) -> Result<T, Error> {
     unable(format!("the microphone: {what}: {e}"))
 }
 
-/// The samples in about 0.1 s pieces until `take` answers false.
-pub fn stream(take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
+/// The microphone programs record from unless they choose another.
+fn default() -> Result<IMMDevice, Error> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .or_else(|e| failed("no device list", e))?;
-        let device = devices.GetDefaultAudioEndpoint(eCapture, eConsole).or_else(|e| failed("none is set up", e))?;
+        devices.GetDefaultAudioEndpoint(eCapture, eConsole).or_else(|e| failed("none is set up", e))
+    }
+}
+
+/// Whether there is one: many a desktop computer has none.
+pub fn there() -> bool {
+    default().is_ok()
+}
+
+/// The samples in about 0.1 s pieces until `take` answers false.
+pub fn stream(take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
+    let device = default()?;
+    unsafe {
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).or_else(|e| failed("cannot open it", e))?;
         let format = WAVEFORMATEX { wFormatTag: WAVE_FORMAT_PCM as u16, nChannels: 1, nSamplesPerSec: 16000,
                                     nAvgBytesPerSec: 32000, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };

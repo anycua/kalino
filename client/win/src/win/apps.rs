@@ -1,24 +1,34 @@
 //! The windows on the screen and the apps behind them: the list front to back, the focus, bringing an app to the
-//! front (starting it when it has no window), opening a file with an app.
+//! front (started as the Start menu does when it has no window), opening a file with an app.
 
+use super::access;
 use super::input::{send, MARK};
 use super::screen::scale;
+use crate::app_name::{pick, AppName};
+use crate::lang;
 use crate::wire::{unable, Error};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{mpsc::channel, Mutex};
 use std::time::Duration;
-use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
+    SE_ERR_ACCESSDENIED, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// How long what is started may take before the agent goes on: the host waits a minute for an answer.
+const ASKED: Duration = Duration::from_secs(20);
+/// How long the window of an app just started is in front before it counts as there (stays).
+const STAYS: Duration = Duration::from_millis(250);
 
 /// A window as the host sees it.
 pub struct Win {
@@ -99,7 +109,7 @@ pub struct Apps {
 /// language.
 fn known(target: &str) -> Option<(&'static [&'static str], &'static str)> {
     let said = target.trim().to_lowercase();
-    let t = crate::lang::english(&said).map_or(said, str::to_lowercase);
+    let t = lang::english(&said).map_or(said, str::to_lowercase);
     Some(match t.as_str() {
         "chrome" | "google chrome" | "google" => (&["chrome"], "chrome"),
         "edge" | "microsoft edge" | "msedge" | "browser" => (&["msedge", "chrome"], "msedge"),
@@ -107,7 +117,7 @@ fn known(target: &str) -> Option<(&'static [&'static str], &'static str)> {
         "finder" | "explorer" | "file explorer" | "files" | "this pc" => (&["explorer"], "explorer"),
         "terminal" | "windows terminal" | "command prompt" | "cmd" | "powershell" =>
             (&["windowsterminal", "powershell", "cmd", "openconsole"], "wt"),
-        "calculator" | "calc" => (&["calculatorapp", "calc", "applicationframehost"], "calc"),
+        "calculator" | "calc" => (&["calculatorapp", "calc"], "calc"),
         "settings" | "system settings" | "system preferences" => (&["systemsettings"], "ms-settings:"),
         "paint" | "mspaint" => (&["mspaint"], "mspaint"),
         "word" | "microsoft word" => (&["winword"], "winword"),
@@ -212,29 +222,50 @@ impl Apps {
         (id(h), w.app)
     }
 
-    /// The first window, front to back, of the app `target` names: by its program, its name, then its title.
+    /// The first window, front to back, of the app `target` names, by its program, then its name, either of them in
+    /// another language or in English.
     fn find(&self, target: &str) -> Option<HWND> {
-        let t = target.trim().to_lowercase();
-        let programs: Vec<&str> = known(target).map_or(vec![], |k| k.0.to_vec());
+        let said = target.trim().to_lowercase();
+        let t = said.strip_suffix(".exe").unwrap_or(&said);
+        let programs = known(target).map_or(&[][..], |k| k.0);
+        let english = |n: &str| lang::english(n).map_or(n.to_string(), str::to_lowercase);
         let all = self.windows();
         let by = |f: &dyn Fn(&Win) -> bool| all.iter().find(|w| f(w)).map(|w| w.hwnd);
         by(&|w| programs.contains(&w.exe.as_str()) || w.exe == t)
-            .or_else(|| by(&|w| w.app.to_lowercase() == t))
-            .or_else(|| by(&|w| t.chars().count() >= 2 && w.app.to_lowercase().contains(&t)))
-            .or_else(|| by(&|w| t.chars().count() >= 2 && w.title.to_lowercase().contains(&t)))
+            .or_else(|| by(&|w| english(&w.app.to_lowercase()) == english(t)))
+            .or_else(|| by(&|w| t.chars().count() >= 2 && w.app.to_lowercase().contains(t)))
     }
 
-    /// The app in front: its frontmost window raised, or the app started when it has none.
+    /// The first window, front to back, with `words` in its title.
+    fn titled(&self, words: &str) -> Option<HWND> {
+        let t = words.trim().to_lowercase();
+        self.windows().iter().find(|w| t.chars().count() >= 2 && w.title.to_lowercase().contains(&t)).map(|w| w.hwnd)
+    }
+
+    /// The app in front: its frontmost window raised, or the app started when it has none. An app installed by that name
+    /// comes before a window that only has it in its title (a web page about the app).
     pub fn activate(&self, target: &str) -> Result<(), Error> {
         if let Some(h) = self.find(target) {
             return front(h);
         }
-        let start = known(target).map_or(target.trim().to_string(), |k| k.1.to_string());
-        run(&start, "")?;
+        let mut name = target.trim().to_string();
+        if !known(target).is_some_and(|k| run(k.1, "").is_ok()) {
+            if let Some(app) = listed(&name)? {
+                if let Some(h) = self.find(&app.name) {
+                    return front(h);
+                }
+                run(&app.starts, "")?;
+                name = app.name;
+            } else if let Some(h) = self.titled(&name) {
+                return front(h);
+            } else {
+                run(&name, "")?;                       // a program by its file's name, a folder, a link
+            }
+        }
         for _ in 0..40 {                               // its window, once it has one, in front
             std::thread::sleep(Duration::from_millis(100));
-            if let Some(h) = self.find(target) {
-                return front(h);
+            if self.find(&name).or_else(|| self.titled(&name)).is_some_and(|h| front(h).is_ok() && stays(h)) {
+                break;
             }
         }
         Ok(())
@@ -250,22 +281,104 @@ impl Apps {
     }
 }
 
-/// ShellExecute: a program by name (the App Paths Windows keeps), a file, or a link such as ms-settings:.
-fn run(what: &str, params: &str) -> Result<(), Error> {
-    let p = HSTRING::from(params);
-    let r = unsafe {
-        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(what),
-                      if params.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) }, PCWSTR::null(), SW_SHOWNORMAL)
-    };
-    if (r.0 as isize) <= 32 {
-        return unable(format!("no app or file named {what}"));
+/// An app in the Start menu: what it is called there, and what starts it.
+struct Listed {
+    name: String,
+    starts: String,
+}
+
+/// The apps the Start menu lists, those of the Store among them, which have no program of their own to run by name.
+fn start_menu() -> windows::core::Result<Vec<Listed>> {
+    unsafe fn said(item: &IShellItem, how: SIGDN) -> windows::core::Result<String> {
+        let p = item.GetDisplayName(how)?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        Ok(s)
     }
-    Ok(())
+    unsafe {
+        let folder: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        let (mut out, mut one) = (Vec::new(), [None]);
+        while items.Next(&mut one, None).is_ok() {
+            let Some(item) = one[0].take() else { break };
+            if let (Ok(name), Ok(id)) = (said(&item, SIGDN_NORMALDISPLAY), said(&item, SIGDN_PARENTRELATIVEPARSING)) {
+                out.push(Listed { name, starts: format!("shell:AppsFolder\\{id}") });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The app of the Start menu that `name` means (app_name.rs), said in its language or in English.
+fn listed(name: &str) -> Result<Option<Listed>, Error> {
+    let read = std::thread::spawn(|| unsafe {              // on a thread of its own: the shell's objects belong to one
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let apps = start_menu();
+        CoUninitialize();
+        apps
+    });
+    let mut apps = read.join().ok().and_then(|r| r.ok()).unwrap_or_default();
+    let english = |n: &str| lang::english(&n.to_lowercase()).map(str::to_string);
+    let names: Vec<Vec<String>> = apps.iter().map(|a| [Some(a.name.clone()), english(&a.name)].into_iter().flatten().collect())
+        .collect();
+    let found = match pick(name, &names) {
+        AppName::None => pick(&english(name).unwrap_or_default(), &names),
+        found => found,
+    };
+    match found {
+        AppName::One(i) => Ok(Some(apps.swap_remove(i))),
+        AppName::Several(fits) => {
+            let which: Vec<&str> = fits.iter().map(|&i| apps[i].name.as_str()).collect();
+            unable(format!("{name} may be any of these apps: {}", which.join(", ")))
+        }
+        AppName::None => Ok(None),
+    }
+}
+
+/// ShellExecute: a program by name (the App Paths Windows keeps), a file, or a link such as ms-settings:. It comes back
+/// only once the user has answered when Windows asks them first (a program to be run as administrator), and they may take
+/// their time: past ASKED it is left to them, on the thread it is on.
+fn run(what: &str, params: &str) -> Result<(), Error> {
+    let (file, given) = (HSTRING::from(what), HSTRING::from(params));
+    let (told, answer) = channel();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let given = if given.is_empty() { PCWSTR::null() } else { PCWSTR(given.as_ptr()) };
+        let started = ShellExecuteW(None, w!("open"), &file, given, PCWSTR::null(), SW_SHOWNORMAL);
+        let _ = told.send(started.0 as isize);
+        CoUninitialize();
+    });
+    match answer.recv_timeout(ASKED) {
+        Ok(n) if n == SE_ERR_ACCESSDENIED as isize => unable("it was not allowed to start: the user or Windows said no"),
+        Ok(n) if n <= 32 => unable(format!("no app or file named {what}")),
+        _ => Ok(()),
+    }
 }
 
 fn alt(down: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0x12), wScan: 0,
         dwFlags: if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP }, time: 0, dwExtraInfo: MARK } } }
+}
+
+/// Whether a window is in front, given a moment: Windows may say yes before it is.
+fn came(h: HWND) -> bool {
+    (0..30).any(|n| {
+        std::thread::sleep(Duration::from_millis(if n > 0 { 10 } else { 0 }));
+        unsafe { GetForegroundWindow() == h }
+    })
+}
+
+/// Whether what was brought to the front is still there a moment later, that window or another of its program's: an app
+/// just started may show a window that goes again before its own comes.
+fn stays(h: HWND) -> bool {
+    let program = |h: HWND| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        pid
+    };
+    let started = program(h);
+    std::thread::sleep(STAYS);
+    started != 0 && program(unsafe { GetForegroundWindow() }) == started
 }
 
 /// A window brought to the front and given the focus. Windows lets a program do that only in some cases; when it
@@ -275,7 +388,7 @@ pub fn front(h: HWND) -> Result<(), Error> {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
-        if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+        if SetForegroundWindow(h).as_bool() && came(h) {
             return Ok(());
         }
         let fg = GetForegroundWindow();
@@ -284,17 +397,18 @@ pub fn front(h: HWND) -> Result<(), Error> {
         if theirs != 0 && theirs != mine {
             let _ = AttachThreadInput(mine, theirs, true);
             let _ = BringWindowToTop(h);
-            let _ = SetForegroundWindow(h);
+            let let_in = SetForegroundWindow(h).as_bool();
             let _ = AttachThreadInput(mine, theirs, false);
-        }
-        if GetForegroundWindow() == h {
-            return Ok(());
+            if let_in && came(h) {
+                return Ok(());
+            }
         }
         send(&[alt(true), alt(false), alt(true), alt(false)])?;
         let _ = SetForegroundWindow(h);
-        if GetForegroundWindow() == h {
+        if came(h) {
             return Ok(());
         }
     }
+    access::check(None)?;                                    // why, where it is known
     unable("Windows did not let the window come to the front")
 }

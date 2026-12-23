@@ -1,4 +1,5 @@
-"""The Linux client's hands and eyes: a small resident server on an X11 desktop (the Ubuntu VM's, or the user's own).
+"""The hands and eyes in OSWorld's Ubuntu guest: a small resident server on its X11 desktop. On a desktop of the user's own
+the work is kalino-agent's (src/, in Rust).
 
 The host sends each action as a few lines of pyautogui code (written by kalino/desktop/osworld.py, the
 one place that maps actions to input events); this process runs them in its own namespace, where pyautogui is
@@ -12,9 +13,9 @@ blinking caret, the clock's digits) does not count. It also reads the screen for
 (with the pointer drawn in, as OSWorld's own server draws it), the windows, the focused window and the clock, all
 read from X directly. Between actions it watches the pointer: when it moves away from where the last action left
 it, the user has taken the mouse, and /user answers. The executor asks for the focused window right before every
-action. A test VM uploads and starts it at boot; kalino start starts it on the user's own desktop.
+action. A test VM uploads and starts it at boot.
 
-    python3 agent.py [port] [--host 127.0.0.1] [--token-file F]    # stdlib, Pillow and python-xlib (and pyautogui)
+    python3 agent.py [port] [--host 127.0.0.1] [--token-file F]    # Pillow, python-xlib and pyautogui, as the guest has
 
 It listens on 127.0.0.1 unless told otherwise (in a VM, --host 0.0.0.0 so the host's port forward reaches it); with
 --token-file every request must carry "Authorization: Bearer <the file's text>". Esc is heard through the X server's
@@ -42,12 +43,8 @@ GET  /esc?after=N                               ->  {"escapes": n, "twice": m, "
                                                     pressed Esc more than N times; m of the presses came within TWICE
                                                     seconds of the one before (Esc twice). Waits up to 20 s; "escapes"
                                                     is null when the X server has no RECORD extension to hear keys with
-GET  /health                                    ->  {"ok": true, "redraws": bool, "native": bool, "input": "xtest"
-                                                    | "pyautogui", "mic": bool}  (whether settle waits on DAMAGE;
-                                                    whether the C helper grabs and writes JPEG; what types and
-                                                    clicks; whether there is a recorder for /mic)
-GET  /mic                                       ->  the microphone as it records: 16 kHz mono 16-bit samples, sent
-                                                    until the host hangs up (parec, pw-record or arecord records)
+GET  /health                                    ->  {"ok": true, "redraws": bool, "native": bool}  (whether settle waits
+                                                    on DAMAGE; whether the C helper grabs and writes JPEG)
 """
 from __future__ import annotations
 
@@ -61,7 +58,6 @@ import os
 import platform
 import re
 import select
-import shutil
 import signal
 import subprocess
 import sys
@@ -71,50 +67,24 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pyautogui
+import pyperclip
 from PIL import Image, ImageChops, ImageGrab
 from Xlib import XK, X, Xatom, display
-from Xlib.ext import record, xtest
+from Xlib.ext import record
 from Xlib.protocol import rq
 
 DISPLAY = os.environ.get("DISPLAY", ":0")
-try:                                             # in the OSWorld guest the actions go through pyautogui, as all
-    if os.environ.get("OSD_INPUT") == "xtest":   # OSWorld runs so far had them; OSD_INPUT=xtest (kalino start), no
-        raise ImportError                        # pyautogui, or one that exits for want of tkinter: XInput below
-    import pyautogui
-except (ImportError, SystemExit):
-    pyautogui = None
-try:
-    import pyperclip                             # pyautogui's text beyond ASCII goes by the clipboard
-except ImportError:
-    pyperclip = None
-
-
-class Pointer:
-    """The pointer's image through X's XFIXES, in the shape OSWorld's pyxcursor gives it: height x width x 4 bytes as
-    they lie in memory (blue, green, red, alpha), which the screenshot pastes as red, green, blue and alpha."""
-    def __init__(self) -> None:
-        self._d = display.Display(DISPLAY)
-        self._d.xfixes_query_version()
-
-    def getCursorImageArrayFast(self):
-        import numpy                              # as with the helper: only where a picture is made
-        r = self._d.xfixes_get_cursor_image(self._d.screen().root)
-        return numpy.array(r.cursor_image, dtype=numpy.uint32).reshape(r.height, r.width).view(numpy.uint8) \
-            .reshape(r.height, r.width, 4)
-
-
 sys.path.insert(0, "/home/user/server")          # OSWorld's server: its pointer reader, as its screenshots use
 try:
     from pyxcursor import Xcursor
     _POINTER = Xcursor()
-except Exception:                                # elsewhere the same through python-xlib; without XFIXES, none
-    try:
-        _POINTER = Pointer()
-    except Exception:
-        _POINTER = None
+except Exception:                                # no such server here, or no XFIXES: pictures without the pointer
+    _POINTER = None
+
 
 class Native:
-    """linux/native/osdshot.c, built for this machine (libosdshot-<machine>.so, beside this file as a test VM
+    """native/osdshot.c, built for this machine (libosdshot-<machine>.so, beside this file as a test VM
     gets it, or in native/): grabs the screen through X's shared memory, compares two grabs and writes the JPEG,
     coding again only the rows of blocks that changed since the last one. Its frames are numpy arrays, height x
     width x 4 (blue, green, red and a pad byte), never changed once grabbed. OSD_NATIVE=0 leaves it out."""
@@ -190,259 +160,11 @@ def _native() -> Native | None:
 _NATIVE = _native()
 
 
-class XInput:
-    """What the actions use of pyautogui, sent through X's XTEST extension: for someone's own desktop, where
-    pyautogui would want tkinter, and a clipboard tool for any text beyond ASCII. A character is typed by its
-    keysym: as the key the keymap gives it, with shift when it is the key's shifted one, so every character comes out
-    as given on any layout. One the keymap has on no key, or only behind AltGr (Chinese; ü on a US layout), is put on
-    a spare keycode for the moment, as xdotool does, so no clipboard is touched. Key names are pyautogui's."""
-    FAILSAFE = False
-    PAUSE = 0.0
-    BUTTONS = {"left": 1, "middle": 2, "right": 3}
-    NAMES = {"backspace": "BackSpace", "\b": "BackSpace", "tab": "Tab", "\t": "Tab", "enter": "Return",
-             "return": "Return", "\n": "Return", "\r": "Return", "shift": "Shift_L", "shiftleft": "Shift_L",
-             "shiftright": "Shift_R", "ctrl": "Control_L", "ctrlleft": "Control_L", "ctrlright": "Control_R",
-             "alt": "Alt_L", "altleft": "Alt_L", "altright": "Alt_R", "pause": "Pause", "capslock": "Caps_Lock",
-             "esc": "Escape", "escape": "Escape", "pgup": "Page_Up", "pgdn": "Page_Down", "pageup": "Page_Up",
-             "pagedown": "Page_Down", "end": "End", "home": "Home", "left": "Left", "up": "Up", "right": "Right",
-             "down": "Down", "prtsc": "Print", "prtscr": "Print", "prntscrn": "Print", "printscreen": "Print",
-             "insert": "Insert", "del": "Delete", "delete": "Delete", "help": "Help", "win": "Super_L",
-             "winleft": "Super_L", "winright": "Super_R", "apps": "Menu", "numlock": "Num_Lock",
-             "scrolllock": "Scroll_Lock", "space": "space", "multiply": "KP_Multiply", "add": "KP_Add",
-             "separator": "KP_Separator", "subtract": "KP_Subtract", "decimal": "KP_Decimal", "divide": "KP_Divide",
-             **{f"num{i}": f"KP_{i}" for i in range(10)}, **{f"f{i}": f"F{i}" for i in range(1, 25)}}
-    STEP = 1 / 60        # a move that takes time: a pointer event this often
-    REMAP_WAIT = 0.02    # after the keymap changes, before a key on it: the applications take in the new keymap
-    HOLD = 0.2           # a spare keycode keeps its character this long after its last key before it takes another:
-    #                      an application reads a key's keysym when it gets to the key, from the keymap as it is then
-
-    def __init__(self) -> None:
-        self._d = display.Display(DISPLAY)
-        info = self._d.display.info
-        rows = self._d.get_keyboard_mapping(info.min_keycode, info.max_keycode - info.min_keycode + 1)
-        self._spare = [info.min_keycode + i for i, row in enumerate(rows) if not any(row)]
-        self._held: dict[int, int] = {}       # keysym -> the spare keycode it is on now
-        self._used: dict[int, float] = {}     # spare keycode -> when its key last went (monotonic)
-
-    def position(self) -> tuple[int, int]:
-        p = self._d.screen().root.query_pointer()
-        return p.root_x, p.root_y
-
-    def size(self) -> tuple[int, int]:
-        s = self._d.screen()
-        return s.width_in_pixels, s.height_in_pixels
-
-    def _send(self, kind: int, detail: int = 0, **at) -> None:
-        xtest.fake_input(self._d, kind, detail, **at)
-        self._d.sync()
-
-    def moveTo(self, x=None, y=None, duration: float = 0.0, *_, **__) -> None:
-        if x is None or y is None:
-            return
-        if duration > 0:
-            x0, y0 = self.position()
-            n = max(1, round(duration / self.STEP))
-            for i in range(1, n):
-                self._send(X.MotionNotify, x=round(x0 + (x - x0) * i / n), y=round(y0 + (y - y0) * i / n))
-                time.sleep(duration / n)
-        self._send(X.MotionNotify, x=int(x), y=int(y))
-
-    def _button(self, button, down: bool) -> None:
-        self._send(X.ButtonPress if down else X.ButtonRelease, self.BUTTONS.get(button, button))
-
-    def mouseDown(self, x=None, y=None, button="left", **_) -> None:
-        self.moveTo(x, y)
-        self._button(button, True)
-
-    def mouseUp(self, x=None, y=None, button="left", **_) -> None:
-        self.moveTo(x, y)
-        self._button(button, False)
-
-    def click(self, x=None, y=None, clicks: int = 1, interval: float = 0.0, button="left", **_) -> None:
-        self.moveTo(x, y)
-        for i in range(clicks):
-            if i:
-                time.sleep(interval)
-            self._button(button, True)
-            self._button(button, False)
-
-    def dragTo(self, x, y, duration: float = 0.0, button="left", **_) -> None:
-        self._button(button, True)
-        self.moveTo(x, y, duration)
-        self._button(button, False)
-
-    def _wheel(self, clicks: int, up: int, down: int, x=None, y=None) -> None:
-        self.moveTo(x, y)
-        for _ in range(abs(int(clicks))):
-            self.click(button=up if clicks > 0 else down)
-
-    def scroll(self, clicks: int, x=None, y=None, **_) -> None:
-        self._wheel(clicks, 4, 5, x, y)                  # up, down
-
-    def hscroll(self, clicks: int, x=None, y=None, **_) -> None:
-        self._wheel(clicks, 7, 6, x, y)                  # right, left
-
-    @staticmethod
-    def _keysym(key: str) -> int:
-        name = XInput.NAMES.get(key.lower() if len(key) > 1 else key)
-        if name:
-            return XK.string_to_keysym(name)
-        c = ord(key)
-        return c if 0x20 <= c <= 0x7E or 0xA0 <= c <= 0xFF else 0x01000000 | c   # Latin-1 as itself, else Unicode
-
-    def _drain(self) -> None:
-        """Take in the keymap changes (ours, or the user switching layout): keysym lookups go by the new keymap,
-        and the events do not pile up on this connection."""
-        while self._d.pending_events():
-            ev = self._d.next_event()
-            if ev.type == X.MappingNotify:
-                self._d.refresh_keyboard_mapping(ev)
-
-    def _on_keymap(self, sym: int) -> tuple[int, bool] | None:
-        """The keymap's own key for `sym` and whether with shift; None when it has none without AltGr."""
-        code = self._d.keysym_to_keycode(sym)
-        if code and code not in self._spare:
-            for shift in (False, True):
-                if self._d.keycode_to_keysym(code, int(shift)) == sym:
-                    return code, shift
-        return None
-
-    def _where(self, sym: int) -> tuple[int, bool]:
-        return (self._held[sym], False) if sym in self._held else self._on_keymap(sym)
-
-    def _hold(self, syms: list[int]) -> None:
-        """Put these keysyms (no more than there are spares) on spare keycodes, those already on one left there."""
-        changed = False
-        for sym in syms:
-            if sym in self._held:
-                continue
-            taken = {self._held[k] for k in syms if k in self._held}
-            free = [c for c in self._spare if c not in self._held.values()]
-            code = free[0] if free else min((c for c in self._spare if c not in taken),
-                                            key=lambda c: self._used.get(c, 0.0))      # the longest unused
-            wait = self._used.get(code, 0.0) + self.HOLD - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            self._held = {k: c for k, c in self._held.items() if c != code}
-            self._d.change_keyboard_mapping(code, [(sym, sym)])
-            self._held[sym] = code
-            changed = True
-        if changed:
-            self._d.sync()
-            time.sleep(self.REMAP_WAIT)
-
-    def release(self) -> None:
-        """Give the spare keycodes back empty (when the agent stops)."""
-        for code in self._held.values():
-            self._d.change_keyboard_mapping(code, [(0, 0)])
-        self._held = {}
-        self._d.sync()
-
-    def _tap(self, sym: int, down: bool = True, up: bool = True) -> None:
-        code, shift = self._where(sym)
-        left_shift = self._d.keysym_to_keycode(XK.string_to_keysym("Shift_L"))
-        if down:
-            if shift:                                    # as pyautogui: shift held over the press only
-                self._send(X.KeyPress, left_shift)
-            self._send(X.KeyPress, code)
-            if shift:
-                self._send(X.KeyRelease, left_shift)
-        if up:
-            self._send(X.KeyRelease, code)
-        if code in self._spare:
-            self._used[code] = time.monotonic()
-
-    def _key(self, key: str, down: bool) -> None:
-        self._drain()
-        sym = self._keysym(key)
-        if self._where(sym) is None:
-            self._hold([sym])
-        self._tap(sym, down=down, up=not down)
-
-    def keyDown(self, key: str, **_) -> None:
-        self._key(key, True)
-
-    def keyUp(self, key: str, **_) -> None:
-        self._key(key, False)
-
-    def press(self, keys, presses: int = 1, interval: float = 0.0, **_) -> None:
-        for _ in range(presses):
-            for k in [keys] if isinstance(keys, str) else keys:
-                self._key(k, True)
-                self._key(k, False)
-                time.sleep(interval)
-
-    def hotkey(self, *keys, **_) -> None:
-        for k in keys:
-            self._key(k, True)
-        for k in reversed(keys):
-            self._key(k, False)
-
-    def typewrite(self, message: str, interval: float = 0.0, **_) -> None:
-        self._drain()
-        syms = [self._keysym(ch) for ch in str(message)]
-        i = 0
-        while i < len(syms):
-            # From i on, as many characters as the spares can hold the keymap's missing ones of at once.
-            missing: list[int] = []
-            j = i
-            while j < len(syms):
-                sym = syms[j]
-                if sym not in missing and (sym in self._held or self._on_keymap(sym) is None):
-                    if len(missing) == len(self._spare):
-                        break
-                    missing.append(sym)
-                j += 1
-            self._hold(missing)
-            for sym in syms[i:j]:
-                self._tap(sym)
-                if interval:
-                    time.sleep(interval)
-            i = j
-
-    write = typewrite
-
-
-IME_SETTLE = 0.2     # after typing with the input method off: the application takes the last keys before it is on
-
-
-def _ime_off() -> list[str] | None:
-    """An input method that is on (fcitx5, fcitx or IBus with an engine of its own, as a Chinese one) would take the
-    typed letters and punctuation as input to compose: it goes off for the typing. Returns the command that puts it
-    back, None when none was on."""
-    try:
-        for tool in ("fcitx5-remote", "fcitx-remote"):
-            if shutil.which(tool):
-                if subprocess.run([tool], capture_output=True, text=True, timeout=1).stdout.strip() != "2":
-                    return None                  # 2: on; 0 or 1: off
-                subprocess.run([tool, "-c"], capture_output=True, timeout=1)
-                return [tool, "-o"]
-        if shutil.which("ibus"):
-            r = subprocess.run(["ibus", "engine"], capture_output=True, text=True, timeout=1)
-            engine = r.stdout.strip()
-            if r.returncode or not engine or engine.startswith("xkb:"):
-                return None                      # no daemon, or a plain keyboard layout already
-            subprocess.run(["ibus", "engine", "xkb:us::eng"], capture_output=True, timeout=1)
-            return ["ibus", "engine", engine]
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
-
-
 def type_text(text: str) -> None:
-    """Type `text` (the host's "type" action). XInput types every character as itself, with an input method that is
-    on put off meanwhile. With pyautogui (the OSWorld guest) ASCII is typed but for '<', which pyautogui shifts to the
-    key X names "less" and this keymap shifts that to '>', so it goes as shift+comma; anything beyond ASCII is pasted
-    from the clipboard."""
-    if isinstance(pyautogui, XInput):
-        back = _ime_off()
-        try:
-            pyautogui.typewrite(text)
-        finally:
-            if back:
-                time.sleep(IME_SETTLE)
-                subprocess.run(back, capture_output=True, timeout=1)
-    elif text.isascii():
+    """Type `text` (the host's "type" action). ASCII is typed but for '<', which pyautogui shifts to the key X names
+    "less" and this keymap shifts that to '>', so it goes as shift+comma; anything beyond ASCII is pasted from the
+    clipboard."""
+    if text.isascii():
         for k, piece in enumerate(text.split("<")):
             if k:
                 pyautogui.hotkey("shift", ",")
@@ -453,8 +175,6 @@ def type_text(text: str) -> None:
         pyautogui.hotkey("ctrl", "v")
 
 
-if pyautogui is None:
-    pyautogui = XInput()
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.0
 NAMESPACE = {"pyautogui": pyautogui, "type_text": type_text}
@@ -945,11 +665,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = dict(_ESC)
             self._send(body)
         elif self.path == "/health":
-            self._send({"ok": True, "redraws": _REDRAWS is not None, "native": _NATIVE is not None,
-                        "input": "xtest" if isinstance(pyautogui, XInput) else "pyautogui",
-                        "mic": recorder() is not None})
-        elif self.path == "/mic":
-            self._mic()
+            self._send({"ok": True, "redraws": _REDRAWS is not None, "native": _NATIVE is not None})
         else:
             self._send({"error": "not found"}, 404)
 
@@ -982,26 +698,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send(body)
         except Exception:
             self._send({"ok": False, "error": traceback.format_exc(limit=2)[-600:]})
-
-    def _mic(self) -> None:
-        """The recording goes out piece by piece while it is made; the connection closing ends it."""
-        cmd = recorder()
-        if cmd is None:
-            self._send({"error": "no recorder: parec, pw-record or arecord"}, 503)
-            return
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.end_headers()
-            while piece := proc.stdout.read(MIC_PIECE):
-                self.wfile.write(piece)
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            proc.kill()
-            proc.wait()
 
     def log_message(self, *args) -> None:
         pass
@@ -1069,17 +765,6 @@ def watch_esc() -> None:
         pass
 
 
-RECORDERS = (["parec", "--rate=16000", "--channels=1", "--format=s16le", "--raw", "--latency-msec=20"],
-             ["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", "-"],
-             ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"])
-MIC_PIECE = 3200                                 # 0.1 s
-
-
-def recorder() -> list[str] | None:
-    """The first recorder this desktop has: PulseAudio's, PipeWire's, then ALSA's."""
-    return next((cmd for cmd in RECORDERS if shutil.which(cmd[0])), None)
-
-
 def _timezone() -> str:
     try:
         with open("/etc/timezone") as f:
@@ -1100,9 +785,4 @@ if __name__ == "__main__":
     threading.Thread(target=watch_pointer, daemon=True).start()
     threading.Thread(target=watch_esc, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    try:
-        ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
-    finally:
-        if isinstance(pyautogui, XInput):
-            with LOCK:
-                pyautogui.release()
+    ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()

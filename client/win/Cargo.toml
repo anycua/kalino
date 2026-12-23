@@ -1,17 +1,13 @@
 [package]
 name = "kalino-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "The Windows hands and eyes of the Kalino core: a small HTTP server on the loopback address"
 
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
-png = "0.18"
-jpeg-encoder = "0.7"
-crc32fast = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-iana-time-zone = "0.1"
+kalino-agent-core = { path = "../../crates/agent" }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
@@ -24,13 +20,18 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_System_Threading",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Performance",
     "Win32_System_LibraryLoader",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_Ole",
     "Win32_Storage_FileSystem",
     "Win32_Media_Audio",

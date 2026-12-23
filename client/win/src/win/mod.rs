@@ -1,34 +1,60 @@
 //! Windows as the agent's desktop: GDI's grabs of the primary screen, SendInput's hands, the window list and the
-//! apps behind it, WASAPI's microphone, and the agent's own thread with the overlay, the tray icon and the hooks on
-//! the user's hand. Positions are logical units (device-independent pixels) from the primary screen's top left;
-//! the picture is one pixel a logical unit, as a Mac's is one pixel a point.
+//! apps behind it, WASAPI's microphone and what the computer plays, and the agent's own thread with the overlay, the
+//! tray icon and the hooks on the user's hand. Positions are logical units (device-independent pixels) from the
+//! primary screen's top left; the picture is one pixel a logical unit, as a Mac's is one pixel a point.
 
-mod apps;
-mod input;
-mod mic;
+mod access;
 mod screen;
+mod controls;
+mod board;
+mod input;
+mod apps;
+mod mic;
+mod playing;
+mod paint;
+mod ask;
+mod panel;
 mod ui;
 
 use crate::action::Action;
 use crate::agent::Agent;
 use crate::desktop::Desktop;
-use crate::frame::Frame;
+use crate::frame::{Frame, Region};
 use crate::keys;
 use crate::picture::{encode, Format};
 use crate::rest::Redraws;
 use crate::wire::{bad, unable, Error, Json};
 use input::Input;
 use serde_json::{json, Value};
-use std::sync::Arc;
-use windows::core::w;
+use std::sync::{Arc, Mutex};
+use windows::core::{w, HSTRING};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
 pub struct WinDesktop {
     screen: screen::Screen,
+    covered: Mutex<Option<Frame>>,       // the picture while the secure screen is up
     input: Arc<Input>,
     apps: apps::Apps,
+    controls: Option<controls::Controls>,
+}
+
+/// Started by kalino start: gone with it, however it ends (the core names itself in KALINO_PARENT).
+pub fn follow_parent() {
+    let Some(pid) = std::env::var("KALINO_PARENT").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&p| p > 0) else {
+        return;
+    };
+    let Ok(parent) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        std::process::exit(0); // gone already
+    };
+    let raw = parent.0 as isize;
+    std::thread::spawn(move || {
+        unsafe { WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), INFINITE) };
+        std::process::exit(0);
+    });
 }
 
 /// Before anything else: positions and sizes in pixels, each screen at its own scale.
@@ -51,7 +77,8 @@ pub fn first_instance() -> bool {
 pub fn desktop() -> Arc<dyn Desktop> {
     let input = Arc::new(Input::new());
     ui::init(input.clone());
-    Arc::new(WinDesktop { screen: screen::Screen::new(), input, apps: apps::Apps::new() })
+    Arc::new(WinDesktop { screen: screen::Screen::new(), covered: Mutex::new(None), input, apps: apps::Apps::new(),
+                          controls: controls::Controls::new() })
 }
 
 /// The agent's own thread, watching the user's keys too with `keys`: never returns.
@@ -60,15 +87,49 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
 }
 
 impl Desktop for WinDesktop {
+    fn reads_controls(&self) -> bool {
+        self.controls.is_some()
+    }
+
+    fn near(&self, x: i32, y: i32, reach: i32) -> Option<Value> {
+        panel::stand_aside();                    // what is under the conversation panel, where the click goes
+        self.controls.as_ref().map(|c| c.near(x, y, reach))
+    }
+
+    fn element_at(&self, x: i32, y: i32) -> Option<Value> {
+        panel::stand_aside();
+        self.controls.as_ref().map(|c| c.at(x, y))
+    }
+
     fn redraws(&self) -> Option<Arc<Redraws>> {
         None
     }
 
+    fn quiet(&self) -> Option<Region> {
+        screen::taskbar()                        // its clock ticks, and Kalino's mark moves in it as the user speaks
+    }
+
+    /// While the secure screen is up nothing can be read: then the screen as it was last seen, darkened, and across it
+    /// what is up, so that who looks at it waits for the user and goes on once they have answered.
     fn grab(&self) -> Result<Frame, Error> {
-        self.screen.grab()
+        let grabbed = self.screen.grab();
+        let mut covered = self.covered.lock().unwrap();
+        if grabbed.is_err() && access::secure() {
+            let shown = match covered.take() {
+                Some(c) => c,
+                None => match self.screen.last() {
+                    Ok(last) => paint::covered(last, access::SECURE),
+                    Err(_) => return grabbed,           // no screen to darken either: what the grab met
+                },
+            };
+            return Ok(covered.insert(shown).clone());
+        }
+        *covered = None;
+        grabbed
     }
 
     fn perform(&self, a: &Action) -> Result<(), Error> {
+        panel::stand_aside();                    // the agent's clicks go through the conversation panel
         let at = a.point();
         let here = || at.unwrap_or_else(Input::pointer);
         let hold = keys::combo(&a.string("hold").unwrap_or_default()).0;
@@ -82,7 +143,7 @@ impl Desktop for WinDesktop {
             "key_down" | "key_up" => self.input.key(&text("key"), a.kind == "key_down"),
             "type" => self.input.type_text(&text("text")),
             "scroll" => self.input.scroll(at, a.int("amount").unwrap_or(0), text("axis") == "h", &hold),
-            "activate_app" => self.apps.activate(&a.target),
+            "activate_app" => self.apps.activate(&text("app")),
             "open_with" => self.apps.open(&a.target, &text("app")),
             "press" | "select" | "set_value" => unable("Windows has no element refs yet: click where it is"),
             other => bad(format!("this desktop does not run {other}")),
@@ -102,6 +163,9 @@ impl Desktop for WinDesktop {
     }
 
     fn focus(&self) -> (String, String) {
+        if let Some(c) = &self.controls {
+            c.meet();
+        }
         self.apps.focus()
     }
 
@@ -116,8 +180,8 @@ impl Desktop for WinDesktop {
 
     fn health(&self) -> Json {
         let keys = ui::keys_watched();
-        match json!({"windows": true, "permissions": {"screen": true, "input": true, "microphone": true},
-                     "missing": [], "keys_watched": keys, "elements": false}) {
+        match json!({"platform": "Windows", "apps": true, "permissions": {"screen": true, "input": true, "microphone": true},
+                     "missing": [], "keys_watched": keys, "elements": false, "input": "sendinput"}) {
             Value::Object(m) => m,
             _ => Json::new(),
         }
@@ -127,11 +191,24 @@ impl Desktop for WinDesktop {
         ui::show(what);
     }
 
+    fn open(&self, url: &str) -> bool {
+        let r = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+        r.0 as isize > 32
+    }
+
     fn has_microphone(&self) -> bool {
-        true
+        mic::there()
     }
 
     fn microphone(&self, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
         mic::stream(take)
+    }
+
+    fn has_playing(&self) -> bool {
+        true
+    }
+
+    fn playing(&self, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
+        playing::stream(take)
     }
 }

@@ -2,11 +2,12 @@
 //! included, the agent's own overlay left out by its display affinity), and the picture the host gets: one pixel a
 //! logical unit, the pointer drawn in where it is.
 
-use crate::frame::{shrink, Frame};
+use crate::frame::{shrink, Frame, Region};
 use crate::wire::{unable, Error};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use windows::Win32::Foundation::POINT;
+use windows::core::w;
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -33,6 +34,20 @@ pub fn logical() -> (f64, f64) {
     let (w, h) = pixels();
     let s = scale();
     ((w as f64 / s).round(), (h as f64 / s).round())
+}
+
+/// The taskbar's strip of the primary screen; None when it does not show (it hides itself, or a window is over it).
+pub fn taskbar() -> Option<Region> {
+    unsafe {
+        let bar = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        let mut r = RECT::default();
+        GetWindowRect(bar, &mut r).ok()?;
+        let middle = WindowFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 });
+        if GetAncestor(middle, GA_ROOT) != bar {
+            return None;
+        }
+        Region::at(r.left.into(), r.top.into(), (r.right - r.left).into(), (r.bottom - r.top).into())
+    }
 }
 
 /// A bitmap in memory GDI draws into, its pixels readable as they are.
@@ -86,7 +101,7 @@ impl Drop for Dib {
 }
 
 pub struct Screen {
-    dib: Mutex<Option<Dib>>,
+    dib: Mutex<Option<Dib>>,     // as it was last grabbed
     cursors: Mutex<HashMap<isize, ((i32, i32), (i32, i32))>>,   // a pointer's hot spot and size, by its handle
 }
 
@@ -110,10 +125,21 @@ impl Screen {
             ReleaseDC(None, screen);
             let _ = GdiFlush();
             if let Err(e) = done {
-                return unable(format!("the screen cannot be read now (a secure desktop is up?): {e}"));
+                return unable(format!("the screen cannot be read now: {e}"));
             }
         }
-        Ok(Frame::new(w as usize, h as usize, d.pixels().to_vec()))
+        Frame::new(w as usize, h as usize, d.pixels().to_vec()).map_err(Error::Unable)
+    }
+
+    /// The screen as it was last grabbed; black when it has not been at its size now; an error when the screen has no
+    /// size now.
+    pub fn last(&self) -> Result<Frame, Error> {
+        let (w, h) = pixels();
+        let pixels = match self.dib.lock().unwrap().as_ref().filter(|d| (d.w, d.h) == (w, h)) {
+            Some(d) => d.pixels().to_vec(),
+            None => vec![0; (w * h * 4) as usize],
+        };
+        Frame::new(w as usize, h as usize, pixels).map_err(Error::Unable)
     }
 
     /// The picture the host gets: one pixel a logical unit (or `width` pixels wide when that is narrower), the
