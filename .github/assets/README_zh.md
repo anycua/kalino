@@ -106,6 +106,10 @@ Kalino 像人一样在你的应用里点击、打字。中途改口，它马上�
 | `kalino --lang zh` | 界面改用中文，以后都用（`en` 换回英文） |
 | `kalino --dangerously-skip-approvals send` | 发送前不再询问；也可以是 delete、pay 或 all |
 
+## Friendly Links
+
+- [LINUX DO](https://linux.do)
+
 ## 许可证
 
 Apache-2.0

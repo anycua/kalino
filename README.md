@@ -106,6 +106,10 @@ Speech is always recognized on your computer, whichever model you use, so your v
 | `kalino --lang zh` | speaks Chinese from now on (`en` for English) |
 | `kalino --dangerously-skip-approvals send` | sends without asking first; also delete, pay or all |
 
+## Friendly Links
+
+- [LINUX DO](https://linux.do)
+
 ## License
 
 Apache-2.0
