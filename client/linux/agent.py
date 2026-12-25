@@ -1,7 +1,7 @@
 """The hands and eyes in OSWorld's Ubuntu guest: a small resident server on its X11 desktop. On a desktop of the user's own
 the work is kalino-agent's (src/, in Rust).
 
-The host sends each action as a few lines of pyautogui code (written by kalino/desktop/osworld.py, the
+The host sends each action as a few lines of pyautogui code (written by crates/desktop/src/osworld.rs, the
 one place that maps actions to input events); this process runs them in its own namespace, where pyautogui is
 already loaded, so an action costs the event itself instead of starting a Python and importing pyautogui every
 time. After an action it can watch the screen and answer once the screen has changed and come to rest, instead of

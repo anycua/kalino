@@ -36,19 +36,18 @@ public enum Permissions {
         uses.filter { keys.contains($0.key) }.map { Lang.tr($0.name) }
     }
 
-    /// Ask for the missing ones: the system shows its prompts (or System Settings) for them.
-    public static func request() {
-        let s = state()
-        if s["screen"] != true {
+    /// Ask for these (keys of `uses`): the system shows its prompts (or System Settings) for them.
+    public static func request(_ keys: [String]) {
+        if keys.contains("screen") {
             _ = CGRequestScreenCaptureAccess()
         }
-        if s["accessibility"] != true {
+        if keys.contains("accessibility") {
             _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
         }
-        if s["input"] != true {
+        if keys.contains("input") {
             _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         }
-        if s["microphone"] != true {
+        if keys.contains("microphone") {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
         }
     }

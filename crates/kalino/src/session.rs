@@ -67,6 +67,11 @@ pub struct Options {
     pub effort: String,
     pub think_switch: String,
     pub think_cap: i64,
+    // the thinking cap of an API that switches thinking off (DeepSeek's): a reply whose thinking reaches this many
+    // tokens before its words or calls begin is cut off there and asked for again without thinking (models' chat,
+    // think_cap), a request more where a Qwen's server ends the thinking itself (think_cap); --think-cap sets both, 0
+    // is none. Not one of Python's.
+    pub api_think_cap: i64,
     pub recheck: bool,
     pub final_think: String,
     pub dialect: String,
@@ -82,6 +87,10 @@ pub struct Options {
     pub fold: i64,
     pub delta: f64,
     pub delta_whole: i64,
+    // how its steps go: this kalino's own, which Python's never had (not among its fields)
+    pub stream_acts: bool,
+    pub blind: bool,
+    pub act_most: i64,
     // when it asks, checks and ends
     pub dangerously_skip_approvals: Vec<String>,
     pub check_done: i64,
@@ -107,9 +116,10 @@ impl Default for Options {
             key_file: String::new(), api_key_file: String::new(), chatgpt_store: chatgpt::store().display().to_string(),
             pick_model: false, follow: false, spend_cap: 0.0, spend_ledger: String::new(), max_calls: MAX_STEPS as i64,
             no_thinking: false, think: "on".into(), effort: "low".into(), think_switch: "template".into(), think_cap: 0,
-            recheck: false, final_think: "always".into(), dialect: String::new(), batch: false, terse: false,
-            quiet: false, bare: false, server_continues: false, regroup: "end".into(), no_warm: false,
-            resend_images: false, keep_pictures: 20, fold: 10, delta: 0.0, delta_whole: 0,
+            api_think_cap: 0, recheck: false, final_think: "always".into(), dialect: String::new(), batch: false,
+            terse: false, quiet: false, bare: false, server_continues: false, regroup: "end".into(), no_warm: false,
+            resend_images: false, keep_pictures: 20, fold: 10, delta: 0.0, delta_whole: 0, stream_acts: false,
+            blind: false, act_most: kalino_planner::chatgpt::ACT_MOST as i64,
             dangerously_skip_approvals: Vec::new(), check_done: 0, watch: String::new(), conversation: false,
             timeout: 600.0, out: String::new(),
         }

@@ -22,9 +22,11 @@ public protocol Desktop: AnyObject {
     /// The controls at a point of the screen (in points), the deepest first, up to their window: [[role, name]];
     /// none when the desktop cannot read them.
     func controls(x: Double, y: Double) -> [[String]]
-    /// What says something (a title, a description, a value) within `reach` points of a point:
-    /// [{"role", "label", "value", "frame": {"x", "y", "w", "h"}}], in points; none when the desktop cannot read it.
-    func near(x: Double, y: Double, reach: Double) -> [[String: Any]]
+    /// What says something (a title, a description, a value) within the asked reach of a point, on the screen:
+    /// [{"role", "label", "value", "frame": {"x", "y", "w", "h"}}], in points, and whether the asked budget or the
+    /// element limit stopped the reading before its end; a reach holding the whole screen reads the front app's open
+    /// menus and popovers, then its focused window whole. None when the desktop cannot read it.
+    func near(_ ask: NearAsk) -> Nearby
     /// The screen's size in points (the space actions are in) and its backing scale.
     func screen() -> (width: Double, height: Double, scale: Double)
     /// What the desktop can and may do, for /health: permissions, whether redraws are reported.
@@ -252,8 +254,13 @@ final class Resting {
 ///     GET  /focus                                       -> {"window": id, "app": name}
 ///     GET  /element?x=X&y=Y                             -> {"path": [[role, name], ...], "ms"}: the controls at
 ///                                                          that point, the deepest first, up to their window
-///     GET  /near?x=X&y=Y&reach=R                        -> {"near": [{"role", "label", "value", "frame"}], "ms"}:
-///                                                          what says something within R points of that point
+///     GET  /near?x=X&y=Y&reach=R[&budget=MS]            -> {"near": [{"role", "label", "value", "frame"}], "ms"}:
+///                                                          what says something within R points of that point, on
+///                                                          the screen, read for at most MS milliseconds (150
+///                                                          unless asked); R as long as the screen's diagonal
+///                                                          reads the front app's open menus and popovers, then
+///                                                          its focused window whole. "partial": true when the
+///                                                          budget or the element limit stopped the reading early
 ///     GET  /user?after=N                                -> {"moves", "presses", "at"} once the user's hand has
 ///                                                          moved more than N times (waits up to 20 s); "presses"
 ///                                                          of them were clicks, scrolls or keys
@@ -382,10 +389,13 @@ public final class Agent {
                 return .ok(["path": path, "ms": ((monotonic() - t0) * 10_000).rounded() / 10])
             case ("GET", "/near"):
                 let t0 = monotonic()
-                let found = locked { desktop.near(x: Double(req.query["x"] ?? "") ?? -1,
-                                                  y: Double(req.query["y"] ?? "") ?? -1,
-                                                  reach: max(0, Double(req.query["reach"] ?? "") ?? 0)) }
-                return .ok(["near": found, "ms": ((monotonic() - t0) * 10_000).rounded() / 10])
+                let ask = NearAsk(req.query)
+                let read = locked { desktop.near(ask) }
+                var answer: [String: Any] = ["near": read.found, "ms": ((monotonic() - t0) * 10_000).rounded() / 10]
+                if read.partial {
+                    answer["partial"] = true
+                }
+                return .ok(answer)
             case ("GET", "/user"):
                 return .ok(hand.wait(after: Int(req.query["after"] ?? "0") ?? 0, timeout: 20))
             case ("GET", "/esc"):
@@ -617,13 +627,21 @@ public final class Agent {
     }
 
     /// Run an action's steps in order: a wait inside a seq is a pause. The user pressing Esc, a key or a button
-    /// while it runs stops it there, here on the Mac: the steps after that do not run.
+    /// while it runs stops it there, here on the Mac: the steps after that do not run. An action whose keys are for a
+    /// window (Action.window) runs only with that window in front, read right before each step: else nothing more of it
+    /// runs (window_changed; a window that came up between the host's look and the keys, the review of 12-25).
     func perform(_ a: Action) throws {
         let before = hand.pressed
         for (k, step) in a.steps.enumerated() {
             if k > 0 && hand.pressed != before {
                 throw AgentError.unable("the user pressed Esc, a key or a button: the steps from step \(k + 1) on "
                                         + "did not run")
+            }
+            if !a.window.isEmpty {
+                let front = desktop.focus().window
+                if front != a.window {
+                    throw AgentError.unable("window_changed: the keys are for \(a.window), and \(front) is in front")
+                }
             }
             if step.kind == "wait" {
                 Thread.sleep(forTimeInterval: max(0, step.number("seconds") ?? 0))

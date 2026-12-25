@@ -27,9 +27,10 @@ use crate::wire::{bad, unable, Error, Json};
 use input::Input;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use windows::core::{w, HSTRING};
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -74,6 +75,24 @@ pub fn first_instance() -> bool {
     }
 }
 
+impl WinDesktop {
+    /// The window with the keyboard's focus, as GET /near reads it whole: the one in the foreground, or where that is
+    /// one of this agent's own (its panel), the frontmost app window that is not; and its app's open menus and popups
+    /// (apps::popups); as their handles, the window first.
+    fn focused(&self) -> Option<Vec<isize>> {
+        let me = std::process::id();
+        let front = unsafe { GetForegroundWindow() };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(front, Some(&mut pid)) };
+        let window = if !front.is_invalid() && pid != me {
+            front
+        } else {
+            self.apps.windows().into_iter().find(|w| w.pid != me)?.hwnd
+        };
+        Some(std::iter::once(window).chain(apps::popups(window)).map(|h| h.0 as isize).collect())
+    }
+}
+
 pub fn desktop() -> Arc<dyn Desktop> {
     let input = Arc::new(Input::new());
     ui::init(input.clone());
@@ -91,9 +110,20 @@ impl Desktop for WinDesktop {
         self.controls.is_some()
     }
 
-    fn near(&self, x: i32, y: i32, reach: i32) -> Option<Value> {
+    /// A reach that covers the screen reads the window with the keyboard's focus whole (controls::covers), from any
+    /// point, NO_POINT too.
+    fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>) -> Option<Value> {
         panel::stand_aside();                    // what is under the conversation panel, where the click goes
-        self.controls.as_ref().map(|c| c.near(x, y, reach))
+        let (w, h) = screen::logical();
+        let whole = if crate::controls::covers(x as f64, y as f64, reach as f64, w, h) {
+            match self.focused() {
+                Some(window) => Some(window),
+                None => return Some(crate::controls::near_json(&[], 0.0, false)),
+            }
+        } else {
+            None
+        };
+        self.controls.as_ref().map(|c| c.near(x, y, reach, budget, whole))
     }
 
     fn element_at(&self, x: i32, y: i32) -> Option<Value> {

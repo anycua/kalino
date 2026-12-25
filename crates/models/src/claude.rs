@@ -19,7 +19,7 @@ use kalino_base::py::truthy;
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Header, Stop};
-use crate::reply::{as_account, Asked, Client, Error, Grew, Reply};
+use crate::reply::{as_account, Asked, Client, Error, Grew, Piece, Reply};
 use crate::spend::{counted, Ledger};
 use crate::values::{count, or};
 
@@ -45,6 +45,7 @@ fn blocks(stream: &mut api::Stream, began: Instant, grew: Option<Grew>, used: &m
     let mut ended = false;
     let mut blocks: BTreeMap<i64, Map<String, Value>> = BTreeMap::new();
     let mut pieces: HashMap<i64, String> = HashMap::new();       // a tool's input as it comes, JSON in pieces
+    let mut tools: HashMap<i64, usize> = HashMap::new();         // each tool block's place among the reply's calls
     let mut first = 0.0;
     while let Some(e) = stream.next()? {
         match e.get("type").and_then(Value::as_str).unwrap_or("") {
@@ -57,10 +58,14 @@ fn blocks(stream: &mut api::Stream, began: Instant, grew: Option<Grew>, used: &m
                     first = began.elapsed().as_secs_f64();
                 }
                 let block = or(&e, "content_block").and_then(Value::as_object).cloned().unwrap_or_default();
-                if let (Some(g), Some("tool_use")) = (grew, block.get("type").and_then(Value::as_str)) {
-                    g("tool", &block.get("name").map(kalino_base::py::str_of).unwrap_or_default());
-                }
                 let i = index(&e).unwrap_or(blocks.len() as i64);
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    let at = tools.len();
+                    tools.insert(i, at);
+                    if let Some(g) = grew {
+                        g(Piece::Tool(at, &block.get("name").map(kalino_base::py::str_of).unwrap_or_default()));
+                    }
+                }
                 blocks.insert(i, block);
             }
             "content_block_delta" => {
@@ -72,15 +77,16 @@ fn blocks(stream: &mut api::Stream, began: Instant, grew: Option<Grew>, used: &m
                     let had = block.get(*key).and_then(Value::as_str).unwrap_or("").to_string();
                     block.insert(key.to_string(), json!(had + piece));
                     if let (Some(g), "text") = (grew, *key) {
-                        g("text", piece);
+                        g(Piece::Text(piece));
                     }
                 } else if what == "signature_delta" {
                     block.insert("signature".into(), delta.get("signature").cloned().unwrap_or(json!("")));
                 } else if what == "input_json_delta" {
                     let piece = delta.get("partial_json").and_then(Value::as_str).unwrap_or("");
-                    pieces.entry(index(&e).unwrap_or(-1)).or_default().push_str(piece);
-                    if let Some(g) = grew {
-                        g("call", piece);
+                    let i = index(&e).unwrap_or(-1);
+                    pieces.entry(i).or_default().push_str(piece);
+                    if let (Some(g), Some(at)) = (grew, tools.get(&i)) {
+                        g(Piece::Call(*at, piece));
                     }
                 } else if what == "citations_delta" {
                     let mut cited = block.get("citations").filter(|c| truthy(c)).and_then(Value::as_array).cloned()
@@ -221,6 +227,7 @@ impl ClaudeClient {
             first,
             request_id: rid,
             model: or(&msg, "model").and_then(Value::as_str).unwrap_or("").into(),
+            before: None,
         })
     }
 
@@ -276,5 +283,10 @@ impl Client for ClaudeClient {
 
     fn connect(&self) {
         api::connect(&self.base(), 20.0);
+    }
+
+    /// Its replies always come as a stream of events.
+    fn pieces(&self) -> bool {
+        true
     }
 }

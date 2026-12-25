@@ -3,7 +3,7 @@ import Foundation
 /// A stand-in desktop for tests and for `kalino-agent --fake`: a 640 by 400 screen that answers actions the way an
 /// app would, a little later and in two redraws (a click draws a square where it landed, typing draws a line of
 /// text, a key draws a mark in the corner), two windows, and a microphone playing a tone. It lets the host's side
-/// (kalino/desktop/agent.py) be tested against the real agent without a Mac.
+/// (crates/desktop/src/agent.rs) be tested against the real agent without a Mac.
 public final class FakeDesktop: Desktop {
     public let redraws: Redraws? = Redraws()
     public let width = 640, height = 400
@@ -137,12 +137,25 @@ public final class FakeDesktop: Desktop {
         } + [["AXWindow", focus().app]]
     }
 
-    public func near(x: Double, y: Double, reach: Double) -> [[String: Any]] {
-        elements().compactMap { e in
-            guard let r = FakeDesktop.rect(e), r.x0 < x + reach, x - reach < r.x1, r.y0 < y + reach, y - reach < r.y1 else {
-                return nil
+    /// Read as a Mac reads it (Nearby.read), from a stand-in tree: the front window, its title left out, holding the
+    /// controls elements() lists.
+    public func near(_ ask: NearAsk) -> Nearby {
+        let start = monotonic()
+        let screen = CGRect(x: 0, y: 0, width: width, height: height)
+        guard let area = ask.area(on: screen) else {
+            return Nearby()
+        }
+        let controls = elements(), front = windows()[0]
+        let box = { (f: [String: Any]) in
+            CGRect(x: f["x"] as? Int ?? 0, y: f["y"] as? Int ?? 0, width: f["w"] as? Int ?? 0, height: f["h"] as? Int ?? 0)
+        }
+        return Nearby.read(from: [-1], in: area, screen: screen, limit: ask.limit, budget: ask.budget, start: start) { i in
+            guard i >= 0 else {
+                return Nearby.Element(role: "AXWindow", frame: box(front), children: Array(controls.indices))
             }
-            return ["role": e["role"] ?? "", "label": e["label"] ?? "", "value": e["value"] ?? "", "frame": e["frame"] ?? [:]]
+            let e = controls[i]
+            return Nearby.Element(role: e["role"] as? String ?? "", label: e["label"] as? String ?? "",
+                                  value: e["value"] as? String ?? "", frame: box(e["frame"] as? [String: Any] ?? [:]))
         }
     }
 

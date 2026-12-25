@@ -1,5 +1,4 @@
-//! The recognizer: Qwen3-ASR-0.6B as sherpa-onnx exports it, decoded as the core's kalino/voice/recognizer.py
-//! decodes it (that file explains the why of each step; this one follows it step by step).
+//! The recognizer: Qwen3-ASR-0.6B as sherpa-onnx exports it.
 //!
 //! An utterance is decoded again whenever STEP seconds of new audio have come and the last decode is done; the one
 //! after the speaker has finished is the final. The front end works on BLOCK-frame blocks of log-mel features, each
@@ -522,7 +521,7 @@ impl Spoken {
         })
     }
 
-    /// The transcript with hotwords put in where the model nearly wrote them (recognizer.py's Spoken._hotwords).
+    /// The transcript with hotwords put in where the model nearly wrote them.
     fn hotwords(&self, st: &mut State, mut out: Vec<u32>, rows: &[Vec<f32>], at: usize, stop: &Arc<RunOptions>)
                 -> Result<Vec<u32>, String> {
         let m = &*self.model;

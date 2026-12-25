@@ -12,9 +12,29 @@ use crate::spend::{Ledger, Refusal, Refused};
 /// messages, thinking, max_tokens; the Responses API's instructions and items; both tools and effort).
 pub type Asked = Map<String, Value>;
 
-/// What hears a reply as it comes: "text" and a piece of its words, "call" and a piece of a call's arguments (JSON),
-/// after "tool" and the call's name where the API says it first.
-pub type Grew<'a> = &'a (dyn Fn(&str, &str) + Sync);
+/// A piece of a reply as it comes: of its words; or of its call `at`, the call's place among the reply's calls (from 0,
+/// one after another as the reply has them): the call's name, where the API says it first, or a piece of its arguments
+/// (JSON). The pieces of two calls may come mixed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Piece<'a> {
+    Text(&'a str),
+    Tool(usize, &'a str),
+    Call(usize, &'a str),
+}
+
+impl<'a> Piece<'a> {
+    /// What it is a piece of, as the trace and the tests name it ("text", "tool" or "call"), and the piece.
+    pub fn named(&self) -> (&'static str, &'a str) {
+        match *self {
+            Piece::Text(p) => ("text", p),
+            Piece::Tool(_, p) => ("tool", p),
+            Piece::Call(_, p) => ("call", p),
+        }
+    }
+}
+
+/// What hears a reply as it comes, a piece at a time.
+pub type Grew<'a> = &'a (dyn Fn(Piece) + Sync);
 
 /// A hosted model's client (claude, chatgpt, chat).
 pub trait Client: Send + Sync {
@@ -30,6 +50,10 @@ pub trait Client: Send + Sync {
     fn compact(&self, asked: &Asked) -> Result<(Reply, Vec<Value>), Error>;
     /// Opens a connection in the background, for a request about to come.
     fn connect(&self);
+    /// Whether its replies come in pieces, told as they come (send's grew). False for one whose replies may come whole.
+    fn pieces(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -45,6 +69,10 @@ pub struct Reply {
     pub first: f64,              // seconds until the first block of the reply began
     pub request_id: String,
     pub model: String,           // the model that answered, as the API names it
+    /// The reply asked for before this one in its place, and so on back: one whose thinking was cut off at the cap
+    /// (stop OVERTHOUGHT, its tokens and cost estimated), then, asked for without the newest screenshot, one that named
+    /// no clear target without it (stop UNSURE). None for a reply asked for once.
+    pub before: Option<Box<Reply>>,
 }
 
 impl Reply {
@@ -54,6 +82,11 @@ impl Reply {
 }
 
 pub const CUT_SHORT: [&str; 3] = ["length", "max_tokens", "max_output_tokens"];   // a reply's stop when out of tokens
+/// A reply's stop when its thinking ran to the cap and it was cut off there, before its words or calls began.
+pub const OVERTHOUGHT: &str = "overthought";
+/// A reply's stop when it was asked for without the newest screenshot and named no clear target for what it does: it
+/// was asked for again with the screenshot.
+pub const UNSURE: &str = "unsure";
 pub const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];   // least to most
 /// The effort a planner asks for the least thinking a model takes with (its think "off"); where an API switches
 /// thinking off (chat's SWITCHED), it is off.

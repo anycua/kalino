@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const PORT: u16 = 28765;          // the core's AGENT_PORT (kalino/base/places.py)
+const PORT: u16 = 28765;          // the core's AGENT_PORT (crates/base/src/places.rs)
 
 pub fn fail(why: &str) -> ! {
     if let Some(log) = LOGGER.get() { log(why); }
@@ -15,7 +15,7 @@ pub fn fail(why: &str) -> ! {
     std::process::exit(2);
 }
 
-/// Where the core looks for the token (AGENT_TOKEN in kalino/base/places.py): ~/.config/kalino/agent.token.
+/// Where the core looks for the token (agent_token in crates/base/src/places.rs): ~/.config/kalino/agent.token.
 fn token_file() -> PathBuf {
     let config = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();

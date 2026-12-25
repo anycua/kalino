@@ -6,6 +6,7 @@ use super::input::{send, MARK};
 use super::screen::scale;
 use crate::app_name::{pick, AppName};
 use crate::lang;
+use crate::named::{self, known, Seen};
 use crate::wire::{unable, Error};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -37,7 +38,14 @@ pub struct Win {
     pub exe: String,      // the program's file name without ".exe", in lower case
     pub app: String,
     pub title: String,
-    pub rect: RECT,       // in pixels
+    pub rect: RECT,       // in pixels; a minimized one's is not on the screen
+    pub minimized: bool,
+}
+
+impl Win {
+    fn seen(&self) -> Seen<'_> {
+        Seen { exe: &self.exe, app: &self.app, title: &self.title, minimized: self.minimized }
+    }
 }
 
 pub fn id(h: HWND) -> String {
@@ -100,34 +108,38 @@ fn shell(class: &str) -> bool {
         | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "TopLevelWindowForOverflowXamlIsland")
 }
 
-pub struct Apps {
-    names: Mutex<HashMap<String, String>>,     // a program's path: its name
+/// The most open menus and popups read with a window whole (popups).
+const POPUPS: usize = 8;
+
+/// The open menus and popups of the app a window is of, front to back, as GET /near reads them with the window whole:
+/// the menus Windows draws in windows of their own (class #32768) on that window's thread, the popups it owns (lists
+/// that drop down, flyouts) and the app's tooltips; each one that shows, POPUPS of them at most.
+pub fn popups(of: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+        BOOL(1)
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
+    }
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(of, Some(&mut pid)) };
+    all.into_iter().filter(|&h| h != of && unsafe {
+        let mut theirs = 0u32;
+        let on = GetWindowThreadProcessId(h, Some(&mut theirs));
+        let kind = class(h);
+        let owned = GetWindow(h, GW_OWNER).map_or(false, |o| o == of);
+        let mine = (kind == "#32768" && on == thread) || owned || (kind == "tooltips_class32" && theirs == pid);
+        let mut r = RECT::default();
+        let mut cloaked = 0u32;
+        mine && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() && r.right > r.left && r.bottom > r.top
+            && !(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0)
+    }).take(POPUPS).collect()
 }
 
-/// Other names of the apps people ask for: what they are called, the programs behind their windows, and what
-/// starts them. A name said in another language is first put in English (lang::english), whatever the system's
-/// language.
-fn known(target: &str) -> Option<(&'static [&'static str], &'static str)> {
-    let said = target.trim().to_lowercase();
-    let t = lang::english(&said).map_or(said, str::to_lowercase);
-    Some(match t.as_str() {
-        "chrome" | "google chrome" | "google" => (&["chrome"], "chrome"),
-        "edge" | "microsoft edge" | "msedge" | "browser" => (&["msedge", "chrome"], "msedge"),
-        "notepad" | "notes" | "textedit" => (&["notepad"], "notepad"),
-        "finder" | "explorer" | "file explorer" | "files" | "this pc" => (&["explorer"], "explorer"),
-        "terminal" | "windows terminal" | "command prompt" | "cmd" | "powershell" =>
-            (&["windowsterminal", "powershell", "cmd", "openconsole"], "wt"),
-        "calculator" | "calc" => (&["calculatorapp", "calc"], "calc"),
-        "settings" | "system settings" | "system preferences" => (&["systemsettings"], "ms-settings:"),
-        "paint" | "mspaint" => (&["mspaint"], "mspaint"),
-        "word" | "microsoft word" => (&["winword"], "winword"),
-        "excel" | "microsoft excel" => (&["excel"], "excel"),
-        "powerpoint" | "microsoft powerpoint" => (&["powerpnt"], "powerpnt"),
-        "wechat" | "weixin" => (&["weixin", "wechat"], "weixin"),
-        "vscode" | "vs code" | "visual studio code" | "code" => (&["code"], "code"),
-        "task manager" => (&["taskmgr"], "taskmgr"),
-        _ => return None,
-    })
+pub struct Apps {
+    names: Mutex<HashMap<String, String>>,     // a program's path: its name
 }
 
 impl Apps {
@@ -161,11 +173,17 @@ impl Apps {
                 let _ = GetWindowRect(h, &mut rect);
             }
         }
-        Win { hwnd: h, pid, exe, app: self.app_name(&path, &title), title, rect }
+        let minimized = unsafe { IsIconic(h) }.as_bool();
+        Win { hwnd: h, pid, exe, app: self.app_name(&path, &title), title, rect, minimized }
     }
 
     /// The app windows on the screen, front to back.
     pub fn windows(&self) -> Vec<Win> {
+        self.all(false, 40)
+    }
+
+    /// The app windows, front to back, at most `most`: those minimized too with `minimized`.
+    fn all(&self, minimized: bool, most: usize) -> Vec<Win> {
         unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
             unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
             BOOL(1)
@@ -177,7 +195,7 @@ impl Apps {
         let mut out = Vec::new();
         for h in all {
             unsafe {
-                if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                if !IsWindowVisible(h).as_bool() || (!minimized && IsIconic(h).as_bool()) {
                     continue;
                 }
                 let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -193,11 +211,12 @@ impl Apps {
                 continue;
             }
             let w = self.describe(h);
-            if w.rect.right - w.rect.left < 8 || w.rect.bottom - w.rect.top < 8 || (w.title.is_empty() && w.app.is_empty()) {
+            let small = w.rect.right - w.rect.left < 8 || w.rect.bottom - w.rect.top < 8;
+            if (small && !w.minimized) || (w.title.is_empty() && w.app.is_empty()) {
                 continue;
             }
             out.push(w);
-            if out.len() >= 40 {
+            if out.len() >= most {
                 break;
             }
         }
@@ -222,28 +241,21 @@ impl Apps {
         (id(h), w.app)
     }
 
-    /// The first window, front to back, of the app `target` names, by its program, then its name, either of them in
-    /// another language or in English.
+    /// The window of the app `target` names (named::window), a minimized one too.
     fn find(&self, target: &str) -> Option<HWND> {
-        let said = target.trim().to_lowercase();
-        let t = said.strip_suffix(".exe").unwrap_or(&said);
-        let programs = known(target).map_or(&[][..], |k| k.0);
-        let english = |n: &str| lang::english(n).map_or(n.to_string(), str::to_lowercase);
-        let all = self.windows();
-        let by = |f: &dyn Fn(&Win) -> bool| all.iter().find(|w| f(w)).map(|w| w.hwnd);
-        by(&|w| programs.contains(&w.exe.as_str()) || w.exe == t)
-            .or_else(|| by(&|w| english(&w.app.to_lowercase()) == english(t)))
-            .or_else(|| by(&|w| t.chars().count() >= 2 && w.app.to_lowercase().contains(t)))
+        let all = self.all(true, usize::MAX);
+        named::window(target, &all.iter().map(Win::seen).collect::<Vec<_>>()).map(|i| all[i].hwnd)
     }
 
-    /// The first window, front to back, with `words` in its title.
+    /// The window with `words` in its title (named::titled), a minimized one too.
     fn titled(&self, words: &str) -> Option<HWND> {
-        let t = words.trim().to_lowercase();
-        self.windows().iter().find(|w| t.chars().count() >= 2 && w.title.to_lowercase().contains(&t)).map(|w| w.hwnd)
+        let all = self.all(true, usize::MAX);
+        named::titled(words, &all.iter().map(Win::seen).collect::<Vec<_>>()).map(|i| all[i].hwnd)
     }
 
-    /// The app in front: its frontmost window raised, or the app started when it has none. An app installed by that name
-    /// comes before a window that only has it in its title (a web page about the app).
+    /// The app in front: its frontmost window raised (a minimized one brought back first), or the app started when it
+    /// has none. An app installed by that name comes before a window that only has it in its title (a web page about
+    /// the app).
     pub fn activate(&self, target: &str) -> Result<(), Error> {
         if let Some(h) = self.find(target) {
             return front(h);

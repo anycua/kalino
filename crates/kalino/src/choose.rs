@@ -3,7 +3,7 @@
 //! then what that one needs. A key an environment variable gives is offered first, as Claude Code offers
 //! ANTHROPIC_API_KEY, and the API is asked at once whether it takes a key that is given. What is picked is kept in the
 //! settings the menu reads too (providers), so the next start begins with it. Esc, or an empty answer, leaves: nothing
-//! is started then. As Python's kalino/choose.py.
+//! is started then.
 
 use crate::args::python_float;
 use crate::prompt::{ask, ask_hidden, done, note, pick, say, shell_lines, under_way, Choice};
@@ -73,7 +73,7 @@ fn asked(kind: &str, cfg: &Cfg, about: &str) -> Listed {
     let (kind, cfg, at) = (kind.to_string(), cfg.clone(), store());
     let asking = std::thread::spawn(move || listed(&kind, &cfg, &at).unwrap_or_else(|e| Listed { why: e.0, ..Listed::default() }));
     let began = Instant::now();
-    under_way(&|| about.to_string(), &|| asking.is_finished(), began, &String::new);
+    under_way(&|| about.to_string(), &|| asking.is_finished(), began, &String::new, &Vec::new);
     asking.join().unwrap_or_default()
 }
 

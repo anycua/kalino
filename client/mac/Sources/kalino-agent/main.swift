@@ -22,15 +22,16 @@ func fail(_ why: String) -> Never {
     exit(2)
 }
 
-var port: UInt16 = 28765                  // the core's AGENT_PORT (kalino/base/places.py)
+var port: UInt16 = 28765                  // the core's AGENT_PORT (crates/base/src/places.rs)
 var token: String?
 var tokenFile = (ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 }
                  ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config").path)
-    + "/kalino/agent.token"                // where the core looks for it (AGENT_TOKEN in kalino/base/places.py)
+    + "/kalino/agent.token"                // where the core looks for it (agent_token in crates/base/src/places.rs)
 var fake = false
 var check = false
 var drawChat: String?
 var apps = false
+var shortcuts = false
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let a = args.next() {
     switch a {
@@ -49,6 +50,8 @@ while let a = args.next() {
         fake = true
     case "--check":
         check = true
+    case "--shortcuts":                     // the user's own shortcuts as /health tells them (UserShortcuts.told)
+        shortcuts = true
     case "--apps":
         apps = true
     case "--draw-chat":
@@ -87,6 +90,11 @@ func readOrMakeToken(_ path: String) -> String {
 #if os(macOS)
 if check {
     exit(Permissions.report() ? 0 : 1)
+}
+if shortcuts {
+    let told = (try? JSONSerialization.data(withJSONObject: MacDesktop.shortcutsTold())) ?? Data("[]".utf8)
+    print(String(decoding: told, as: UTF8.self))
+    exit(0)
 }
 if apps {
     let names = (try? JSONSerialization.data(withJSONObject: MacDesktop.dock())) ?? Data("[]".utf8)

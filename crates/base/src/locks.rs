@@ -1,6 +1,6 @@
 //! A lock on a file that one process holds at a time, on every system: flock on a Mac and Linux, LockFileEx on
 //! Windows (over the whole file, so it also keeps out a Python Kalino's msvcrt.locking of the first byte). It ends
-//! when the file is closed. The same locks as Python's kalino/base/locks.py, on the same files.
+//! when the file is closed.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;

@@ -7,11 +7,11 @@ resolver = "2"
 members = ["base", "desktop", "models", "judge", "planner", "engine", "kalino"]
 exclude = ["voice", "agent"]
 
-# The release's version, said here once: the core's crates take it (version.workspace = true), kalino --version reports
-# it and the packages are named with it. What says a version elsewhere (the crates built on their own, the Python
-# package) is held to it by a test.
+# The release's version, said here once: the core's crates take it (version.workspace = true) and kalino --version
+# reports it. The crates built on their own have none of their own; the voice reads this one (crates/voice/build.rs),
+# for kalino-hear --version and the folder ONNX Runtime is unpacked into. A test finds it written nowhere else.
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 
 # A debug build (the tests') with its dependencies optimized: decoding and encoding pictures in them is many times
 # faster, and the crates' own code stays as the debugger reads it. The dependencies build once more, then not again.

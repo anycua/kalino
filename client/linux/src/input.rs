@@ -4,7 +4,7 @@ use crate::keymap::{Keymap, Lent};
 use crate::screen::{err, Screen};
 use crate::{apps, ime};
 use kalino_agent_core::{
-    action::Action,
+    action::{notches, Action},
     keys::{self, Modifier, Typed},
     wire::{bad, unable, Error},
 };
@@ -203,7 +203,7 @@ pub fn perform(a: &Action, c: &Control, lent: &mut Lent, screen: &Screen) -> Res
                         (false, true) => 4,
                         _ => 5,
                     };
-                    (wheel, amount.unsigned_abs().min(50))
+                    (wheel, notches(amount).unsigned_abs())
                 } else {
                     (button, a.int("count").unwrap_or(1).clamp(1, 10) as u64)
                 };

@@ -1,8 +1,7 @@
 //! What a planner is (Planner), and what every planner tells its model besides the screen: the user's words as heard so
 //! far and whether they are still coming, the date on the machine being driven, what became of the last actions; the
 //! record of each request a planner makes, for the trace; and what they do alike with a reply: numbers, waits and
-//! points read from calls. The port of Python's kalino/planner/brief.py: every line the model reads is the same, byte
-//! for byte.
+//! points read from calls.
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use fancy_regex::Regex;
@@ -12,6 +11,7 @@ use kalino_base::lang;
 use kalino_base::lexicon::{button_said, step_words};
 use kalino_base::protocol::{period, step_parts, CheckDone, CheckYes, Decision, Json, Observation, Plan, Record, Step,
                             Words, RAN_IN_PART};
+use kalino_base::protocol::{not_known, not_known_of, ran_in_part, ran_in_part_of, Since};
 use kalino_base::py;
 use kalino_models::api::{self, ApiError};
 use kalino_models::chatgpt::APP_NAME;
@@ -226,6 +226,127 @@ pub fn not_carried_out(new: &[Record], action: &str) -> String {
         return format!("{action} ran in part: {}.", last.reason);
     }
     format!("{action} was not carried out ({}: {}).", last.status, last.reason)
+}
+
+/// What became of one step of a reply's actions, as the runtime's records say: it ran; it did not, and why (the
+/// record's status and why); whether it ran is not known, and why; or it did not run, a step before it having stopped.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Became {
+    Ran,
+    Not(String, String),
+    Unknown(String),
+    Skipped,
+}
+
+/// What became of each step of the actions the records since a reply are of, in order: a record that ran says its every
+/// step ran; one that ran in part (RAN_IN_PART) or whose next steps are not known (NOT_KNOWN) says so of each; any other
+/// says its first step did not run, and why.
+pub fn became(records: &[Record]) -> Vec<Became> {
+    let mut out = Vec::new();
+    for r in records {
+        let parts = step_parts(&r.action.kind, &r.action.args).len().max(1);
+        let (ran, unknown, all, why) = if r.status == "done" {
+            (parts, 0, parts, String::new())
+        } else if let Some((n, k, all, why)) = not_known_of(&r.reason) {
+            (n, k, all, why)
+        } else if let Some((n, all, why)) = ran_in_part_of(&r.reason) {
+            (n, 0, all, why)
+        } else {
+            (0, 0, parts, r.reason.clone())
+        };
+        out.extend(std::iter::repeat_n(Became::Ran, ran));
+        out.extend(std::iter::repeat_n(Became::Unknown(why.clone()), unknown));
+        if ran + unknown < all {
+            out.push(if unknown > 0 { Became::Skipped } else { Became::Not(r.status.clone(), why) });
+            out.extend(std::iter::repeat_n(Became::Skipped, all - ran - unknown - 1));
+        }
+    }
+    out
+}
+
+/// What became of each of a reply's calls (`parts`: the steps it runs), the steps' fates as `became` says them, in
+/// order: (the answer, whether it says the call did not run all through). A call that cannot run says why; one whose
+/// steps all ran, OK; one that stopped says why, the calls after it that they were not executed. Steps past those the
+/// records tell of ran where the last record says its steps all ran (a batch recorded done ran all through). With no
+/// record at all, the first says it was not carried out. The 12-24 review, P1-2: the last record alone was read, and said
+/// of the first call, so a reply whose first actions ran and whose next was refused said its first was not carried out.
+pub fn answers<'a>(calls: impl IntoIterator<Item = &'a (usize, String)>, became: &[Became]) -> Vec<(String, bool)> {
+    let (mut at, mut stopped, mut first) = (0, false, true);
+    let all_ran = became.last() == Some(&Became::Ran);
+    let mut out = Vec::new();
+    for (parts, fault) in calls {
+        if !fault.is_empty() {
+            out.push((fault.clone(), true));
+            continue;
+        }
+        let mut mine = became[at.min(became.len())..(at + parts).min(became.len())].to_vec();
+        if all_ran {
+            mine.resize(*parts, Became::Ran);
+        }
+        at += parts;
+        let ran = mine.iter().take_while(|b| **b == Became::Ran).count();
+        let said = if stopped {
+            Some(NOT_EXECUTED.to_string())
+        } else if ran == *parts && mine.len() == *parts {
+            None
+        } else if became.is_empty() && first {
+            Some("The action was not carried out.".to_string())
+        } else {
+            Some(match mine.get(ran) {
+                Some(Became::Not(status, why)) if ran > 0 => format!("The action ran in part: {}.", ran_in_part(ran, *parts, why)),
+                Some(Became::Not(status, why)) if status == "refused" => {
+                    format!("The action was not carried out. {}", REFUSED.replace("{reason}", why))
+                }
+                Some(Became::Not(status, why)) => format!("The action was not carried out ({status}: {why})."),
+                Some(Became::Unknown(why)) if ran > 0 => format!("The action ran in part: {}.", not_known(ran, parts - ran, *parts, why)),
+                Some(Became::Unknown(why)) => format!("Whether the action was carried out is not known ({why})."),
+                _ => NOT_EXECUTED.to_string(),
+            })
+        };
+        first = false;
+        stopped = stopped || said.is_some();
+        out.push(match said {
+            Some(said) => (said, true),
+            None => ("OK".to_string(), false),
+        });
+    }
+    out
+}
+
+/// What the model hears of a reply of its that broke off after the runtime acted on some of its actions: such a reply
+/// joins no conversation.
+pub const BROKE_OFF: &str = "Your last reply broke off before it ended, so it is not part of this conversation. What \
+    became of each action of it that was read:";
+
+/// BROKE_OFF with a line for each action read of the reply (as the model wrote it, and the steps it makes): what became
+/// of it, as the records since the reply say (answers).
+pub fn broke_off(actions: &[(String, usize)], records: &[Record]) -> String {
+    let each: Vec<(usize, String)> = actions.iter().map(|(_, n)| (*n, String::new())).collect();
+    let lines: Vec<String> = actions.iter().zip(answers(&each, &became(records)))
+        .enumerate().map(|(k, ((said, _), (answer, _)))| format!("{}. {said}: {answer}", k + 1)).collect();
+    if lines.is_empty() { String::new() } else { format!("{BROKE_OFF}\n{}", lines.join("\n")) }
+}
+
+/// What the model hears of its last action when it ran and the runtime said how (protocol's WAITED, SCROLLED): "" when
+/// it ran plainly, or did not run (not_carried_out).
+pub fn how_it_ran(new: &[Record]) -> String {
+    new.last().filter(|r| r.status == "done").map_or(String::new(), |r| r.reason.clone())
+}
+
+/// When a screenshot was taken, from Plan.since: TAKEN with the times known ("" for none).
+pub const TAKEN: &str = "This screenshot was taken {when}.";
+pub const AFTER_REQUEST: &str = "{seconds} seconds after the user's request";
+pub const AFTER_SCREENSHOT: &str = "{seconds} seconds after the previous screenshot";
+
+pub fn taken(since: &Since) -> String {
+    let when: Vec<String> = [(since.request, AFTER_REQUEST), (since.screenshot, AFTER_SCREENSHOT)].iter()
+        .filter_map(|(seconds, after)| seconds.map(|s| after.replace("{seconds}", &format!("{s:.1}")))).collect();
+    if when.is_empty() { String::new() } else { TAKEN.replace("{when}", &when.join(" and ")) }
+}
+
+/// A note with what else the model hears with the same screenshot, each on a line of its own.
+pub fn noted(parts: &[&str]) -> String {
+    parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("\n")
 }
 
 /// The clicks a model calls by name (Qwen's computer_use, Claude's computer tool): the button and how many times.
@@ -443,6 +564,14 @@ impl std::error::Error for Failed {}
 /// and whether that is text to type.
 pub type Writing = Box<dyn Fn(&str, &str, bool) + Send + Sync>;
 
+/// Told each action of a reply as soon as it is read whole, while the reply is still being written: the request, and
+/// the action as the core's step; or why the reply's next action cannot be read, after which none of its actions comes.
+pub type Acts = Box<dyn Fn(&str, Result<Step, String>) + Send + Sync>;
+
+/// Told once a reply begins writing, at the first piece of its words or of a call (what the model thinks is neither):
+/// the request.
+pub type Begins = Box<dyn Fn(&str) + Send + Sync>;
+
 /// A planner on a model, as the runtime and the command line use one: every method they call, with what a planner
 /// that has no more to say to it does. Several requests may be out at once; the core acts on one of them (accept) and
 /// gives the others up (cancel).
@@ -517,6 +646,21 @@ pub trait Planner: Send + Sync {
 
     /// Who is told what a reply has written as it comes (None: nobody).
     fn set_writing(&self, _writing: Option<Writing>) {}
+
+    /// Who is told each action of a reply as soon as it is read whole (None: nobody, and every reply is taken whole). A
+    /// reply one of whose actions was told and that the core accepts before it is in (accept) joins the conversation
+    /// once it is. A planner that cannot read a reply's actions as they come tells nobody.
+    fn set_acts(&self, _acts: Option<Acts>) {}
+
+    /// Who is told when a reply begins writing its words or a call (None: nobody). Nobody is told of a reply that comes
+    /// whole, nor by a planner that cannot tell.
+    fn set_begins(&self, _begins: Option<Begins>) {}
+
+    /// Whether its replies come in pieces, each told when it begins writing (set_begins): until one does, a reply has
+    /// only thought. False for one whose replies may come whole.
+    fn in_pieces(&self) -> bool {
+        false
+    }
 }
 
 /// The user's words as one request has them: its utterances, numbered across the session from `first`, each as the
@@ -612,6 +756,14 @@ pub fn only_waits(req: &Plan, d: &Decision) -> bool {
     req.partial && (d.kind != "act" || d.step.as_ref().map_or(true, |s| s.kind == "wait"))
 }
 
+/// Whether a turn planned from words still being spoken (`planned`) is spoken over in `now`: the utterance it was
+/// planned during is finished there, or lies before all of `now`'s. Its words and thinking answered words that were
+/// not whole yet, so the conversation then sends back its call alone, as it does a hushed turn's.
+pub fn spoken_over(planned: &Heard, now: &Heard) -> bool {
+    let n = planned.upto() - 1;
+    planned.partial && n >= planned.first && now.get(n).map_or(n < now.first, |(_, coming)| !coming)
+}
+
 /// What to say when the latest actions go round (protocol's period); empty when they do not.
 pub fn round_and_round(calls: &[String]) -> String {
     let (p, n) = period(calls);
@@ -625,12 +777,42 @@ pub fn round_and_round(calls: &[String]) -> String {
 pub const COMPUTERS: &[(&str, &str)] = &[("macOS", "this Mac (macOS)"), ("Windows", "this PC (Windows)"),
     ("Linux", "this Linux computer")];
 
-/// The computer a planner drives, as its agent says in /health: its platform ("" where none says) and whether the
-/// agent opens apps by name.
+/// The computer a planner drives, as its agent says in /health: its platform ("" where none says), whether the
+/// agent opens apps by name, and the user's own shortcuts there.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Machine {
     pub platform: String,
     pub apps: bool,
+    pub shortcuts: Vec<Shortcut>,
+}
+
+/// A key combination the user set for their own use, as the agent says in /health: its keys as a combo is written
+/// ("cmd+l"), what it does there, and whether it is one of the system's own that the user turned off (it does nothing)
+/// rather than one set for a menu item (the agent does not press it).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shortcut {
+    pub keys: String,
+    pub does: String,
+    pub off: bool,
+}
+
+/// What a system prompt says of the user's own shortcuts ("" for none). Told only once a press of one was refused, a
+/// model tried it first in every session (the user's cmd+L locks the screen, 12-24); told before, it goes another way.
+/// The user's own by their keys alone: what each runs is the user's own words, and the model needs only that the keys
+/// are taken (the review of 12-25); the system's turned off with what they do.
+pub fn shortcuts_said(machine: &Machine) -> String {
+    let list = |off: bool| machine.shortcuts.iter().filter(|s| s.off == off)
+        .map(|s| if off && !s.does.is_empty() { format!("{} ({})", s.keys, s.does) } else { s.keys.clone() })
+        .collect::<Vec<_>>().join(", ");
+    let (set, off) = (list(false), list(true));
+    let mut said = Vec::new();
+    if !set.is_empty() {
+        said.push(format!("On this computer these keys are the user's own shortcuts, and are not pressed: {set}."));
+    }
+    if !off.is_empty() {
+        said.push(format!("These shortcuts are turned off on this computer and do nothing: {off}."));
+    }
+    said.join(" ")
 }
 
 impl Machine {

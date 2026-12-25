@@ -5,7 +5,7 @@
 /// A Python exception, by its class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exception {
-    /// kalino.models.api's: an API answered with an error
+    /// the models crate's: an API answered with an error
     ApiError,
     /// http.client's: what came back is not an HTTP status line
     BadStatusLine,
@@ -37,10 +37,10 @@ pub enum Exception {
     /// http.client's: the connection closed before any answer
     RemoteDisconnected,
     RuntimeError,
-    /// kalino.providers': a settings file that cannot be read as it is
+    /// the kalino crate's providers: a settings file that cannot be read as it is
     SettingsError,
     TimeoutError,
-    /// kalino.planner's: a reply with neither an action nor words for the user
+    /// the planner crate's: a reply with neither an action nor words for the user
     UnusableReply,
     /// urllib's: a request that never reached the other end
     UrlError,

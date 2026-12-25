@@ -1,9 +1,10 @@
 //! The agent's HTTP API, the same as the Mac agent's (client/mac/Sources/KalinoCore/Agent.swift), so the core's client
-//! (kalino/desktop/agent.py) drives either:
+//! (crates/desktop/src/agent.rs) drives either:
 //!
 //! ```text
 //!     POST /run      {"action": {...}, "settle": true}  -> {"ok": true, "waited": s, "changed": bool, "grabs": n}
-//!                    ("show": {...} puts the overlay up as the action starts, as POST /show does)
+//!                    ("show": {...} puts the overlay up as the action starts, as POST /show does; "scrolled": n
+//!                    in the answer where a scroll went n notches, less far than asked: action::MOST_NOTCHES)
 //!                    {"watch": 2.0}                     a wait that ends as soon as the screen changes and rests
 //!                    {"action": {...}, "look": true}     answers once the action has taken effect, with "look": the
 //!                                                       screen as /observe gives it
@@ -21,10 +22,16 @@
 //!     GET  /inbox?after=N                               -> {"seq", "events"}: what the user did in the menu
 //!     POST /signin   {"url", "port", "path"}            the page opened in the browser, its answer caught on
 //!                                                       127.0.0.1:port and handed on through the inbox
+//!     GET  /near?x=X&y=Y&reach=R[&budget=MS]           -> {"near": [{"role", "label", "frame"}], "ms"[, "partial"]}
+//!                                                       what bears a name within R of (X, Y), read for no longer
+//!                                                       than MS (controls::BUDGET, controls::PARTIAL); a reach whose
+//!                                                       square covers the screen reads the focused window whole
+//!                                                       (controls::covers), from (-1, -1) too (controls::NO_POINT)
 //!     GET  /focus, /user?after=N, /esc?after=N, /health, /listen, /state; POST /listen, /show
 //! ```
 
-use crate::action::Action;
+use crate::action::{Action, SCROLLED};
+use crate::controls::{budget_of, BUDGET};
 use crate::desktop::Desktop;
 use crate::duplex;
 use crate::frame::{changed_tiles, rgb_sum, strip, tile_grid, written, Frame, Region};
@@ -224,9 +231,10 @@ impl Agent {
             }
             ("GET", "/near" | "/element") if !self.desktop.reads_controls() => not_found(),
             ("GET", "/near") => {
-                let number = |k| req.q(k).and_then(|s| s.parse::<i32>().ok()).filter(|n| *n >= 0)
-                    .ok_or_else(|| Error::Bad("expected nonnegative x, y and reach".into()));
-                match self.desktop.near(number("x")?, number("y")?, number("reach")?) {
+                let number = |k, least| req.q(k).and_then(|s| s.parse::<i32>().ok()).filter(|n| *n >= least)
+                    .ok_or_else(|| Error::Bad("expected whole numbers x and y, and a nonnegative reach".into()));
+                let (x, y, reach) = (number("x", i32::MIN)?, number("y", i32::MIN)?, number("reach", 0)?);
+                match self.desktop.near(x, y, reach, budget_of(req.q(BUDGET))) {
                     Some(v) => Response::ok(v),
                     None => not_found(),
                 }
@@ -500,9 +508,19 @@ impl Agent {
     }
 
     /// Run an action's steps in order: a wait inside a seq is a pause.
+    /// Run an action's steps in order, the user's hand or keys stopping them (check_input), and an action whose keys
+    /// are for a window (Action.window) only with that window in front: else nothing more of it runs (window_changed;
+    /// a window that came up between the host's look and the keys, the review of 12-25).
     fn perform(&self, a: &Action, generation: u64) -> Result<(), Error> {
         for step in a.steps() {
             self.desktop.check_input(generation)?;
+            if !a.window.is_empty() {
+                let (front, _) = self.desktop.focus();
+                if front != a.window {
+                    return Err(Error::Unable(format!("window_changed: the keys are for {}, and {front} is in front",
+                                                     a.window)));
+                }
+            }
             if step.kind == "wait" {
                 let seconds = step.number("seconds").filter(|n| n.is_finite()).unwrap_or(0.0);
                 let end = std::time::Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 60.0));
@@ -556,6 +574,9 @@ impl Agent {
             self.perform(a, generation)?;
         }
         let mut out = obj(json!({"ok": true, "waited": 0.0, "changed": false}));
+        if let Some(went) = action.as_ref().and_then(Action::cut_short) {
+            out.insert(SCROLLED.into(), json!(went));
+        }
         if let Some((frame, count)) = before {
             let mut r = Rest::new(frame, count, busy, self.eyes.clone());
             let waited = if watch > 0.0 {
@@ -598,9 +619,12 @@ impl Agent {
             };
             resting.finish(obj(answer));
         });
-        let out = json!({"ok": true, "waited": waited, "changed": was_changed, "grabs": grabs, "look": reading,
-                         "phases": {"before": millis(t1 - t0), "act": millis(t2 - t1)}});
-        Ok((obj(out), strip))
+        let mut out = obj(json!({"ok": true, "waited": waited, "changed": was_changed, "grabs": grabs, "look": reading,
+                                 "phases": {"before": millis(t1 - t0), "act": millis(t2 - t1)}}));
+        if let Some(went) = action.and_then(Action::cut_short) {
+            out.insert(SCROLLED.into(), json!(went));
+        }
+        Ok((out, strip))
     }
 
     /// The answer for the last look, once its screen has come to rest (at once when there is none).

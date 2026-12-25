@@ -1,6 +1,5 @@
 [package]
 name = "kalino-voice"
-version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Kalino's speech recognition on the CPU (Qwen3-ASR-0.6B through ONNX Runtime), the same on every platform"
@@ -20,6 +19,8 @@ sha2 = "0.10"
 sonora-aec3 = "=0.3.0"
 tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
 unicode_categories = "0.1"
+# the wheel's ONNX Runtime unpacked (onnx::unpack): xz, after the filter for its machine's code, checked by CRC-64 or none
+xz4rust = { version = "=0.2.3", default-features = false, features = ["std", "bcj", "crc64"] }
 
 # What the tokenizer and the word functions were written with: the tests hold them to these.
 [dev-dependencies]

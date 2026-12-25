@@ -1,13 +1,12 @@
 //! The user's language, and what everything is called in it. The code is written in English; every word in another
-//! language is in the core's languages file (kalino/base/languages.json, built in from where it lies, never copied),
+//! language is in the core's languages file (crates/languages.json, built in from where it lies, never copied),
 //! under that language: the lines Kalino shows (each keyed by its English, put into words by the agent crate's
 //! lang, which reads the same file), what a computer set to that language calls things (an app, a folder), the
 //! words people say for a concept (stop, resume), the patterns that find words, punctuation.
 //!
-//! The language is picked once per process, by the rules of Python's kalino/base/lang.py: the one its command line
-//! names (kalino --lang zh, which is kept for the next ones), else KALINO_LANG, else "lang" in the settings file,
-//! else English, whatever the system is set to. What users say is understood in every language, whatever the one
-//! shown.
+//! The language is picked once per process: the one its command line names (kalino --lang zh, which is kept for the
+//! next ones), else KALINO_LANG, else "lang" in the settings file, else English, whatever the system is set to. What
+//! users say is understood in every language, whatever the one shown.
 
 use crate::{places, py};
 use fancy_regex::Regex;
@@ -22,7 +21,7 @@ pub use agent::SOURCE;
 pub const OPTION: &str = "--lang";
 
 /// The languages file as it is written.
-pub const TEXT: &str = include_str!("../../../kalino/base/languages.json");
+pub const TEXT: &str = include_str!("../../languages.json");
 
 /// Where the language picked is kept for the next processes.
 pub fn settings() -> PathBuf {

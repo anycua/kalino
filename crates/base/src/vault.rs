@@ -4,7 +4,7 @@
 //! changed by reading it and writing it back (the keys of every provider, in one file) is changed under its lock, so
 //! that two kalinos keeping keys at once do not each write back what the other did not see.
 //!
-//! The port of Python's kalino/base/vault.py, with no keychain: a Mac's asked for the login password at every read by a
+//! No keychain is used: a Mac's asked for the login password at every read by a
 //! kalino it had not seen (an item's access list names the program, and each build is another one to it), and Linux's
 //! and Windows' went with it, so a secret is in one place on every system. Python's kalino kept its secrets in the
 //! system's keychain where there was one; what it left there is neither read nor deleted here, and a user it kept a key

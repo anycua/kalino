@@ -7,6 +7,7 @@ use crate::rest::Redraws;
 use crate::wire::{unable, Error, Json};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub trait Desktop: Send + Sync {
     /// Platforms with an input monitor invalidate actions on takeover until a fresh observation.
@@ -15,7 +16,10 @@ pub trait Desktop: Send + Sync {
     fn check_input(&self, _generation: u64) -> Result<(), Error> { Ok(()) }
     /// Whether near() and element_at() read this desktop's controls (GET /near and /element are listed only then).
     fn reads_controls(&self) -> bool { false }
-    fn near(&self, _x: i32, _y: i32, _reach: i32) -> Option<Value> { None }
+    /// GET /near's answer (controls::BUDGET, controls::PARTIAL): what bears a name within `reach` of (x, y), read for
+    /// no longer than `budget` (without one, as 0.2.0 read it); the window with the keyboard's focus, whole, with its
+    /// app's open menus and popups, where the reach covers the screen (controls::covers).
+    fn near(&self, _x: i32, _y: i32, _reach: i32, _budget: Option<Duration>) -> Option<Value> { None }
     fn element_at(&self, _x: i32, _y: i32) -> Option<Value> { None }
 
     /// The screen's redraws; None when the desktop cannot report them (then settling looks every rest::POLL).

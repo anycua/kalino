@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 pub const MAC_SINCE: u32 = 15;
 /// In a child's environment: the process it lives as long as.
 pub const PARENT: &str = "KALINO_PARENT";
+/// What the agent is started with in a typed session (kalino --no-mic): it asks the user for no microphone then, where
+/// it asks for the permissions it lacks as it starts (a Mac's: its Needed).
+pub const TYPED_ONLY: (&str, &str) = ("KALINO_NO_MIC", "1");
 /// How long the agent may take to answer /health once started.
 pub const UP_WITHIN: Duration = Duration::from_secs(30);
 /// Times it is started, each on another free port, when it ends before it answers.

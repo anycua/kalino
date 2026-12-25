@@ -1,7 +1,7 @@
 //! kalino start: from the command typed to the first words said. The agent comes up on this desktop and the
 //! recognizer on this CPU, both behind the questions; what can stop the start is found out before any is asked; the
 //! model is the one named, the one in use or one picked here, and is kept as soon as it is picked; then the user is
-//! told where what is heard and seen goes, and the session runs until Ctrl-C. As Python's kalino/start.py.
+//! told where what is heard and seen goes, and the session runs until Ctrl-C.
 
 use crate::choose::{self, Chosen};
 use crate::prompt::{done, note, say, ticking, under_way};
@@ -36,21 +36,50 @@ pub fn start_lock() -> PathBuf {
     places::data().join("start.lock")
 }
 
-/// Whether a kalino start is under way on this desktop, in another terminal.
-pub fn running() -> bool {
+/// The start lock, held until the file goes, its folder made first: an error of kind WouldBlock when another kalino
+/// start holds it, and any other when it cannot be held at all (a folder that may not be written, a folder where its
+/// file should be).
+fn hold_start() -> std::io::Result<fs::File> {
     let lock = start_lock();
     if let Some(folder) = lock.parent() {
-        let _ = std::fs::create_dir_all(folder);
+        fs::create_dir_all(folder)?;
     }
-    matches!(kalino_base::locks::held(&lock, false), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    locks::held(&lock, false)
+}
+
+/// What the user is told when this start does not get the start lock: that another start holds it, or why it cannot
+/// be held, which no other start would help.
+fn not_held(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        return tr("Kalino is already running (in another terminal?): one at a time", &[]);
+    }
+    tr("Kalino cannot use {file} ({error}): let it write there, or set XDG_DATA_HOME to a folder it can write.",
+       &[("file", &start_lock().display().to_string()), ("error", &e.to_string())])
+}
+
+/// Whether a kalino start is under way on this desktop, in another terminal.
+pub fn running() -> bool {
+    matches!(hold_start(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// A session as kalino start has it: it plans while the screen still settles, thinks a bounded while, lasts a day,
 /// goes over to the model that kalino login picks meanwhile, and shows the user a conversation. ahead: as early model
 /// asks, when the user picks it (--early model).
+///
+/// The bounded while: a Qwen on the user's server thinks 256 tokens at most, its server ending the thinking
+/// (think_cap); DeepSeek 1024, its reply cut off there and asked for again without thinking (api_think_cap). The
+/// second request is what a cut costs, so DeepSeek's cap is set for its long tail alone: about one in twenty of its
+/// thinking steps in Realtime-Bench's runs thinks past 1024 tokens, and at 256 most of the steps cut took longer than
+/// thinking to the end would have. --think-cap sets both.
+///
+/// Its steps: those of one reply without the screen coming to rest before each where none is needed (blind), up to 12
+/// in one act call (act_most), a reply's actions running once it is read whole, so that its first step looks early and
+/// goes blind as 0.2.0's did. Read as it was written (stream_acts, the default until 12-25), DeepSeek's actions come
+/// at its reply's end, so little was gained, and the first step lost its early look and its blind. --stream-acts turns
+/// that on, --no-blind the blind off (cli's START_OFF), --act-most sets the most.
 pub fn start_session() -> Options {
-    Options { look: true, jpeg: true, think_cap: 256, timeout: 86400.0, follow: true, conversation: true, ahead: 1,
-              hold: 0.5, ..Options::default() }
+    Options { look: true, jpeg: true, think_cap: 256, api_think_cap: 1024, stream_acts: false, blind: true, act_most: 12,
+              timeout: 86400.0, follow: true, conversation: true, ahead: 1, hold: 0.5, ..Options::default() }
 }
 
 /// What kalino is asked for on its command line: a model for this time, how it is set up, and the session itself.
@@ -96,14 +125,10 @@ pub fn start(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
         say(&trouble.join("\n"));
         return Ok(2);
     }
-    let lock = start_lock();
-    if let Some(folder) = lock.parent() {
-        let _ = fs::create_dir_all(folder);
-    }
-    let _held = match locks::held(&lock, false) {
+    let _held = match hold_start() {
         Ok(f) => f,
-        Err(_) => {
-            say(&tr("Kalino is already running (in another terminal?): one at a time", &[]));
+        Err(e) => {
+            say(&not_held(&e));
             return Ok(2);
         }
     };
@@ -129,7 +154,7 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
         say(&tr("No provider is named {name}: one of {names}", &[("name", &asked.api), ("names", &names.join(", "))]));
         return Ok(2);
     }
-    if asked.no_mic && untyped(asked) {
+    if asked.no_mic && untyped(&asked.session.text) {
         return Ok(2);
     }
     let missing = if asked.no_mic { String::new() } else { hearing::missing() };
@@ -140,49 +165,88 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
     let out = if asked.out.is_empty() { new_run(&runs()) } else { PathBuf::from(&asked.out) };
     let _ = fs::create_dir_all(&out);
     let agent = match own::Agent::new(&out.join("agent.log"), asked.port as u16, &places::agent_token()) {
-        Ok(a) => Arc::new(a),
+        Ok(a) => Arc::new(a.envs(&agent_vars(asked))),
         Err(e) => {
             say(&e.to_string());
             return Ok(2);
         }
     };
+    behind(asked, &key, &out, agent, engine)
+}
+
+/// What the agent is started with besides this process's environment: in a typed session, that it is one, so it asks
+/// the user for no microphone (own::TYPED_ONLY).
+fn agent_vars(asked: &Asked) -> Vec<(&'static str, &'static str)> {
+    if asked.no_mic { vec![own::TYPED_ONLY] } else { Vec::new() }
+}
+
+/// The start once its agent is made: the agent comes up behind, and the ears load behind unless typing only (from the
+/// cache at once, their models fetched first once the agent says a microphone is there), both while the model is
+/// picked; then the session. However it ends, the agent is stopped and the ears let go.
+fn behind(asked: &Asked, key: &str, out: &Path, agent: Arc<own::Agent>, engine: &dyn Engine)
+          -> Result<i32, SettingsError> {
     let starting = agent.clone();
-    let up = Behind::start("start-behind", move || starting.start());      // both while the model is picked
-    let coming = Arc::new(hearing::Coming::default());
-    let (threads, loading) = (asked.threads.max(1) as usize, coming.clone());
-    let heard = (!asked.no_mic).then(|| Behind::start("ears-behind", move || hearing::load(threads, &loading)));
-    let code = with_agent(asked, &key, &out, &agent, &up, heard.as_ref(), &coming, engine);
+    let up = Behind::start("start-behind", move || starting.start());
+    let ears = (!asked.no_mic).then(|| Loading::start(asked.threads.max(1) as usize));
+    let code = with_agent(asked, key, out, &agent, &up, ears.as_ref(), engine);
     agent.stop();
     up.finished(Duration::from_secs(30));        // one that came up after it was stopped: stopped now
     agent.stop();
     up.release();
-    if let Some(heard) = heard {
-        heard.release();
+    if let Some(ears) = ears {
+        ears.let_go();
     }
     code
 }
 
+/// The ears loading behind (hearing::load), and what the start and they tell each other: how far their models'
+/// download is, and whether they are wanted.
+struct Loading {
+    behind: Behind<Arc<Ears>>,
+    coming: Arc<hearing::Coming>,
+    wanted: Arc<hearing::Wanted>,
+}
+
+impl Loading {
+    /// Begun at once: what the cache has is loaded meanwhile; what it lacks is fetched once they are wanted.
+    fn start(threads: usize) -> Loading {
+        let (coming, wanted) = (Arc::new(hearing::Coming::default()), Arc::new(hearing::Wanted::default()));
+        let (told, asked) = (coming.clone(), wanted.clone());
+        Loading { behind: Behind::start("ears-behind", move || hearing::load(threads, &told, &asked)), coming, wanted }
+    }
+
+    /// Not wanted: nothing more of their models is fetched, what was loaded goes now, and the thread ends once the
+    /// part under way is done.
+    fn let_go(&self) {
+        self.wanted.say(false);
+        self.behind.let_go();
+    }
+}
+
 /// The start once the agent is under way: the agent first, since what it finds missing is to be said before anything
 /// is asked; then the model; then the engine, with the agent and the model. With no microphone it goes on typed, as
-/// kalino --no-mic does, until the next start; the ears loading behind are not waited for.
-#[allow(clippy::too_many_arguments)]
-fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up: &Behind<()>,
-              heard: Option<&Behind<Arc<Ears>>>, coming: &hearing::Coming, engine: &dyn Engine)
-    -> Result<i32, SettingsError> {
+/// kalino --no-mic does, until the next start; the ears loading behind are let go, nothing of their models fetched.
+fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up: &Behind<()>, ears: Option<&Loading>,
+              engine: &dyn Engine) -> Result<i32, SettingsError> {
     let connecting = tr("Connecting to the screen, mouse and keyboard", &[]);
-    if let Err(why) = up.wait(&|| connecting.clone(), &String::new) {
+    if let Err(why) = up.wait(&|| connecting.clone(), &String::new, &Vec::new) {
         say(&why);
         return Ok(2);
     }
-    let mut heard = heard;
-    if heard.is_some() && !agent.health().get("mic").is_some_and(py::truthy) {
-        say(&tr(own::here().recorder, &[]));
-        if untyped(asked) {
-            return Ok(2);
+    let mut ears = ears;
+    if let Some(loading) = ears {
+        if agent.health().get("mic").is_some_and(py::truthy) {
+            loading.wanted.say(true);
+        } else {
+            say(&tr(own::here().recorder, &[]));
+            loading.let_go();
+            if untyped(&asked.session.text) {
+                return Ok(2);
+            }
+            ears = None;
         }
-        heard = None;
     }
-    let voice = heard.is_some();
+    let mut voice = ears.is_some();
     if let Err(why) = permitted(agent, voice) {
         say(&why);
         return Ok(2);
@@ -219,22 +283,28 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
             session.spend_cap = cap_of(&value(&cfg, "cap")).unwrap_or(0.0);
         }
     }
-    let ears = match heard {
-        Some(heard) => {
+    let ears = match ears {
+        Some(loading) => {
+            let coming = &loading.coming;
             let label = || if coming.now().is_none() { tr("Loading speech recognition", &[]) }
                            else { tr("Getting the voice models (once)", &[]) };
-            match heard.wait(&label, &|| hearing::far(coming.now())) {
+            match loading.behind.wait(&label, &|| hearing::far(coming.now()), &|| coming.news()) {
                 Ok(ears) => {
-                    done(&tr("Speech recognition is ready, on this computer", &[]), Some(heard.seconds()));
+                    done(&tr("Speech recognition is ready, on this computer", &[]), Some(loading.behind.seconds()));
                     session.mic = agent.url();
                     let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
                         .map(py::str_of).collect();
                     session.hotwords = own::vocabulary(&dock);
                     Some(ears)
                 }
-                Err(why) => {
+                Err(why) => {                       // the session goes on typed, as with no microphone found
                     say(&why);
-                    return Ok(2);
+                    if untyped(&asked.session.text) {
+                        return Ok(2);
+                    }
+                    say(&tr(NO_EARS_NOW, &[]));
+                    voice = false;
+                    None
                 }
             }
         }
@@ -243,10 +313,15 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
     Ok(engine.start(Begun { session, agent: agent.clone(), kind, cfg, voice, ears }))
 }
 
+/// What the start says when the ears it wanted did not come (their models not fetched, offline, or not loaded): the
+/// session goes on typed, and the next start fetches them again. The review of 12-25: offline, with a recorder that
+/// finds no sound card, the start ended before the task it was given.
+const NO_EARS_NOW: &str = "Speech recognition is not here this time: type what to do for now.";
+
 /// Whether a start that only reads what is typed has nothing to read: off a terminal, with nothing put after the
-/// command (said so).
-fn untyped(asked: &Asked) -> bool {
-    if !asked.session.text.is_empty() || screen::input_tty() {
+/// command (`text`; said so).
+pub fn untyped(text: &str) -> bool {
+    if !text.is_empty() || screen::input_tty() {
         return false;
     }
     say(&tr("Typing only: put what to do after it: kalino --no-mic \"open the calculator\"", &[]));
@@ -497,16 +572,20 @@ fn private(_: &Path) {}
 type Outcome<T> = Arc<(Mutex<Option<(Instant, Result<T, String>)>>, Condvar)>;
 
 /// Work begun in a thread as kalino starts, under way while the model is picked (the agent coming up, speech
-/// recognition loading): when it began and ended, and what it gave. The thread stays until release(): on Linux a
-/// process it started ends with it (the parent-death signal follows the thread that started the process, not the
-/// process).
+/// recognition loading): when it began and ended, and what it gave, until whoever waits for it takes it, or it is let
+/// go. The thread stays until release(): on Linux a process it started ends with it (the parent-death signal follows
+/// the thread that started the process, not the process).
 pub struct Behind<T> {
     began: Instant,
     state: Outcome<T>,
     release: std::sync::mpsc::Sender<()>,
 }
 
-impl<T: Clone + Send + 'static> Behind<T> {
+/// What a Behind holds once what it gave was taken, or let go.
+const TAKEN: &str = "taken";
+const LET_GO: &str = "let go";
+
+impl<T: Send + 'static> Behind<T> {
     /// `work` begun in a thread of its own.
     pub fn start(name: &str, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Behind<T> {
         let state: Outcome<T> = Arc::new((Mutex::new(None), Condvar::new()));
@@ -515,7 +594,12 @@ impl<T: Clone + Send + 'static> Behind<T> {
         std::thread::Builder::new().name(name.into()).spawn(move || {
             let got = work();
             let (lock, cv) = &*shared;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), got));
+            let mut ended = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match *ended {
+                None => *ended = Some((Instant::now(), got)),
+                Some(_) => drop(got),            // let go meanwhile: what it gave goes now
+            }
+            drop(ended);
             cv.notify_all();
             let _ = held.recv();                 // until what it started is stopped
         }).expect("a thread for the work behind");
@@ -526,13 +610,28 @@ impl<T: Clone + Send + 'static> Behind<T> {
         self.state.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
-    /// What it gave, once done; `label` said meanwhile (as it is by then), and how `far` it is.
-    pub fn wait(&self, label: &dyn Fn() -> String, far: &dyn Fn() -> String) -> Result<T, String> {
-        under_way(label, &|| self.is_finished(), self.began, far);
+    /// What it gave, once done, taken (nothing of it stays here); `label` said meanwhile (as it is by then), how
+    /// `far` it is, and the lines `news` gives as they come.
+    pub fn wait(&self, label: &dyn Fn() -> String, far: &dyn Fn() -> String, news: &dyn Fn() -> Vec<String>)
+                -> Result<T, String> {
+        under_way(label, &|| self.is_finished(), self.began, far, news);
         let (lock, cv) = &*self.state;
-        let done = cv.wait_while(lock.lock().unwrap_or_else(|e| e.into_inner()), |s| s.is_none())
+        let mut done = cv.wait_while(lock.lock().unwrap_or_else(|e| e.into_inner()), |s| s.is_none())
             .unwrap_or_else(|e| e.into_inner());
-        done.as_ref().map(|(_, got)| got.clone()).unwrap_or_else(|| Err("not done".into()))
+        done.as_mut().map_or_else(|| Err("not done".into()), |(_, got)| std::mem::replace(got, Err(TAKEN.into())))
+    }
+
+    /// Not wanted any more: what it gave goes now, and what it gives later as soon as it does, not kept until this
+    /// goes; its thread ends once its work does.
+    pub fn let_go(&self) {
+        let (lock, cv) = &*self.state;
+        let mut ended = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let at = ended.as_ref().map_or_else(Instant::now, |(at, _)| *at);
+        let gave = ended.replace((at, Err(LET_GO.into())));
+        drop(ended);
+        drop(gave);
+        cv.notify_all();
+        self.release();
     }
 
     /// Waits until it is done, at most `within`.

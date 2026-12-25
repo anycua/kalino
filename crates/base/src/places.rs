@@ -1,6 +1,6 @@
 //! Where Kalino keeps things on this machine: settings and sign-ins (each file readable by the user alone), and the
-//! records of each run (screenshots, trace, timings); and where an agent listens. The same places and the same file
-//! bytes as Python's kalino/base/places.py, so either core reads what the other wrote.
+//! records of each run (screenshots, trace, timings); and where an agent listens. The places and the file bytes are
+//! those of earlier versions, so what they wrote is read here.
 
 use crate::json;
 use serde_json::{Map, Value};

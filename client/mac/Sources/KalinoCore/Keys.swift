@@ -166,6 +166,17 @@ public enum Keys {
         return pressed(k, mods)
     }
 
+    /// A key equivalent as NSUserKeyEquivalents writes it ("@l") in the core's form of a combo ("cmd+l"): its modifiers
+    /// in the core's order (cmd, ctrl, alt, shift), then its key, lower case; nil where `equivalent` reads none.
+    public static func written(_ equivalent: String) -> String? {
+        guard let eq = Keys.equivalent(equivalent) else {
+            return nil
+        }
+        let order: [(Modifier, String)] = [(.command, "cmd"), (.control, "ctrl"), (.option, "alt"), (.shift, "shift")]
+        let held = order.filter { eq.modifiers.contains($0.0) }.map(\.1)
+        return (held + [String(eq.key).lowercased()]).joined(separator: "+")
+    }
+
     /// Whether a combo presses a key equivalent (`written` as in NSUserKeyEquivalents): the same modifiers and the
     /// same key, an upper-case letter or a shifted sign counting as shift, as combo() presses them.
     public static func presses(_ text: String, _ written: String) -> Bool {

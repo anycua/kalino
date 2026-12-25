@@ -1,13 +1,14 @@
 //! The ears of kalino start: speech recognition (Qwen3-ASR-0.6B) and the microphone's turns (Silero VAD and Smart
 //! Turn), crates/voice's, loaded in this process while the model is picked, their models fetched the first time; how
-//! far that is, for the user. Python's kalino start has its kalino-hear do this beside it (voice/hearing.py); here no
-//! program runs beside, and the engine hears the agent's microphone through them (engine's ears).
+//! far that is, for the user. No program runs beside it: the engine hears the agent's microphone through them
+//! (engine's ears).
 //!
 //! The models are fetched here, into Hugging Face's cache as huggingface_hub lays it out (so the two find each other's
 //! downloads), through the HTTP every request to a model goes by (kalino_models::api): the proxy the environment or
 //! the system names, and the system's certificates. The voice crate under this one only loads what is in the cache.
 //! A file there that is not what it should be is fetched again; a download cut short goes on from where it stopped,
-//! at once and at the next start.
+//! at once and at the next start. They come from the hub HF_ENDPOINT names, else from Hugging Face, and from its
+//! mirror hf-mirror.com once Hugging Face fails before a file's first byte (in mainland China it does not answer).
 //!
 //! Built with the feature stand-in-ears, the ears are stand-ins that load no model: speech where the samples are loud,
 //! a turn over at the first quiet the turn's judge is asked about, and a recognizer that hears how long it is spoken
@@ -17,12 +18,12 @@
 use kalino_base::lang::tr;
 use kalino_models::api::{self, Answer, Header};
 use kalino_voice::gateway::Ears;
-use kalino_voice::models::{check, data, hub, Model};
+use kalino_voice::models::{check, data, hub, Model, Unchecked};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How an error begins when the hub did not answer, its host after it: the user is told by this (did_not_come).
@@ -45,27 +46,33 @@ pub fn no_ears() -> String {
         kalino[ears]).", &[]) + "\n" + &typing()
 }
 
-/// Why there are no ears here, for the user; empty when there are. The ears need ONNX Runtime's library, beside this
-/// program or where ORT_DYLIB_PATH names it; stand-in ears need nothing.
+/// Why there are no ears here, for the user; empty when there are. The ears need ONNX Runtime's library, as it is or
+/// packed, beside this program or in its share/kalino, or where ORT_DYLIB_PATH names it; stand-in ears need nothing.
 pub fn missing() -> String {
-    if cfg!(feature = "stand-in-ears") || kalino_voice::onnx::library().is_file() { String::new() } else { no_ears() }
+    if cfg!(feature = "stand-in-ears") || kalino_voice::onnx::installed() { String::new() } else { no_ears() }
 }
 
-/// The models were not fetched: what that is to the user, and what there is to do. A hub that did not answer is
-/// named, with what to do about it; anything else (a full disk, a file that is not what it should be) is said as the
-/// fetch says it.
+/// The models were not fetched: what that is to the user, and what there is to do. The hubs that did not answer are
+/// named (Hugging Face and its mirror both, when neither did), with what to do about it; anything else (a full disk,
+/// a file that is not what it should be) is said as the fetch says it.
 pub fn did_not_come(why: &str) -> String {
-    let unreached = why.find(&format!("{UNREACHED} ")).map(|at| {
-        let rest = &why[at + UNREACHED.len() + 1..];
-        rest.split(char::is_whitespace).next().unwrap_or("").to_string()
-    }).filter(|host| !host.is_empty());
-    match unreached {
-        Some(host) => [tr("The voice models did not come: {host} cannot be reached.", &[("host", &host)]),
-                       tr("Once the network is back, run kalino again: what has come already stays.", &[]),
-                       tr("With a mirror of huggingface.co, name it in HF_ENDPOINT first.", &[]), typing()].join("\n"),
-        None => tr("The voice models did not come ({error}). Run kalino again to go on from there.", &[("error", why)])
-            + "\n" + &typing(),
+    let mut hosts: Vec<&str> = Vec::new();
+    for (at, word) in why.match_indices(&format!("{UNREACHED} ")) {
+        let host = why[at + word.len()..].split(char::is_whitespace).next().unwrap_or("");
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
     }
+    let first = match hosts[..] {
+        [] => return tr("The voice models did not come ({error}). Run kalino again to go on from there.",
+                        &[("error", why)]) + "\n" + &typing(),
+        [host] => tr("The voice models did not come: {host} cannot be reached.", &[("host", host)]),
+        [host, other, ..] => tr("The voice models did not come: neither {host} nor {other} can be reached.",
+                                &[("host", host), ("other", other)]),
+    };
+    let hint = tr("To go through a proxy, set HTTPS_PROXY to its address; to use another mirror of huggingface.co, set HF_ENDPOINT to its address.", &[]);
+    [first, tr("Once the network is back, run kalino again: what has come already stays.", &[]), hint, typing()]
+        .join("\n")
 }
 
 /// The ears did not start: why, for the user.
@@ -86,9 +93,13 @@ pub struct Download {
 /// start the pace is counted.
 type Fetching = (Download, Vec<(String, Came)>, Instant, u64);
 
-/// How far the download is, while there is one; None when nothing has to come, or comes any more.
+/// How far the download is, while there is one (None when nothing has to come, or comes any more), and what the user
+/// is to be told of it and has not been yet.
 #[derive(Default)]
-pub struct Coming(Mutex<Option<Fetching>>);
+pub struct Coming {
+    now: Mutex<Option<Fetching>>,
+    news: Mutex<Vec<String>>,
+}
 
 /// Whether bytes of the files came in this start.
 fn flowing(files: &[(String, Came)]) -> bool {
@@ -99,13 +110,23 @@ impl Coming {
     /// How far the download is, once bytes come: before (the hub not answered yet, or not at all) the models are only
     /// loading, as Python's start says until its fetch tells of what came.
     pub fn now(&self) -> Option<Download> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(_, files, ..)| flowing(files)).map(|(d, ..)| *d)
+        self.now.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(_, files, ..)| flowing(files)).map(|(d, ..)| *d)
+    }
+
+    /// What the user is to be told of the download (where the models come from), each line once: taken by whoever
+    /// tells it.
+    pub fn news(&self) -> Vec<String> {
+        std::mem::take(&mut *self.news.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn tell(&self, line: &str) {
+        self.news.lock().unwrap_or_else(|e| e.into_inner()).push(line.to_string());
     }
 
     /// One file's word, the first on each saying it is to come: the sum of all, and the pace of what came in this start
     /// (what an earlier one left is no speed) over the last second or more since bytes began to come.
     fn came(&self, name: &str, came: Came) {
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.now.lock().unwrap_or_else(|e| e.into_inner());
         let (d, files, since, then) = held.get_or_insert_with(|| (Download::default(), Vec::new(), Instant::now(), 0));
         let began = !flowing(files);
         match files.iter_mut().find(|(n, _)| n == name) {
@@ -128,9 +149,45 @@ impl Coming {
 
     /// Nothing is coming any more.
     fn end(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.now.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
+
+/// Whether the start wants the ears it loads behind, as it comes to know it: not known while its agent comes up, then
+/// yes (a microphone is there) or no (none is, and the session goes on typed). Their models are fetched only after a
+/// yes; at a no, what is loading from the cache is let go once the part under way is loaded.
+#[derive(Default)]
+pub struct Wanted {
+    said: Mutex<Option<bool>>,
+    told: Condvar,
+}
+
+impl Wanted {
+    /// Wanted from the start: kalino live's ears, and kalino hear's.
+    pub fn yes() -> Wanted {
+        Wanted { said: Mutex::new(Some(true)), told: Condvar::new() }
+    }
+
+    /// The start knows now.
+    pub fn say(&self, wanted: bool) {
+        *self.said.lock().unwrap_or_else(|e| e.into_inner()) = Some(wanted);
+        self.told.notify_all();
+    }
+
+    /// Whether they are wanted, once the start knows.
+    fn known(&self) -> bool {
+        let said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        *self.told.wait_while(said, |s| s.is_none()).unwrap_or_else(|e| e.into_inner()) == Some(true)
+    }
+
+    /// Whether the start said they are not.
+    fn refused(&self) -> bool {
+        *self.said.lock().unwrap_or_else(|e| e.into_inner()) == Some(false)
+    }
+}
+
+/// Why ears were let go before they were loaded: the session goes on typed.
+const NOT_WANTED: &str = "not wanted: the session goes on typed";
 
 /// A time as one says it: tens of seconds, then minutes, then hours.
 pub fn about(seconds: f64) -> String {
@@ -169,69 +226,208 @@ pub struct Came {
 /// Hears how much of a file there is, by its name.
 pub type Progress<'a> = &'a dyn Fn(&str, Came);
 
-/// The models fetched as `coming` hears, then nothing coming any more, however that ended: what the start shows next
-/// is the models loading.
-fn get(wanted: &[Model], coming: &Coming) -> Result<(), String> {
-    let fetched = fetch(wanted, &|name, came| coming.came(name, came));
+/// The models fetched as `coming` hears, once they are `wanted`, then nothing coming any more, however that ended: what
+/// the start shows next is the models loading.
+fn get(models: &[Model], coming: &Coming, wanted: &Wanted) -> Result<(), String> {
+    let fetched = fetch_from(&hubs(), FIRST, models, &|name, came| coming.came(name, came), &|line| coming.tell(line),
+                             wanted);
     coming.end();
-    fetched.map_err(|why| did_not_come(&why))
+    fetched.map_err(|e| e.told())
 }
 
 /// These models' files in Hugging Face's cache, each fetched when it is not there, or is there and not what it
 /// should be (changed or cut short, a name whose file is gone, a file where its name should be): left so, it would
-/// stop every start after this one. Only what is to come asks the network: the hub at HF_ENDPOINT when that is set,
-/// through the proxy and with the certificates every request to a model goes by (kalino_models::api). `progress`
-/// hears of every file that is to come before any does, so all there is to wait for is known from the start.
-pub fn fetch(models: &[Model], progress: Progress) -> Result<(), String> {
-    let (endpoint, hub, record) = (endpoint(), hub(), data().join("checked.json"));
-    let mut wanted = Vec::new();
+/// stop every start after this one. Nothing is taken away for it: what is fetched is checked, then put in the place of
+/// what was wrong (a blob other snapshots' names lead to among it, which is wrong for them too), and its name made to
+/// lead to it; where the name led before (another blob, a file of the user's) stays as it was. A file that cannot be
+/// read is not known to be wrong: it is left as it is, and said. Only what is to come asks the network, the hubs of `hubs()` in turn, through the
+/// proxy and with the certificates every request to a model goes by (kalino_models::api). `progress` hears of every
+/// file that is to come before any does, so all there is to wait for is known from the start; `told` hears what the
+/// user is to be told besides (that the models come from the mirror).
+pub fn fetch(models: &[Model], progress: Progress, told: &dyn Fn(&str)) -> Result<(), String> {
+    fetch_from(&hubs(), FIRST, models, progress, told, &Wanted::yes()).map_err(|e| e.to_string())
+}
+
+/// Hugging Face, where the voice models are.
+const HUGGING_FACE: &str = "https://huggingface.co";
+/// The mirror of Hugging Face most used in mainland China, where huggingface.co does not answer: its addresses are
+/// Hugging Face's (/{repo}/resolve/{revision}/{file}), and outside China it sends each request on to huggingface.co.
+const MIRROR: &str = "https://hf-mirror.com";
+/// Seconds Hugging Face has to answer a file's first request, all of it (the name looked up, the connection and TLS
+/// opened, the answer), before its mirror is asked. On a working network that takes under a second, and two or three
+/// over a satellite link or a proxy far away; where huggingface.co is blocked, a connection may hang until the system
+/// gives up (20 s and more), and a name lookup the system's resolver has to try again takes 5 s a try.
+const FIRST: f64 = 5.0;
+
+/// The hubs the models come from, in turn: the one HF_ENDPOINT names, alone, when that is set (a mirror of Hugging
+/// Face, as huggingface_hub takes it); else Hugging Face, then its mirror.
+fn hubs() -> Vec<String> {
+    match std::env::var("HF_ENDPOINT").ok().filter(|e| !e.is_empty()) {
+        Some(named) => vec![named.trim_end_matches('/').to_string()],
+        None => vec![HUGGING_FACE.into(), MIRROR.into()],
+    }
+}
+
+/// fetch, from the first of `hubs` until it fails before a byte of a file came (not reached, or not answering within
+/// `first` seconds, or a 5xx), then from the next for the rest of this start, the user told. A file that came and is
+/// not what it should be is not kept and is fetched once more, from the other hub. A file that does not come: what
+/// each hub asked for it said, in turn. Nothing is asked of a hub before the files are `wanted`.
+fn fetch_from(hubs: &[String], first: f64, models: &[Model], progress: Progress, told: &dyn Fn(&str), wanted: &Wanted)
+              -> Result<(), NotFetched> {
+    let (hub, record) = (hub(), data().join("checked.json"));
+    let mut coming = Vec::new();
     for m in models {
         for (name, bytes, sha) in &m.files {
-            let path = m.snapshot(name);
-            if path.is_file() && check(&path, sha, &record).is_ok() {
-                continue;
+            match check(&m.snapshot(name), sha, &record) {
+                Ok(()) => {}
+                Err(Unchecked::Unread(why)) => return Err(NotFetched::of(m, name, &[Missed::Failed(why)])),
+                Err(Unchecked::Missing(_) | Unchecked::Other(_)) => coming.push((m, name, *bytes, sha)),
             }
-            discard(&path);
-            wanted.push((m, name, *bytes, sha));
         }
     }
-    for (_, name, total, _) in &wanted {
+    if !coming.is_empty() && !wanted.known() {
+        return Err(NotFetched { whole: NOT_WANTED.into(), last: NOT_WANTED.into(), unanswered: false });
+    }
+    for (_, name, total, _) in &coming {
         progress(name, Came { total: *total, ..Came::default() });
     }
-    wanted.into_iter().try_for_each(|(m, name, total, sha)| {
-        download(&endpoint, &hub, &record, &m.repo, &m.revision, name, total, sha, Duration::from_secs(1), progress)
-            .map_err(|e| m.about(name, e))
-    })
+    let mut at = 0;                                // the hub in use
+    for (m, name, total, sha) in coming {
+        // a hub with another behind it has `first` seconds to answer, and is not asked twice before a byte came
+        let from = |at: usize| {
+            let within = (at + 1 < hubs.len()).then_some(first);
+            download(&hubs[at], &hub, &record, &m.repo, &m.revision, name, total, sha, within, Duration::from_secs(1),
+                     progress)
+        };
+        let mut tried = Vec::new();                // what the hubs asked before said
+        let mut went = from(at);
+        if matches!(went, Err(Missed::Unanswered(_))) && at + 1 < hubs.len() {
+            at += 1;
+            told(&tr("{hub} did not answer, so the voice models come from {mirror}",
+                     &[("hub", &host(&hubs[0])), ("mirror", &host(&hubs[at]))]));
+            tried.extend(went.err());
+            went = from(at);
+        }
+        if let Err(Missed::Wrong(why)) = &went {
+            if hubs.len() > 1 {
+                let (gave, other) = (host(&hubs[at]), if at == 0 { 1 } else { 0 });
+                tried.push(Missed::Wrong(format!("{why}, from {gave}")));
+                went = from(other);
+            }
+        }
+        if let Err(last) = went {
+            tried.push(last);
+            return Err(NotFetched::of(m, name, &tried));
+        }
+    }
+    Ok(())
 }
 
-/// The hub: HF_ENDPOINT when that is set (a mirror of it), else Hugging Face.
-fn endpoint() -> String {
-    std::env::var("HF_ENDPOINT").ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "https://huggingface.co".into())
-        .trim_end_matches('/').to_string()
+/// Why the models did not come: a file of theirs, and what each hub asked for it said, in turn; the last is why.
+#[derive(Debug)]
+pub struct NotFetched {
+    /// the file and every hub's word, as kalino hear says it
+    whole: String,
+    /// the file and the last hub's word
+    last: String,
+    /// the last hub could not be reached either
+    unanswered: bool,
 }
 
-/// A name in the cache and the file it links to, gone; a name whose file is gone, alone.
-fn discard(path: &Path) {
-    let real = fs::canonicalize(path);
-    let _ = fs::remove_file(path);
-    let _ = real.map(fs::remove_file);
+impl NotFetched {
+    fn of(m: &Model, name: &str, tried: &[Missed]) -> NotFetched {
+        let said: Vec<String> = tried.iter().map(Missed::to_string).collect();
+        NotFetched { whole: m.about(name, said.join("; ")), last: m.about(name, said.last().cloned().unwrap_or_default()),
+                     unanswered: matches!(tried.last(), Some(Missed::Unanswered(_))) }
+    }
+
+    /// What the user is told (did_not_come): when the last hub could not be reached either, every hub that could
+    /// not; else why the last one failed (the mirror's 404 after Hugging Face did not answer is a 404).
+    pub fn told(&self) -> String {
+        did_not_come(if self.unanswered { &self.whole } else { &self.last })
+    }
+}
+
+impl std::fmt::Display for NotFetched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.whole)
+    }
+}
+
+/// Why a file did not come from a hub.
+#[derive(Debug)]
+enum Missed {
+    /// The hub was not reached, did not answer in time, or failed with a 5xx, before a byte of the file came from it:
+    /// another hub may give it.
+    Unanswered(String),
+    /// What came is not the file (its SHA-256 is another one), and is not kept.
+    Wrong(String),
+    /// Anything else (a 4xx, a full disk, a download cut short that tries no more).
+    Failed(String),
+}
+
+impl std::fmt::Display for Missed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Missed::Unanswered(e) | Missed::Wrong(e) | Missed::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Whether a hub's failure is that it did not answer: not reached (no name, no connection, no answer in time, the
+/// connection cut), or a 5xx.
+fn unanswered(why: &str) -> bool {
+    why.starts_with(UNREACHED) || why.starts_with("HTTP 5")
+}
+
+/// The host (and port) of an address, as the user is told of it: never the user and password before it.
+fn host(url: &str) -> String {
+    api::split(url).hostport().to_string()
+}
+
+/// An address as a message says it (api's Url::shown): its scheme, host and path, never a login or a query.
+fn shown(url: &str) -> String {
+    api::split(url).shown()
 }
 
 /// The hub at `url` did not answer, or went silent.
 fn unreached(url: &str, why: impl std::fmt::Display) -> String {
-    let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or(url);
-    format!("{UNREACHED} {host} ({why})")
+    format!("{UNREACHED} {} ({why})", host(url))
 }
 
-/// The blob name huggingface_hub gives the file at `url`: its ETag, the LFS one when the file is in LFS.
-fn tag_of(url: &str) -> Result<String, String> {
-    let head = api::exchange("HEAD", url, &[], STALLED).map_err(|e| unreached(url, e))?;
-    if !(200..400).contains(&head.status) {
-        return Err(format!("HTTP {} from {url}", head.status));
+/// The blob name huggingface_hub gives the file at `url`: its ETag, the LFS one when the file is in LFS. Within
+/// `within` seconds all told, when that is given: the request goes on in a thread of its own after that, its answer
+/// left unread.
+fn tag_of(url: &str, within: Option<f64>) -> Result<String, String> {
+    let Some(seconds) = within else { return tagged(url, STALLED) };
+    let (send, answer) = std::sync::mpsc::channel();
+    let asked = url.to_string();
+    std::thread::spawn(move || {
+        let _ = send.send(tagged(&asked, seconds));
+    });
+    answer.recv_timeout(Duration::from_secs_f64(seconds))
+        .unwrap_or_else(|_| Err(unreached(url, format!("no answer within {seconds} s"))))
+}
+
+/// tag_of, each request given `seconds`. A redirect with no ETag is followed: the mirror, asked from outside China,
+/// sends each request on to huggingface.co (Hugging Face's own redirect, to where the bytes are, carries the ETag).
+fn tagged(url: &str, seconds: f64) -> Result<String, String> {
+    let mut at = url.to_string();
+    for _ in 0..HOPS {
+        let head = api::exchange("HEAD", &at, &[], seconds).map_err(|e| unreached(&at, e))?;
+        if !(200..400).contains(&head.status) {
+            return Err(format!("HTTP {} from {}", head.status, shown(&at)));
+        }
+        let raw = head.headers.get("x-linked-etag").or_else(|| head.headers.get("etag")).unwrap_or("");
+        let to = head.headers.get("location").filter(|l| !l.is_empty());
+        if let Some(to) = to.filter(|_| raw.is_empty() && api::REDIRECTS.contains(&head.status)) {
+            at = api::join(&at, to);
+            continue;
+        }
+        let tag = raw.trim_start_matches("W/").trim_matches('"').to_string();
+        return if tag.is_empty() || tag.contains(['/', '\\']) { Err(format!("no ETag from {}", shown(&at))) } else { Ok(tag) };
     }
-    let raw = head.headers.get("x-linked-etag").or_else(|| head.headers.get("etag")).unwrap_or("");
-    let tag = raw.trim_start_matches("W/").trim_matches('"').to_string();
-    if tag.is_empty() || tag.contains(['/', '\\']) { Err(format!("no ETag from {url}")) } else { Ok(tag) }
+    Err(format!("more than {HOPS} redirects from {}", shown(url)))
 }
 
 /// The answer with the file at `url` from byte `from` on, from where its redirects lead, whatever the host: the hub
@@ -247,7 +443,7 @@ fn from_byte(url: &str, from: u64) -> Result<Answer, String> {
             _ => return Ok(answer),
         }
     }
-    Err(format!("more than {HOPS} redirects from {url}"))
+    Err(format!("more than {HOPS} redirects from {}", shown(url)))
 }
 
 /// What a file that is partly here holds: its size and the hash so far.
@@ -267,7 +463,7 @@ fn rest(url: &str, part: &Path, mut done: u64, h: &mut Sha256, tell: &dyn Fn(u64
             return Ok(());                       // nothing after `done`: it was all here
         }
         if status != 200 && status != 206 {
-            return Err(format!("HTTP {status} from {url}"));
+            return Err(format!("HTTP {status} from {}", shown(url)));
         }
         if status == 200 {
             (done, *h) = (0, Sha256::new());
@@ -300,24 +496,35 @@ fn rest(url: &str, part: &Path, mut done: u64, h: &mut Sha256, tell: &dyn Fn(u64
 
 /// Fetch one file from `endpoint` into the cache `hub`: the blob under its ETag, the snapshot's name a link to it (the
 /// blob itself where links cannot be made), checked against its SHA-256 as it comes, the check kept in `record`. A
-/// blob here already is taken when it is what it should be (another revision's), and fetched anew when it is not.
+/// blob here already is taken when it is what it should be (another revision's), and fetched anew when it is not, the
+/// new one put in its place once checked; one that cannot be read is left as it is, and said.
+/// `within`, for a hub with another behind it: the seconds its first answer is waited for, and a hub that does not
+/// answer before a byte came is not asked again (the other is, at once).
 #[allow(clippy::too_many_arguments)]
 fn download(endpoint: &str, hub: &Path, record: &Path, repo: &str, revision: &str, name: &str, total: u64, sha: &str,
-            wait: Duration, progress: Progress) -> Result<(), String> {
+            within: Option<f64>, wait: Duration, progress: Progress) -> Result<(), Missed> {
     let url = format!("{endpoint}/{repo}/resolve/{revision}/{name}");
     let folder = hub.join(format!("models--{}", repo.replace('/', "--")));
     let (mut tries, mut most, mut tag, mut part) = (0, AT_FIRST, None, PathBuf::new());
     let (mut done, mut h, mut fresh, mut had) = (0, Sha256::new(), true, 0);
+    let mut came = false;                        // whether bytes of it came from this hub
+    let mut unread = None;                       // a blob here that could not be read
     let blob = loop {
         let mut before = done;
-        let went = tag.clone().map_or_else(|| tag_of(&url), Ok).and_then(|t| {
+        let mut here = false;                    // the blob here is what it should be: nothing came
+        let went = tag.clone().map_or_else(|| tag_of(&url, within), Ok).and_then(|t| {
             let blob = folder.join("blobs").join(&t);
             tag = Some(t);
-            if blob.is_file() {
-                if check(&blob, sha, record).is_ok() {
+            match check(&blob, sha, record) {
+                Ok(()) => {
+                    here = true;
                     return Ok(blob);
                 }
-                let _ = fs::remove_file(&blob);
+                Err(Unchecked::Unread(why)) => {
+                    unread = Some(why.clone());
+                    return Err(why);
+                }
+                Err(Unchecked::Missing(_) | Unchecked::Other(_)) => {}    // renamed over once one is checked
             }
             if part.as_os_str().is_empty() {     // what an earlier start left of it is kept
                 fs::create_dir_all(blob.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -330,31 +537,40 @@ fn download(endpoint: &str, hub: &Path, record: &Path, repo: &str, revision: &st
             done = now;
             went.map(|()| blob)
         });
+        if let Some(why) = unread.take() {
+            return Err(Missed::Failed(why));
+        }
         match went {
-            Ok(blob) if blob.is_file() => break blob,
+            Ok(blob) if here => break blob,
             Ok(blob) => {
                 let got: String = std::mem::take(&mut h).finalize().iter().map(|b| format!("{b:02x}")).collect();
                 if got == sha {
-                    fs::rename(&part, &blob).map_err(|e| e.to_string())?;
+                    fs::rename(&part, &blob).map_err(|e| Missed::Failed(e.to_string()))?;
                     break blob;
                 }
                 let _ = fs::remove_file(&part);
                 if fresh {
-                    return Err(format!("SHA-256 {}, expected {}", &got[..12], &sha[..sha.len().min(12)]));
+                    return Err(Missed::Wrong(format!("SHA-256 {}, expected {}", &got[..12], &sha[..sha.len().min(12)])));
                 }
                 (done, fresh, had) = (0, true, 0);       // what was left of it was no good: once more, from the start
             }
             Err(e) => {
+                came |= done > before;
                 (tries, most) = if done > before { (1, TRIES) } else { (tries + 1, most) };
+                let silent = !came && unanswered(&e);
+                if silent && within.is_some() {
+                    return Err(Missed::Unanswered(e));
+                }
                 if tries >= most || e.starts_with("HTTP 4") {
-                    return Err(e);
+                    return Err(if silent { Missed::Unanswered(e) } else { Missed::Failed(e) });
                 }
                 std::thread::sleep(wait * (1 << (tries - 1)));
             }
         }
     };
     let snapshot = folder.join("snapshots").join(revision).join(name);
-    fs::create_dir_all(snapshot.parent().unwrap()).map_err(|e| e.to_string())?;
+    let failed = |e: std::io::Error| Missed::Failed(e.to_string());
+    fs::create_dir_all(snapshot.parent().unwrap()).map_err(failed)?;
     let _ = fs::remove_file(&snapshot);          // a name left from before, whose file is gone, gives way
     let up = "../".repeat(name.matches('/').count() + 2);
     let to = format!("{up}blobs/{}", blob.file_name().unwrap_or_default().to_string_lossy());
@@ -365,26 +581,31 @@ fn download(endpoint: &str, hub: &Path, record: &Path, repo: &str, revision: &st
         { std::os::windows::fs::symlink_file(to.replace('/', "\\"), &snapshot) }
     };
     if linked.is_err() {
-        fs::rename(&blob, &snapshot).map_err(|e| e.to_string())?;   // huggingface_hub does so without links
+        fs::rename(&blob, &snapshot).map_err(failed)?;     // huggingface_hub does so without links
     }
-    check(&snapshot, sha, record)
+    check(&snapshot, sha, record).map_err(|e| Missed::Failed(e.to_string()))
 }
 
 // ------------------------------------------------------------------------------------------ the ears loaded
 
 /// The models the ears are made of, fetched first when they are not here yet or not what they should be (how far
-/// that is in `coming`), then loaded: the recognizer with `threads` CPU threads.
+/// that is in `coming`; once they are `wanted`), then loaded: the recognizer with `threads` CPU threads. Not wanted,
+/// what is loaded so far goes.
 #[cfg(not(feature = "stand-in-ears"))]
-pub fn load(threads: usize, coming: &Coming) -> Result<Arc<Ears>, String> {
+pub fn load(threads: usize, coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears>, String> {
     use kalino_voice::asr::{Qwen3Asr, Spoken};
     use kalino_voice::endpoint::Judge;
     use kalino_voice::gateway::{Recognizer, Take};
     use kalino_voice::listen::{Listener, LocalJudge};
     use kalino_voice::models::model;
-    let wanted: Vec<Model> = ["recognizer", "silero", "smart_turn"].iter().map(|k| model(k)).collect();
-    get(&wanted, coming)?;
+    let still = || if wanted.refused() { Err(NOT_WANTED.to_string()) } else { Ok(()) };
+    let models: Vec<Model> = ["recognizer", "silero", "smart_turn"].iter().map(|k| model(k)).collect();
+    get(&models, coming, wanted)?;
+    still()?;
     let listener = Arc::new(Listener::load().map_err(|why| did_not_start(&why))?);
+    still()?;
     let model = Arc::new(Qwen3Asr::load(threads).map_err(|why| did_not_start(&why))?);
+    still()?;
     let recognizer: Recognizer = Box::new(move |context, language| {
         Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
     });
@@ -393,12 +614,15 @@ pub fn load(threads: usize, coming: &Coming) -> Result<Arc<Ears>, String> {
 }
 
 /// The stand-ins take as long to load as KALINO_TEST_EARS_LOAD says (seconds; none when not set), as real ears take a
-/// while: a test of the start sees what it shows meanwhile.
+/// while: a test of the start sees what it shows meanwhile. Not wanted, they stop loading.
 #[cfg(feature = "stand-in-ears")]
-pub fn load(_threads: usize, _coming: &Coming) -> Result<Arc<Ears>, String> {
+pub fn load(_threads: usize, _coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears>, String> {
     let taking = std::env::var("KALINO_TEST_EARS_LOAD").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-    std::thread::sleep(std::time::Duration::from_secs_f64(taking.clamp(0.0, 60.0)));
-    Ok(stand_in::ears())
+    let until = Instant::now() + Duration::from_secs_f64(taking.clamp(0.0, 60.0));
+    while Instant::now() < until && !wanted.refused() {
+        std::thread::sleep(Duration::from_millis(10).min(until.saturating_duration_since(Instant::now())));
+    }
+    if wanted.refused() { Err(NOT_WANTED.into()) } else { Ok(stand_in::ears()) }
 }
 
 /// kalino hear: speech recognition served on this CPU for kalino live --qvoice, in the foreground until it is stopped,
@@ -431,7 +655,7 @@ pub fn hear(host: &str, port: &str, threads: &str) -> i32 {
 fn served(host: &str, port: u16, threads: usize) -> Result<(), String> {
     fetch(&kalino_voice::hear::models(false), &|name, came| {
         eprintln!("Downloading {name}: {:.0} of {:.0} MB", came.done as f64 / 1e6, came.total as f64 / 1e6);
-    })?;
+    }, &|line| eprintln!("{line}"))?;
     kalino_voice::hear::serve(host, port, threads, false)
 }
 

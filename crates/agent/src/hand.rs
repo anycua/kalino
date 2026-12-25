@@ -202,7 +202,7 @@ impl Ear {
     }
 }
 
-/// The core's states: the id /show sends with each status line (kalino/base/protocol.py, Overlay).
+/// The core's states: the id /show sends with each status line (crates/base/src/protocol.rs, Overlay).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CoreState {
     Listening, Acting, Choosing, Done, Paused, Halted, Resumed, Stopped, Stuck, Offline, Online,

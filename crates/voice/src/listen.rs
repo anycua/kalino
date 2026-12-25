@@ -1,4 +1,4 @@
-//! The open microphone's listener on this machine, open models only (kalino/voice/listen.py): Silero VAD 6.3 (MIT)
+//! The open microphone's listener on this machine, open models only: Silero VAD 6.3 (MIT)
 //! hears whether someone is speaking, Smart Turn v3.2 (BSD-2-Clause) whether they have finished their turn. Silero
 //! takes 512 samples at a time (32 ms) and keeps its state between them, so each utterance gets a fresh stream; a 160
 //! ms window counts as speech by its loudest chunk. Smart Turn hears the last 8 s up to now (zeros in front when

@@ -1,4 +1,4 @@
-//! A byte-level BPE tokenizer built as the core builds Qwen's (kalino/voice/recognizer.py): the vocabulary and merges
+//! A byte-level BPE tokenizer for Qwen's model: the vocabulary and merges
 //! of the model's tokenizer folder, a split pattern before the byte-level step, and text read back without the bytes
 //! of a character that the ids so far cut in two.
 //!

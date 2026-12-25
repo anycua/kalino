@@ -1,8 +1,8 @@
 //! The controls of the window at a point, through UI Automation. It is asked on a thread of its own, each call with a
 //! limit: an app that has stopped answering holds up no click, which then goes by the model's words alone.
 
-use super::screen::scale;
-use crate::controls::{near, near_json, path, path_json, role, Area, Control, Tree};
+use super::screen::{logical, scale};
+use crate::controls::{in_whole, most, near, near_json, path, path_json, role, Area, Control, Reading, Tree, MOST};
 use crate::wire::monotonic;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -16,7 +16,7 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GetWindowRect, WindowFromPoint, GA_ROOT};
 
 const CALL_MS: u32 = 250;                                   // what an app is given to answer one call
-const READ: Duration = Duration::from_millis(400);          // and what reading round a point may take in all
+const READ: Duration = Duration::from_millis(400);          // and what reading the controls at a point may take in all
 const WAIT: Duration = Duration::from_millis(700);          // a click waits no longer than this for either
 const START: Duration = Duration::from_secs(5);
 const LONGEST: usize = 200;                                 // characters of a name
@@ -84,10 +84,11 @@ impl Uia {
     }
 }
 
-/// The tree with the window at the point in front.
+/// The tree with the windows read in front: the one at the point, or one read whole with its app's open menus and
+/// popups.
 struct Window<'a> {
     uia: &'a Uia,
-    top: HWND,
+    tops: Vec<HWND>,
     scale: f64,
 }
 
@@ -131,28 +132,47 @@ impl Tree for Window<'_> {
 
     fn clear(&self, area: &Area) -> bool {
         let to = |v: f64| (v * self.scale).round() as i32;
-        window_at(to(area.x + area.w / 2.0), to(area.y + area.h / 2.0)) == self.top
+        self.tops.contains(&window_at(to(area.x + area.w / 2.0), to(area.y + area.h / 2.0)))
     }
 }
 
-/// A point in logical units and, for what is near it, how far that reaches.
-type Asked = (i32, i32, Option<i32>);
+/// A point in logical units and, for what is near it (GET /near), how far that reaches, for how long it may be read
+/// (controls::budget_of; without a budget as 0.2.0 read it, controls::MOST in READ) and, for a reach that covers the
+/// screen, the windows read whole (their handles: the focused window, then its app's open menus and popups).
+type Asked = (i32, i32, Option<(i32, Option<Duration>, Option<Vec<isize>>)>);
 
-/// The answer to one question; empty when nothing is read there.
+/// The answer to one question; empty when nothing is read there. What is near a point is read for no longer than its
+/// budget, over controls::most of them at most, and what was read by then is given (PARTIAL where some were left);
+/// without a budget only all of it, as in 0.2.0.
 fn answer(uia: &Uia, (x, y, reach): Asked) -> Value {
     let (t0, s) = (monotonic(), scale());
-    let until = Instant::now() + READ;
+    let budget = reach.as_ref().and_then(|(_, budget, _)| *budget);
+    let until = Instant::now() + budget.unwrap_or(READ);
     let (px, py) = ((x as f64 * s).round() as i32, (y as f64 * s).round() as i32);
-    let tree = Window { uia, top: window_at(px, py), scale: s };
-    let at = unsafe { uia.it.ElementFromPointBuildCache(POINT { x: px, y: py }, &uia.wanted) }.ok();
     let ms = || (monotonic() - t0) * 1000.0;
+    let pointed = || unsafe { uia.it.ElementFromPointBuildCache(POINT { x: px, y: py }, &uia.wanted) }.ok();
+    let (w, h) = logical();
+    let how = |reach: i32| Reading { reach: reach as f64, until, most: budget.map_or(MOST, most),
+                                     screen: Area { x: 0.0, y: 0.0, w, h } };
+    let said = |(found, all): (Vec<Control>, bool)| match (all, budget) {
+        (false, None) => near_json(&[], ms(), false),
+        _ => near_json(&found, ms(), !all),
+    };
     match reach {
-        Some(reach) => {
-            let found = at.and_then(|at| near(&tree, at, (x as f64, y as f64), reach as f64, until)).unwrap_or_default();
-            near_json(&found, ms())
+        Some((reach, _, Some(whole))) => {
+            let tops: Vec<HWND> = whole.into_iter().map(|h| HWND(h as *mut core::ffi::c_void)).collect();
+            let read: Vec<IUIAutomationElement> = tops.iter()
+                .filter_map(|&top| unsafe { uia.it.ElementFromHandleBuildCache(top, &uia.wanted) }.ok()).collect();
+            let tree = Window { uia, tops, scale: s };
+            said(in_whole(&tree, read, &how(reach)))
+        }
+        Some((reach, _, None)) => {
+            let tree = Window { uia, tops: vec![window_at(px, py)], scale: s };
+            said(pointed().map_or((Vec::new(), true), |at| near(&tree, at, (x as f64, y as f64), &how(reach))))
         }
         None => {
-            let found = at.map_or(Vec::new(), |at| path(&tree, at, (x as f64, y as f64), until));
+            let tree = Window { uia, tops: vec![window_at(px, py)], scale: s };
+            let found = pointed().map_or(Vec::new(), |at| path(&tree, at, (x as f64, y as f64), until));
             path_json(&found, ms())
         }
     }
@@ -190,13 +210,17 @@ impl Controls {
     }
 
     fn ask(&self, what: Asked) -> Value {
-        let none = if what.2.is_some() { near_json(&[], 0.0) } else { path_json(&[], 0.0) };
+        let none = if what.2.is_some() { near_json(&[], 0.0, false) } else { path_json(&[], 0.0) };
         if self.busy.swap(true, Ordering::Acquire) {
             return none;                    // still with an app that does not answer
         }
+        let wait = match &what.2 {
+            Some((_, Some(budget), _)) => *budget + (WAIT - READ),
+            _ => WAIT,
+        };
         let (to, said) = sync_channel(1);
         let _ = self.asks.lock().unwrap().send((what, to));
-        said.recv_timeout(WAIT).unwrap_or(none)
+        said.recv_timeout(wait).unwrap_or(none)
     }
 
     /// The window in front, asked for its controls as it comes there, its answer not waited for: a browser makes them
@@ -221,8 +245,10 @@ impl Controls {
         self.ask((x, y, None))
     }
 
-    /// GET /near's answer: what bears a name within `reach` of a point.
-    pub fn near(&self, x: i32, y: i32, reach: i32) -> Value {
-        self.ask((x, y, Some(reach)))
+    /// GET /near's answer: what bears a name within `reach` of a point, read for no longer than `budget` (without one,
+    /// as 0.2.0 read it); with `whole`, all that bears a name in those windows (handles: the focused window, then its
+    /// app's open menus and popups).
+    pub fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>, whole: Option<Vec<isize>>) -> Value {
+        self.ask((x, y, Some((reach, budget, whole))))
     }
 }

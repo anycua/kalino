@@ -1,4 +1,4 @@
-//! An open microphone cut into turns, by the core's rule (kalino/voice/turns.py): an endpointer waits for speech, a
+//! An open microphone cut into turns: an endpointer waits for speech, a
 //! fresh one every FORGET seconds of silence; from the first window of speech a turn is under way, and the recognizer
 //! hears it from PREROLL seconds before that; it is over when the endpointer says the user has finished, or after
 //! LONGEST seconds. A lull in it is told as soon as it is one, well before the turn can be over: the words so far may be

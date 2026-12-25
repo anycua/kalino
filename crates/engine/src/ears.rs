@@ -44,8 +44,10 @@ const POLL: Duration = Duration::from_millis(5);     // how long a look at the g
 /// as they are recorded; with `played` two channels, left the microphone, right what the computer plays meanwhile,
 /// for the ears to take the one out of the other. The agent's stream has no end of its own while the run goes on:
 /// ending or breaking off, it failed, and the last item says so, as the runtime's microphone (Shared::microphone,
-/// which a session puts it through to watch it for silence, as Python's does) would. Errors are written as Python
-/// raises them: their kind, their words.
+/// which a session puts it through to watch it for silence, as Python's does) would. It is open once its first piece
+/// came, which is the first it gives: one that ends or fails before (no microphone to record from, a recorder that
+/// ends at once, one the system does not let it use) is an error here, before the user is told they may speak. Errors
+/// are written as Python raises them: their kind, their words.
 pub fn agent_mic(agent: &str, token: &str, played: bool) -> Result<Box<dyn Iterator<Item = Result<Vec<u8>, String>> + Send>, String> {
     let base = agent.trim_end_matches('/');
     let url = format!("{base}/mic{}", if played { "?played=1" } else { "" });
@@ -59,7 +61,7 @@ pub fn agent_mic(agent: &str, token: &str, played: bool) -> Result<Box<dyn Itera
     })?;
     let size = (CHUNK * RATE as f64) as usize * 2 * if played { 2 } else { 1 };
     let mut over = false;
-    Ok(Box::new(std::iter::from_fn(move || {
+    let mut pieces = std::iter::from_fn(move || {
         if over {
             return None;
         }
@@ -81,7 +83,12 @@ pub fn agent_mic(agent: &str, token: &str, played: bool) -> Result<Box<dyn Itera
         }
         piece.truncate(got);
         Some(Ok(piece))
-    })))
+    });
+    match pieces.next() {
+        Some(Ok(first)) => Ok(Box::new(std::iter::once(Ok(first)).chain(pieces))),
+        Some(Err(e)) => Err(e),
+        None => Err(stream_ended()),
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ recordings

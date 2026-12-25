@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "kalino"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "crossterm",
@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-agent-core"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-base"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fancy-regex",
  "image-webp",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "kalino-agent-core",
  "kalino-base",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "getrandom 0.4.4",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-judge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fancy-regex",
  "kalino-base",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-models"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-planner"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "fancy-regex",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-voice"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "ort",
  "rustfft",
@@ -752,6 +752,7 @@ dependencies = [
  "sonora-aec3",
  "tungstenite",
  "unicode_categories",
+ "xz4rust",
 ]
 
 [[package]]
@@ -2101,6 +2102,12 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
 ]
+
+[[package]]
+name = "xz4rust"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"
 
 [[package]]
 name = "yasna"

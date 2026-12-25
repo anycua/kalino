@@ -1,6 +1,5 @@
 [package]
 name = "kalino-agent"
-version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "The Windows hands and eyes of the Kalino core: a small HTTP server on the loopback address"

@@ -50,9 +50,13 @@ public final class MacDesktop: Desktop {
         let hold = Keys.combo(a.string("hold") ?? "").modifiers
         switch a.kind {
         case "click":
+            windowsReader.bringForward(at: at ?? Input.pointer())     // a window behind: forward first, else lost
             input.click(at: at ?? Input.pointer(), button: a.string("button") ?? "left", count: a.int("count") ?? 1,
                         hold: hold)
         case "mouse_down", "mouse_up":
+            if a.kind == "mouse_down" {
+                windowsReader.bringForward(at: at ?? Input.pointer())
+            }
             input.press(at: at ?? Input.pointer(), down: a.kind == "mouse_down")
         case "move":
             input.move(to: at ?? Input.pointer())
@@ -60,8 +64,8 @@ public final class MacDesktop: Desktop {
             input.drag(to: at ?? Input.pointer())
         case "keys":
             let combo = a.string("combo") ?? ""
-            if let title = UserShortcuts.taken(combo) {
-                throw AgentError.unable("not pressed: on this Mac \(combo) is set to “\(title)”")
+            if UserShortcuts.taken(combo) {
+                throw AgentError.unable("not pressed: on this Mac \(combo) is one of the user's own shortcuts")
             }
             try input.combo(combo)
         case "key_down", "key_up":
@@ -109,8 +113,8 @@ public final class MacDesktop: Desktop {
         windowsReader.controls(x: x, y: y)
     }
 
-    public func near(x: Double, y: Double, reach: Double) -> [[String: Any]] {
-        windowsReader.near(x: x, y: y, reach: reach)
+    public func near(_ ask: NearAsk) -> Nearby {
+        windowsReader.near(ask)
     }
 
     public func screen() -> (width: Double, height: Double, scale: Double) {
@@ -129,7 +133,12 @@ public final class MacDesktop: Desktop {
         return ["platform": "macOS", "apps": true, "permissions": p, "missing": missing, "missing_names": Permissions.names(missing),
                 "capturing": capture.running,
                 "capture_error": capture.failure ?? "", "keys_watched": watch?.keys ?? false, "input": "cgevent",
-                "mic": true, "dock": Self.dock()]
+                "mic": true, "dock": Self.dock(), "shortcuts": UserShortcuts.told()]
+    }
+
+    /// The user's own shortcuts as health tells them (kalino-agent --shortcuts).
+    public static func shortcutsTold() -> [[String: Any]] {
+        UserShortcuts.told()
     }
 
     /// Apps every Mac has that people name to find or open their files, wherever the Dock keeps them: Finder (always
@@ -258,11 +267,13 @@ public final class MacDesktop: Desktop {
                 bar.stirred()
             }
         }
-        let missing = Permissions.missing(Permissions.state())
-        if !missing.isEmpty {
-            print("missing permissions: \(missing.joined(separator: ", ")) (kalino-agent --check names them)")
+        // the system asks the user (once for each); not for the microphone in a typed session (Needed)
+        let asked = Needed.asked(missing: Permissions.missing(Permissions.state()),
+                                 heard: Needed.heard(ProcessInfo.processInfo.environment))
+        if !asked.isEmpty {
+            print("missing permissions: \(asked.joined(separator: ", ")) (kalino-agent --check names them)")
             fflush(stdout)
-            Permissions.request()                          // the system asks the user (once for each)
+            Permissions.request(asked)
         }
         app.run()
         exit(0)

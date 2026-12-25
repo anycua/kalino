@@ -1,7 +1,7 @@
-//! Whisper's log-mel features, as the recognizer and Smart Turn read them (kalino/voice/listen.py's mel_filters and
-//! mel_frames): a frame is a 25 ms periodic Hann window every 10 ms, centred, the audio reflected at both ends; its
-//! power spectrum through triangular filters on Slaney's mel scale with Slaney's area normalization, 0 to 8 kHz; the
-//! log10 of that, floored at 1e-10, before any floor or scaling of Whisper's own.
+//! Whisper's log-mel features, as the recognizer and Smart Turn read them: a frame is a 25 ms periodic Hann window
+//! every 10 ms, centred, the audio reflected at both ends; its power spectrum through triangular filters on Slaney's
+//! mel scale with Slaney's area normalization, 0 to 8 kHz; the log10 of that, floored at 1e-10, before any floor or
+//! scaling of Whisper's own.
 
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::sync::Arc;

@@ -9,6 +9,7 @@ use kalino_base::protocol::{Action, Element, Observation, Show};
 use serde_json::Value;
 use std::fmt;
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// What a desktop notes of each action or look for the run's record (Desktop::waits, rests): an object a step for as
 /// long as the session lasts, each held as its JSON text. Read back, the objects are the ones noted. A session of
@@ -105,6 +106,12 @@ pub trait Desktop: Send + Sync {
     /// The focused window's id, "" when none has the focus.
     fn focused_id(&self) -> Result<String, Trouble>;
 
+    /// The focused window's id and the app it is of, "" for an app the desktop does not say: what came up after a
+    /// shortcut or Enter is the batch's only where it is of the app the keys went to (live's held_from).
+    fn focused(&self) -> Result<(String, String), Trouble> {
+        Ok((self.focused_id()?, String::new()))
+    }
+
     /// Runs one action and, with `rest`, waits for the screen to come to rest.
     fn execute(&self, a: &Action, rest: bool) -> Result<Outcome, Trouble>;
 
@@ -130,6 +137,13 @@ pub trait Desktop: Send + Sync {
     /// What says something within `reach` points of a point of the screen, with its frame.
     fn near(&self, _x: f64, _y: f64, _reach: f64) -> Result<Vec<Element>, Trouble> {
         Ok(Vec::new())
+    }
+
+    /// What near() reads, read for no longer than `budget` where the desktop can be held to one, and whether the
+    /// reading ended before all of the reach was read (protocol's NEAR_PARTIAL). One that knows no budget reads as
+    /// near() does.
+    fn near_within(&self, x: f64, y: f64, reach: f64, _budget: Duration) -> Result<(Vec<Element>, bool), Trouble> {
+        Ok((self.near(x, y, reach)?, false))
     }
 
     /// How many times the user's hand moved while the desktop was not acting, and how many of those took over;

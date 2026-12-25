@@ -22,14 +22,15 @@
 
 use crate::drive::{done, failed, unbase64, Desktop, Notes, Outcome, Trouble};
 use crate::link::{exactly, object, Ender, Fault, Link};
+use kalino_agent_core::action::{notches, SCROLLED};
 use kalino_agent_core::agent::SQUARES;
 use kalino_agent_core::frame::{rgb_sum, Frame};
 use kalino_agent_core::wire::{self, Json};
 use kalino_base::frames::{jpeg_bytes, png_bytes, Canvas};
 use kalino_base::lexicon::caption;
 use kalino_base::places::AGENT_PORT;
-use kalino_base::protocol::{element_path, esc_counts, hand_counts, Action, Element, Num, Observation, Overlay, Rect,
-                            Screen, Show, Window};
+use kalino_base::protocol::{element_path, esc_counts, hand_counts, scrolled, step_parts, Action, Element, Num,
+                            Observation, Overlay, Rect, Screen, Show, Window, NEAR_BUDGET, NEAR_PARTIAL, PRESSES};
 use kalino_base::{lang, py};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -193,6 +194,20 @@ impl Inner {
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Json, Trouble> {
         Ok(self.exchange(method, path, body)?.0)
+    }
+
+    /// GET /near's answer at `path` (its query made): what says something near the point, each with its frame, and
+    /// whether the agent read it in part (NEAR_PARTIAL); its ms kept with the lookups.
+    fn near(&self, path: &str) -> Result<(Vec<Element>, bool), Trouble> {
+        let d = self.call("GET", path, None)?;
+        self.lookups.lock().unwrap().push(d.get("ms").cloned().unwrap_or(Value::Null));
+        let near = d.get("near").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let found = near.iter().map(|e| {
+            let mut e = e.as_object().cloned().unwrap_or_default();
+            e.insert("ref".into(), json!(""));
+            element(&Value::Object(e))
+        }).collect::<Result<Vec<Element>, Trouble>>()?;
+        Ok((found, d.get(NEAR_PARTIAL).map_or(false, py::truthy)))
     }
 
     fn closed(&self) -> bool {
@@ -501,8 +516,14 @@ impl Inner {
     }
 }
 
+/// An action as the agent takes it: what to do, and for a step whose keys reach whatever window is in front (PRESSES)
+/// the window they are for, which the agent has in front before it presses them (or runs nothing: window_changed).
 fn wired(a: &Action) -> Value {
-    json!({"kind": a.kind, "target": a.target, "args": a.args})
+    let mut wire = json!({"kind": a.kind, "target": a.target, "args": a.args});
+    if PRESSES.contains(&a.kind.as_str()) && !a.window.is_empty() {
+        wire["window"] = json!(a.window);
+    }
+    wire
 }
 
 fn ok(d: &Json) -> bool {
@@ -511,6 +532,18 @@ fn ok(d: &Json) -> bool {
 
 fn error(d: &Json) -> String {
     d.get("error").map_or(String::new(), py::str_of)
+}
+
+/// How an action the agent ran went: done, saying how far a scroll it cut short went (SCROLLED); or failed, and why.
+fn outcome(a: &Action, d: &Json) -> Outcome {
+    if !ok(d) {
+        return failed(&error(d));
+    }
+    let Some(went) = wire::number(d.get(SCROLLED)).map(|n| n as i64) else { return done() };
+    let asked = step_parts(&a.kind, &a.args).into_iter().filter(|(kind, _)| kind == "scroll")
+        .filter_map(|(_, args)| wire::number(args.get("amount")).map(|n| n as i64))
+        .filter(|n| notches(*n) != *n).last();
+    ("done".into(), scrolled(went, asked.unwrap_or(went)))
 }
 
 impl AgentDesktop {
@@ -604,7 +637,12 @@ impl Desktop for AgentDesktop {
     }
 
     fn focused_id(&self) -> Result<String, Trouble> {
-        Ok(self.inner.call("GET", "/focus", None)?.get("window").map_or(String::new(), py::str_of))
+        Ok(self.focused()?.0)
+    }
+
+    fn focused(&self) -> Result<(String, String), Trouble> {
+        let d = self.inner.call("GET", "/focus", None)?;
+        Ok((d.get("window").map_or(String::new(), py::str_of), d.get("app").and_then(Value::as_str).unwrap_or("").into()))
     }
 
     fn execute(&self, a: &Action, rest: bool) -> Result<Outcome, Trouble> {
@@ -616,7 +654,7 @@ impl Desktop for AgentDesktop {
             body.extend(i.shown(a));
             i.run(body)?
         };
-        Ok(if ok(&d) { done() } else { failed(&error(&d)) })
+        Ok(outcome(a, &d))
     }
 
     fn serves(&self, name: &str) -> bool {
@@ -632,6 +670,7 @@ impl Desktop for AgentDesktop {
             return Ok((self.execute(a, true)?, None));
         }
         let i = &self.inner;
+        let went;
         {
             let _one = i.pictures.lock().unwrap_or_else(|e| e.into_inner());
             let mut body = json!({"action": wired(a), "look": true}).as_object().cloned().unwrap_or_default();
@@ -644,10 +683,11 @@ impl Desktop for AgentDesktop {
             let look = d.get("look").and_then(Value::as_object).cloned().unwrap_or_default();
             match i.reading(obs_id, t, &look, &strip) {
                 Err(Trouble::Picture(_)) => i.canvas().frame = 0,     // the look's squares no longer fit: the screen now
-                read => return Ok((done(), Some(read?))),
+                read => return Ok((outcome(a, &d), Some(read?))),
             }
+            went = outcome(a, &d);
         }
-        Ok((done(), Some(self.observe(obs_id, t)?)))
+        Ok((went, Some(self.observe(obs_id, t)?)))
     }
 
     fn settled(&self) -> Result<bool, Trouble> {
@@ -667,17 +707,18 @@ impl Desktop for AgentDesktop {
     }
 
     /// What says something (a text, a title, a description) within `reach` points of a point of the screen, with its
-    /// frame, as the agent reads it from Accessibility; none when it may not.
+    /// frame, as the agent reads it from Accessibility; none when it may not, nor where it read in part (NEAR_PARTIAL):
+    /// with one of two buttons of a name missing, the other would look like the one meant (judge's aim).
     fn near(&self, x: f64, y: f64, reach: f64) -> Result<Vec<Element>, Trouble> {
-        let path = format!("/near?x={}&y={}&reach={}", x as i64, y as i64, reach as i64);
-        let d = self.inner.call("GET", &path, None)?;
-        self.inner.lookups.lock().unwrap().push(d.get("ms").cloned().unwrap_or(Value::Null));
-        let near = d.get("near").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        near.iter().map(|e| {
-            let mut e = e.as_object().cloned().unwrap_or_default();
-            e.insert("ref".into(), json!(""));
-            element(&Value::Object(e))
-        }).collect()
+        let (found, partial) = self.inner.near(&format!("/near?x={}&y={}&reach={}", x as i64, y as i64, reach as i64))?;
+        Ok(if partial { Vec::new() } else { found })
+    }
+
+    /// near() read for no longer than `budget` (NEAR_BUDGET), and whether the agent says it read in part (NEAR_PARTIAL);
+    /// an agent that knows no budget reads all within reach, or nothing.
+    fn near_within(&self, x: f64, y: f64, reach: f64, budget: Duration) -> Result<(Vec<Element>, bool), Trouble> {
+        self.inner.near(&format!("/near?x={}&y={}&reach={}&{NEAR_BUDGET}={}", x as i64, y as i64, reach as i64,
+                                 budget.as_millis()))
     }
 
     /// How many times the user has moved the pointer, clicked, scrolled or typed while the agent was not acting, and

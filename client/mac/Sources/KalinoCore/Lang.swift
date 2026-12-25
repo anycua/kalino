@@ -1,7 +1,7 @@
 import Foundation
 
 /// The user's language and the agent's own lines in it. The code is written in English; every line in another
-/// language is in the core's languages file (kalino/base/languages.json), under that language and keyed by its
+/// language is in the core's languages file (crates/languages.json), under that language and keyed by its
 /// English, and the core names the file in KALINO_TEXTS when it starts the agent (without one the agent speaks English). The language is
 /// KALINO_LANG (the core's, which it starts the agent with) when the file has it, else English. The core's lines (its
 /// status, the conversation, the models in the menu) come already in the user's language; only the agent's own are put

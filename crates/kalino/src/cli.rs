@@ -1,9 +1,9 @@
 //! Command line: `kalino` (start) listens and acts on this computer; `kalino login` and `kalino logout` pick the model
 //! and forget it; `kalino live` does a task on a real screen with a real model, with every switch there is. This
 //! parses and hands on: what a session is set to when a switch is left out is told by session's Options and start's
-//! Asked. The same commands, switches, help and errors as Python's kalino/cli.py, word for word.
+//! Asked.
 
-use crate::args::{Exit, Kind, Namespace, Nargs, Parser, Refused, Value, FLOAT, INT};
+use crate::args::{Exit, Kind, Namespace, Nargs, Parser, Refused, Value, FLOAT, INT, SUPPRESS};
 use kalino_judge::safety::ACT_KINDS;
 use kalino_models::chatgpt;
 use kalino_models::spend::cap_of;
@@ -54,6 +54,13 @@ pub fn everywhere() -> Parser {
     p
 }
 
+/// kalino live's switches that Python's kalino never had: how a reply's steps go (its fields are not among
+/// Options::fields, which are Python's).
+pub const OWN: [&str; 3] = ["--stream-acts", "--blind", "--act-most"];
+
+/// kalino start's own, which turn off what OWN's first two turn on: kalino start has them on (start_session).
+pub const START_OFF: [&str; 2] = ["--no-stream-acts", "--no-blind"];
+
 pub fn build_parser() -> Parser {
     build_parser_for(&places::data())
 }
@@ -94,6 +101,13 @@ pub fn build_parser_for(data: &Path) -> Parser {
         .help(&format!("do these without asking first: all, or some of {kinds} (comma-separated)"));
     so.arg(&["--check-done"]).kind(INT).help("as kalino live --check-done");
     so.arg(&["--think-cap"]).kind(INT).help("as kalino live --think-cap");
+    for switch in OWN {                           // as kalino live's, named nowhere in the help either
+        let arg = so.arg(&[switch]);
+        if switch == "--act-most" { arg.kind(INT) } else { arg.store_true() }.help(SUPPRESS);
+    }
+    for switch in START_OFF {
+        so.arg(&[switch]).store_true().help(SUPPRESS);
+    }
     so.arg(&["--threads"]).kind(INT).help("CPU threads for speech recognition");
     so.arg(&["--port"]).kind(INT).help("the agent's port (a free one by default)");
     so.arg(&["--timeout"]).kind(FLOAT).help("the most seconds to run");
@@ -176,6 +190,16 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
         .help("before the model's word that the task is done goes to the user, a second look at the screen against \
                the user's words; when it finds something against them the model goes on, at most this many times, \
                and after that the request ends saying what was found (0: no second look)");
+    // Switches named neither in the usage nor the help (SUPPRESS), which kalino start has on (start_session):
+    // --stream-acts reads the model's reply as it is written and runs each of its actions as soon as it is read whole,
+    // one at a time and in order (the chat APIs and servers; by default the reply is read whole first). --blind, within
+    // one reply's actions, goes on without waiting for the screen to come to rest before a key, a text typed or a click
+    // on a control found by its name (it still comes to rest before a click that names nothing and after the last
+    // action). --act-most N: the most actions one act call of the chat APIs and the ChatGPT plan takes (6 by default).
+    for switch in OWN {
+        let arg = lp.arg(&[switch]);
+        if switch == "--act-most" { arg.kind(INT) } else { arg.store_true() }.help(SUPPRESS);
+    }
     lp.arg(&["--resend-images"]).store_true()
         .help("send every screenshot in the conversation with each request; by default vLLM gets each once and a uuid \
                after, from its cache (llama.cpp and Ollama do not know uuids: recognized, they get all)");
@@ -227,8 +251,8 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
                warmed); budget renders all as thinking and gives the one without a thinking budget of 0 (the server \
                ends it at once), all requests sharing one prefix, warming included");
     lp.arg(&["--think-cap"]).kind(INT)
-        .help("qwen4: a thinking step thinks at most this many tokens, then the server ends it \
-               (thinking_token_budget); 0 for no limit");
+        .help("a thinking step thinks at most this many tokens: qwen4's server then ends it (thinking_token_budget), \
+               and DeepSeek's reply is cut off there and asked for again without thinking; 0 for no limit");
     lp.arg(&["--recheck"]).store_true()
         .help("with --think auto: when the model would end or ask the user without having thought, ask again with \
                thinking and go by that");
@@ -347,6 +371,7 @@ pub fn options(ns: &Namespace) -> Options {
         max_calls: number(ns, "max_calls", d.max_calls), no_thinking: ns.get("no_thinking").is_some_and(Value::flag),
         think: text(ns, "think", &d.think), effort: text(ns, "effort", &d.effort),
         think_switch: text(ns, "think_switch", &d.think_switch), think_cap: number(ns, "think_cap", d.think_cap),
+        api_think_cap: number(ns, "think_cap", d.api_think_cap),
         recheck: ns.get("recheck").is_some_and(Value::flag), final_think: text(ns, "final_think", &d.final_think),
         dialect: text(ns, "dialect", &d.dialect),
         batch: ns.get("batch").is_some_and(Value::flag), terse: ns.get("terse").is_some_and(Value::flag),
@@ -356,10 +381,18 @@ pub fn options(ns: &Namespace) -> Options {
         resend_images: ns.get("resend_images").is_some_and(Value::flag),
         keep_pictures: number(ns, "keep_pictures", d.keep_pictures), fold: number(ns, "fold", d.fold),
         delta: real(ns, "delta", d.delta), delta_whole: number(ns, "delta_whole", d.delta_whole),
+        stream_acts: ns.get("stream_acts").is_some_and(Value::flag), blind: ns.get("blind").is_some_and(Value::flag),
+        act_most: number(ns, "act_most", d.act_most).max(1),
         dangerously_skip_approvals: list(ns, "dangerously_skip_approvals", &d.dangerously_skip_approvals),
         check_done: number(ns, "check_done", d.check_done), watch: text(ns, "watch", &d.watch),
         conversation: d.conversation, timeout: real(ns, "timeout", d.timeout), out: text(ns, "out", &d.out),
     }
+}
+
+/// A switch of kalino start that is on by `default` and turned off with its no- one (START_OFF), or on with itself.
+fn on(ns: &Namespace, dest: &str, default: bool) -> bool {
+    let set = |d: &str| ns.get(d).is_some_and(Value::flag);
+    (default || set(dest)) && !set(&format!("no_{dest}"))
 }
 
 /// kalino start's command line as start takes it: what is its own, and the rest over the session it makes.
@@ -371,7 +404,10 @@ pub fn asked(ns: &Namespace) -> Asked {
         effort: text(ns, "effort", &s.effort),
         dangerously_skip_approvals: list(ns, "dangerously_skip_approvals", &s.dangerously_skip_approvals),
         check_done: number(ns, "check_done", s.check_done), think_cap: number(ns, "think_cap", s.think_cap),
-        timeout: real(ns, "timeout", s.timeout), ..s
+        api_think_cap: number(ns, "think_cap", s.api_think_cap),
+        timeout: real(ns, "timeout", s.timeout), stream_acts: on(ns, "stream_acts", s.stream_acts),
+        blind: on(ns, "blind", s.blind), act_most: number(ns, "act_most", s.act_most).max(1),
+        ..s
     };
     Asked { api: text(ns, "api", &d.api), model: text(ns, "model", &d.model), model_url: text(ns, "model_url", &d.model_url),
             key_file: text(ns, "key_file", &d.key_file), no_mic: ns.get("no_mic").is_some_and(Value::flag),

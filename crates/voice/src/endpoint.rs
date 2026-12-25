@@ -1,4 +1,4 @@
-//! Open microphone: has the user finished? The core's rule (kalino/voice/endpoint.py). A judge hears the audio as it
+//! Open microphone: has the user finished? A judge hears the audio as it
 //! is recorded, WINDOW samples (160 ms) at a time, and is asked of every window whether someone is speaking. Once a
 //! pause has lasted `need` windows it is also asked, of all the audio so far, whether the speaker has finished their
 //! turn; the turn ends when it says so (THETA), or after HOLD quiet windows whatever it says.

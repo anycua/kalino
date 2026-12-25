@@ -1,7 +1,7 @@
 //! A key's one name, whatever a model calls it: xdotool's names (Page_Down, Super_L, equal), pyautogui's, a Mac's or
 //! a PC's. Every planner reads the model's keys through here, the check on what a shortcut does compares these names,
 //! and the agents take them; what key each is on a keyboard is the agent's to know (cmd is Ctrl on a PC, super is
-//! Command on a Mac). The port of Python's kalino/base/keys.py.
+//! Command on a Mac).
 
 /// The modifiers, in the order a combo writes them.
 pub const MODIFIERS: &[&str] = &["cmd", "super", "ctrl", "alt", "shift"];

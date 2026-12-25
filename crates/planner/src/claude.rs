@@ -1,5 +1,4 @@
-//! Planner on Claude through Anthropic's API, in Anthropic's own computer-use loop (computer_toolset_20260801): the
-//! port of Python's kalino/planner/claude.py.
+//! Planner on Claude through Anthropic's API, in Anthropic's own computer-use loop (computer_toolset_20260801).
 //!
 //! The toolset goes in the request's tools; Claude answers with calls to the toolset's members (left_click, type, key,
 //! scroll ...), often several in one reply, which run in order as one action. The next request answers each call with
@@ -8,7 +7,7 @@
 //! were made in. The desktop does not report where the pointer is, so cursor_position is switched off; hold_key runs
 //! as key_down, wait, key_up. The rest is every hosted planner's (hosted).
 
-use crate::brief::{click_of, closer, identity, int_of, number, open_app, open_app_tool, own_tools, point_at,
+use crate::brief::{click_of, closer, identity, shortcuts_said, int_of, number, open_app, open_app_tool, own_tools, point_at,
                    stay_quiet_tool, wait_seconds, Failed, Machine, ALONGSIDE_TEXT, BATCH_TEXT, LOOK_FIRST, NOTHING_THERE,
                    SPEECH_TEXT, WATCH_TEXT};
 use crate::hosted::{decided, Context, Format, ToolCall};
@@ -56,6 +55,10 @@ pub fn claude_system(today: &str, spoken: bool, machine: &Machine, alongside: bo
                          it yourself with the computer tool.\nThe current date is {today}.\n{WATCH_TEXT}\n{BATCH_TEXT}\n\
                          When the task is done, or cannot be done, reply in one short sentence without calling a tool.",
                         identity(runs_on), machine.called());
+    let said = shortcuts_said(machine);
+    if !said.is_empty() {
+        s += &format!("\n{said}");
+    }
     if spoken {
         s += &format!("\n\n{SPEECH_TEXT}");
         if alongside {
@@ -212,6 +215,10 @@ impl Format for Claude {
         claude_decision(reply, sx, sy, width, height)
     }
 
+    fn parts(&self, c: &ToolCall) -> usize {
+        steps(&c.name, &c.args, 1.0, 1.0, f64::MAX, f64::MAX).map_or(1, |s| s.len())
+    }
+
     fn next(&self, url: &str, answers: &[(ToolCall, String, bool)], note: &str, words: &str) -> Vec<Value> {
         let mut results: Vec<Value> = answers.iter().map(|(c, said, failed)| result(c, json!(said), *failed)).collect();
         let mut shown = vec![image(url)];
@@ -219,8 +226,8 @@ impl Format for Claude {
             shown.push(text(note));
         }
         let told: Vec<Value> = if words.is_empty() { vec![] } else { vec![text(words)] };
-        if let Some((last, _, false)) = answers.last() {
-            let mut content: Vec<Value> = if last.name == "screenshot" { vec![] } else { vec![text("OK")] };
+        if let Some((last, said, false)) = answers.last() {
+            let mut content: Vec<Value> = if last.name == "screenshot" { vec![] } else { vec![text(said)] };
             content.extend(shown.drain(..));
             let n = results.len();
             results[n - 1] = result(last, Value::Array(content), false);

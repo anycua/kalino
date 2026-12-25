@@ -388,12 +388,17 @@ impl Desktop for OSWorldDesktop {
     }
 
     fn focused_id(&self) -> Result<String, Trouble> {
+        Ok(self.focused()?.0)
+    }
+
+    fn focused(&self) -> Result<(String, String), Trouble> {
         if self.agent.is_some() {
             let d = self.ask_agent("/focus", None, self.timeout)?;
             let w = d.get("window").ok_or_else(|| Trouble::Answer("a focus without its window".into()))?;
-            return Ok(hex(&if py::truthy(w) { py::str_of(w) } else { "0".into() }));
+            let app = d.get("app").and_then(Value::as_str).unwrap_or("").to_string();
+            return Ok((hex(&if py::truthy(w) { py::str_of(w) } else { "0".into() }), app));
         }
-        Ok(active(&self.shell("xprop -root _NET_ACTIVE_WINDOW")?))
+        Ok((active(&self.shell("xprop -root _NET_ACTIVE_WINDOW")?), String::new()))
     }
 
     /// Runs one action and, with `rest`, waits for the screen to come to rest.

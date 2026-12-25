@@ -1,5 +1,4 @@
-//! A planner on a hosted model: all that Claude's (claude) and the others' (chatgpt) have alike, the port of Python's
-//! kalino/planner/hosted.py.
+//! A planner on a hosted model: all that Claude's (claude) and the others' (chatgpt) have alike.
 //!
 //! The conversation only grows: a request carries the steps before it as they went and came, so the API's prompt cache
 //! reads them back, then the screenshot with what became of the last action and the words heard since. A reply the
@@ -11,21 +10,25 @@
 //! A planner for one API gives its message format and nothing else (Format): how a request is put, how a reply's calls
 //! are read and answered, how a reply goes back and how the trace shows it, and how a question of its own is asked.
 
-use crate::brief::{as_action, check_answer, done_question, laid_out, not_carried_out, only_waits, picture, reply_text,
+use crate::brief::{answers, as_action, became, broke_off, check_answer, done_question, laid_out, only_waits, picture,
+                   reply_text,
                    round_and_round, screen_date, spend_of, stays_quiet, to_type, url_size, yes_answer, yes_question,
-                   Call, Failed, GivenUp, Heard, Machine, Planner, Writing, NOT_EXECUTED, UNFINISHED, ZOOMS};
+                   Acts, Begins, Call, Failed, GivenUp, Heard, Machine, Planner, Writing, UNFINISHED, ZOOMS};
+use crate::brief::{how_it_ran, noted, taken};
 use crate::compact::{starts_over, Compaction, Kept, Steps, MAX_STEPS};
 use kalino_base::json::{self as pyjson, PLAIN};
 use kalino_base::lang::tr;
 use kalino_base::lexicon::{key_refused_line, no_credit_line, plan_limit_line, plan_refused_line, refused_line,
                            spend_limit_line, steps_line, unpriced_line};
-use kalino_base::protocol::{CheckDone, CheckYes, Decision, Json, Observation, Plan, Record, Step};
+use kalino_base::protocol::{step_parts, CheckDone, CheckYes, Decision, Json, Observation, Plan, Record, Step};
+use kalino_base::protocol::Since;
 use kalino_models::api::{self, Stop};
 use kalino_models::chatgpt::LIMIT;
-use kalino_models::reply::{Asked, Client, Error, Reply, CUT_SHORT};
+use kalino_models::reply::{Asked, Client, Error, Piece, Reply, CUT_SHORT};
 use kalino_models::spend::{priced_like, Refused};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// One call of a reply, read out of its API's form.
@@ -157,6 +160,17 @@ pub trait Format: Send + Sync + 'static {
     /// A reply as the messages it goes back as.
     fn said(&self, reply: &[Value]) -> Vec<Value>;
 
+    /// What the model hears besides the answer to a call of its that ran ("" for nothing): how such a call goes, where
+    /// it left out what would have made it go otherwise (chatgpt's act click with no name).
+    fn ran_with(&self, _call: &ToolCall) -> &'static str {
+        ""
+    }
+
+    /// Before a plan's requests: the conversation they carry, which may change how the replies to them are read
+    /// (chatgpt: whether an act click's name is needed, until the model has been told). A summary's request is not a
+    /// plan's.
+    fn before_asking(&self, _conversation: &[Value]) {}
+
     /// A reply as the trace shows it: its thinking, words and calls, in order.
     fn shown(&self, reply: &[Value]) -> Vec<String>;
 
@@ -165,6 +179,32 @@ pub trait Format: Send + Sync + 'static {
 
     /// Lets older screenshots go before the next request; a format that keeps them all does nothing.
     fn collapse(&self, _s: &Settings, _turns: &mut [Exchange]) {}
+
+    /// The steps a call runs on the screen (none for a closer look, or one that changes nothing), as decide makes them:
+    /// what of a reply ran is told the model call by call from them (brief's answers).
+    fn parts(&self, c: &ToolCall) -> usize;
+
+    /// What reads a reply's actions as it is written, each as soon as it is whole, its points scaled from the screenshot
+    /// to the screen by (sx, sy); None for a format whose replies are taken whole.
+    fn act_reader(&self, _s: &Settings, _sx: f64, _sy: f64, _width: f64, _height: f64) -> Option<Box<dyn ReadsActs>> {
+        None
+    }
+}
+
+/// Reads a reply's actions as the reply is written (Format::act_reader): told each piece as the client hears it (reply's
+/// Piece), it gives the actions read whole by then, each as the model wrote it and as the core's step, or why the next
+/// one cannot be read (after which it gives nothing more).
+pub trait ReadsActs: Send {
+    fn heard(&mut self, piece: Piece) -> Vec<(String, Result<Step, String>)>;
+}
+
+/// A reply some of whose actions the core acted on as it was read, and that broke off: when it was asked for (the
+/// records there were), and its actions read, each as the model wrote it and the steps it makes. It joins no
+/// conversation; the next request says what became of each of them (broke_off).
+#[derive(Clone, Debug, Default)]
+struct Broken {
+    seen: usize,
+    actions: Vec<(String, usize)>,
 }
 
 /// The core's decision for one reply: its calls as one action, those that cannot run left out; with no call, its words
@@ -213,10 +253,34 @@ fn sorted_keys(v: &Value) -> Value {
     }
 }
 
+/// A reply as far as it has come, for `writing` (telling): its words, and each call's name ("" until told) and arguments
+/// by the call's place.
+#[derive(Default)]
+struct Written {
+    words: String,
+    calls: Vec<(String, String)>,
+}
+
+impl Written {
+    fn call(&mut self, at: usize) -> (&mut String, &mut String) {
+        while self.calls.len() <= at {
+            self.calls.push(Default::default());
+        }
+        let (name, args) = &mut self.calls[at];
+        (name, args)
+    }
+}
+
 #[derive(Default)]
 struct State {
     turns: Vec<Exchange>,
     pending: HashMap<String, Exchange>,
+    /// requests one of whose actions was told as the reply came (set_acts), with those actions as the model wrote them
+    /// and their steps, and those of them the core accepted before their reply was in: those join the conversation once
+    /// it is; one that breaks off is said in the next request (broken)
+    told: HashMap<String, Vec<(String, usize)>>,
+    early: HashSet<String>,
+    broken: Option<Broken>,
     stops: HashMap<String, Stop>,
     /// requests the core gave up before their worker asked for them (a cancel can come first)
     cancelled: GivenUp,
@@ -234,6 +298,8 @@ struct Shared<F: Format> {
     s: Settings,
     state: Mutex<State>,
     writing: Mutex<Option<Writing>>,
+    acts: Mutex<Option<Acts>>,
+    begins: Mutex<Option<Begins>>,
 }
 
 /// A planner on a hosted model, in the message format `F`.
@@ -244,7 +310,8 @@ pub struct HostedPlanner<F: Format> {
 impl<F: Format> HostedPlanner<F> {
     pub fn new(client: Box<dyn Client>, format: F, s: Settings) -> HostedPlanner<F> {
         HostedPlanner { shared: Arc::new(Shared { client, format, s, state: Mutex::new(State::default()),
-                                                  writing: Mutex::new(None) }) }
+                                                  writing: Mutex::new(None), acts: Mutex::new(None),
+                                                  begins: Mutex::new(None) }) }
     }
 
     pub fn settings(&self) -> &Settings {
@@ -283,11 +350,17 @@ impl<F: Format> Shared<F> {
         self.format.question(self.client.as_ref(), &c, said, url)
     }
 
+    /// A reply asked for again in another's place goes in after it (its before): the one whose thinking was cut off
+    /// at the cap, which thought, then any asked for again without thinking.
     fn record(&self, st: &mut State, request: &str, r: &Reply, aside: bool) {
+        if let Some(earlier) = r.before.as_deref() {
+            self.record(st, request, earlier, aside);
+        }
         st.calls.push(Call { request: request.into(), seconds: r.seconds, prompt_tokens: r.prompt_tokens(),
                              completion_tokens: r.output_tokens, cached_tokens: r.cache_read,
                              reply: self.format.shown(&r.content).join("\n"), finish: r.stop.clone(),
-                             think: self.s.think != "off" && !aside, first: (r.first * 1000.0).round_ties_even() / 1000.0,
+                             think: self.s.think != "off" && !aside && r.before.is_none(),
+                             first: (r.first * 1000.0).round_ties_even() / 1000.0,
                              parts: -1, written: r.cache_write, cost: (r.cost * 1e6).round_ties_even() / 1e6,
                              model: r.model.clone() });
     }
@@ -323,49 +396,101 @@ impl<F: Format> Shared<F> {
         out
     }
 
-    /// The messages after the conversation so far.
-    fn user(&self, st: &State, url: &str, said: &Heard, history: &[Record], unfinished: &str) -> Vec<Value> {
+    /// The messages after the conversation so far: with the screenshot, when it was taken (taken); the last call that
+    /// ran answered with how it ran where the runtime said (how_it_ran).
+    fn user(&self, st: &State, url: &str, said: &Heard, history: &[Record], unfinished: &str, since: &Since)
+            -> Vec<Value> {
+        let broke = st.broken.as_ref().map_or(String::new(), |b| broke_off(&b.actions, &history[b.seen.min(history.len())..]));
+        let history = &history[..st.broken.as_ref().map_or(history.len(), |b| b.seen.min(history.len()))];
+        let when = noted(&[&broke, &taken(since)]);
         let Some(last) = st.turns.last() else {
-            return self.format.next(url, &[], "", &laid_out(&[said.clone()], self.s.spoken, "")[0]);
+            return self.format.next(url, &[], &when, &laid_out(&[said.clone()], self.s.spoken, "")[0]);
         };
         let words = laid_out(&[last.heard.clone(), said.clone()], self.s.spoken, "")[1].clone();
         let calls = self.format.calls(&last.reply);
         if calls.is_empty() {
             let note = if unfinished.is_empty() { String::new() } else { UNFINISHED.replace("{why}", unfinished) };
-            return self.format.next(url, &[], &note, &words);
+            return self.format.next(url, &[], &noted(&[&note, &when]), &words);
         }
+        let records = &history[last.seen.min(history.len())..];
         let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
-        let why = if stays_quiet(&names) { String::new() } else {
-            not_carried_out(&history[last.seen.min(history.len())..], "The action") };
-        if !why.is_empty() {
-            let answers: Vec<(ToolCall, String, bool)> = calls.into_iter().enumerate()
-                .map(|(k, c)| (c, if k == 0 { why.clone() } else { NOT_EXECUTED.to_string() }, true)).collect();
-            return self.format.next(url, &answers, "", &words);
+        let each: Vec<(usize, String)> = calls.iter().map(|c| (self.format.parts(c), c.fault.clone())).collect();
+        let said = if stays_quiet(&names) {
+            each.iter().map(|(_, f)| if f.is_empty() { ("OK".to_string(), false) } else { (f.clone(), true) }).collect()
+        } else {
+            answers(&each, &became(records))
+        };
+        let stopped = said.iter().zip(&each).any(|((_, not), (_, fault))| *not && fault.is_empty());
+        let mut ran: Vec<(ToolCall, String, bool)> = calls.into_iter().zip(said).map(|(c, (s, not))| (c, s, not)).collect();
+        for (c, s, not) in ran.iter_mut() {
+            let more = self.format.ran_with(c);
+            if !*not && !more.is_empty() {
+                *s = format!("{s}. {more}");
+            }
         }
-        let ran: Vec<(ToolCall, String, bool)> = calls.into_iter()
-            .map(|c| { let f = c.fault.clone(); (c, if f.is_empty() { "OK".into() } else { f.clone() }, !f.is_empty()) }).collect();
-        self.format.next(url, &ran, &round_and_round(&self.run(st)), &words)
+        if stopped {
+            return self.format.next(url, &ran, &when, &words);
+        }
+        let how = how_it_ran(records);
+        if let Some(r) = ran.iter_mut().rev().find(|r| !r.2 && r.0.name != "screenshot").filter(|_| !how.is_empty()) {
+            r.1 = how;
+        }
+        self.format.next(url, &ran, &noted(&[&round_and_round(&self.run(st)), &when]), &words)
     }
 
     /// Hears one reply as it comes and tells `writing` of it. Only what `type` types is typed (Format::types): another
-    /// tool's text is keys to press. An API that does not name the tool gives text to `type` alone.
-    fn telling(self: &Arc<Self>, request: &str) -> impl Fn(&str, &str) + Sync + '_ {
-        let heard: Mutex<(Vec<String>, Vec<String>, Vec<String>)> = Mutex::new((vec![], vec![], vec![]));
+    /// tool's text is keys to press. An API that does not name the tool gives text to `type` alone. With a `reader`
+    /// (set_acts), each action read whole is told as it comes. Its first piece of words or of a call is told to
+    /// `begins` (set_begins): the model has begun to write it. What came so far is kept as it grows, each call's
+    /// arguments apart (a piece is put after those before it, never copied with them). Once the request is given up
+    /// (`stop`), no more of its actions is told.
+    fn telling(self: &Arc<Self>, request: &str, reader: Option<Box<dyn ReadsActs>>, stop: &Stop)
+               -> impl Fn(Piece) + Sync + '_ {
+        let heard: Mutex<Written> = Mutex::default();
+        let reader = Mutex::new(reader);
         let request = request.to_string();
-        move |kind: &str, piece: &str| {
+        let begun = AtomicBool::new(false);
+        let stop = stop.clone();
+        move |piece: Piece| {
+            let (kind, said) = piece.named();
+            if (kind != "text" || !said.is_empty()) && !begun.swap(true, Ordering::SeqCst) {
+                if let Some(b) = self.begins.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    b(&request);
+                }
+            }
+            let got = reader.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|r| r.heard(piece))
+                .unwrap_or_default();
+            if !got.is_empty() {
+                let read: Vec<(String, usize)> = got.iter().filter_map(|(said, step)| step.as_ref().ok()
+                    .map(|s| (said.clone(), step_parts(&s.kind, &s.args).len()))).collect();
+                self.lock().told.entry(request.clone()).or_default().extend(read);
+                let acts = self.acts.lock().unwrap_or_else(|e| e.into_inner());
+                for (_, each) in got {
+                    if let Some(a) = acts.as_ref().filter(|_| !stop.is_set()) {
+                        a(&request, each);
+                    }
+                }
+            }
             let mut h = heard.lock().unwrap_or_else(|e| e.into_inner());
-            if kind == "tool" {
-                h.2.push(piece.to_string());
-                return;
+            match piece {
+                Piece::Text(p) => h.words.push_str(p),
+                Piece::Tool(at, name) => {
+                    *h.call(at).0 = name.to_string();
+                    return;
+                }
+                Piece::Call(at, p) => {
+                    let (name, args) = h.call(at);
+                    if !name.is_empty() && !self.format.types(name) {
+                        return;
+                    }
+                    args.push_str(p);
+                }
             }
-            if kind == "call" && h.2.last().is_some_and(|t| !self.format.types(t)) {
-                return;
-            }
-            if kind == "call" { h.1.push(piece.to_string()) } else { h.0.push(piece.to_string()) }
             let writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(w) = writing.as_ref() {
-                let text = to_type(&h.1.concat());
-                if text.is_empty() { w(&request, &h.0.concat(), false) } else { w(&request, &text, true) }
+                let typed: Vec<String> = h.calls.iter().filter(|(name, _)| name.is_empty() || self.format.types(name))
+                    .map(|(_, args)| to_type(args)).filter(|t| !t.is_empty()).collect();
+                if typed.is_empty() { w(&request, &h.words, false) } else { w(&request, &typed.join("\n"), true) }
             }
         }
     }
@@ -390,13 +515,17 @@ impl<F: Format> Shared<F> {
             if taken >= self.s.max_calls {
                 return Ok(Decision { kind: "say".into(), text: steps_line(taken), ..Decision::default() });
             }
-            let user = self.user(&st, &url, &said, &req.history, &req.unfinished);
+            let user = self.user(&st, &url, &said, &req.history, &req.unfinished, &req.since);
             self.format.collapse(&self.s, &mut st.turns);
             let mut conversation = self.conversation(&st, None);
             conversation.extend(user.iter().cloned());
             (conversation, user, st.summary.gen)
         };
+        self.format.before_asking(&conversation);
         let mut between: Vec<Value> = Vec::new();
+        let s = &req.observation.screen;
+        let scale = (s.width.f() / sent.0 as f64, s.height.f() / sent.1 as f64, s.width.f(), s.height.f());
+        let streams = self.acts.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         // The conversation goes into the request as it is, and is taken back out of it for a closer look's request:
         // copied for each request, a long one made a step's work, and its memory, twice what it needed.
         let (asked_with, key) = (conversation.len(), self.format.conversation_key());
@@ -410,7 +539,8 @@ impl<F: Format> Shared<F> {
                 all.extend(between.iter().cloned());
                 self.format.request(&self.context(&st), all)
             };
-            let grew = self.telling(&req.request);
+            let reader = if streams { self.format.act_reader(&self.s, scale.0, scale.1, scale.2, scale.3) } else { None };
+            let grew = self.telling(&req.request, reader, stop);
             let r = self.client.send(&asked, Some(stop), Some(&grew));
             kept = match asked.get_mut(key).map(Value::take) {
                 Some(Value::Array(all)) => Some(all),
@@ -423,7 +553,9 @@ impl<F: Format> Shared<F> {
             Err(e) => return self.stopped(e),
         };
         for _ in 0..ZOOMS {
-            if !self.format.looks(&r, stop) || !self.format.calls(&r.content).iter().any(|c| c.name == "zoom") {
+            // a reply some of whose actions were told as it came is the one acted on: no closer look after them
+            if !self.format.looks(&r, stop) || !self.format.calls(&r.content).iter().any(|c| c.name == "zoom")
+                || self.lock().told.contains_key(&req.request) {
                 break;
             }
             self.record(&mut self.lock(), &req.request, &r, false);
@@ -441,15 +573,33 @@ impl<F: Format> Shared<F> {
         if CUT_SHORT.contains(&r.stop.as_str()) {
             return Err(Failed::Runtime(format!("{}'s reply ran out of tokens", self.format.who())));
         }
-        let s = &req.observation.screen;
-        let d = self.format.decide(&r.content, s.width.f() / sent.0 as f64, s.height.f() / sent.1 as f64, s.width.f(),
-                                   s.height.f())?;
-        if !only_waits(req, &d) && !stop.is_set() {
-            let turn = Exchange { user, reply: r.content.clone(), seen: req.history.len(), heard: said, tokens: r.prompt_tokens(),
-                                  gen, between, collapsed: false };
-            self.lock().pending.insert(req.request.clone(), turn);
+        let d = self.format.decide(&r.content, scale.0, scale.1, scale.2, scale.3)?;
+        let turn = Exchange { user, reply: r.content.clone(), seen: req.history.len(), heard: said, tokens: r.prompt_tokens(),
+                              gen, between, collapsed: false };
+        let mut st = self.lock();
+        st.told.remove(&req.request);
+        if st.early.remove(&req.request) {        // accepted as it came: some of its actions ran
+            self.join(&mut st, turn);
+        } else if !only_waits(req, &d) && !stop.is_set() {
+            st.pending.insert(req.request.clone(), turn);
         }
         Ok(d)
+    }
+
+    /// A reply the core acted on joins the conversation; once that is long enough, its older steps are summarized, in
+    /// the background.
+    fn join(self: &Arc<Self>, st: &mut State, turn: Exchange) {
+        let first = turn.heard.first;
+        st.broken = None;                         // what became of a reply that broke off is said in this step's request
+        st.turns.push(turn);
+        st.steps.add(first);
+        let State { summary, turns, .. } = &mut *st;
+        let cut = summary.due(turns);
+        if cut > 0 {
+            let sent = self.conversation(st, Some(cut));
+            let shared = self.clone();
+            st.summary.start(cut, move || shared.compact(sent));
+        }
     }
 
     /// A request no reply came of: the session stops when it is the spending cap, or the account or the plan turned
@@ -487,7 +637,13 @@ impl<F: Format> Planner for HostedPlanner<F> {
             st.stops.insert(req.request.clone(), stop.clone());
         }
         let d = self.shared.plan(req, &stop);
-        self.shared.lock().stops.remove(&req.request);
+        let mut st = self.shared.lock();
+        st.stops.remove(&req.request);
+        let told = st.told.remove(&req.request); // a reply that broke off is not kept, accepted or not
+        if st.early.remove(&req.request) && d.is_err() {
+            // but the core acted on it: the next request says what became of its actions read (the 12-24 review, P1-2)
+            st.broken = Some(Broken { seen: req.history.len(), actions: told.unwrap_or_default() });
+        }
         d
     }
 
@@ -506,19 +662,13 @@ impl<F: Format> Planner for HostedPlanner<F> {
         let mut st = me.lock();
         let Some(turn) = st.pending.remove(request) else {
             st.pending.clear();
+            if st.told.contains_key(request) {    // accepted as it comes: it joins once it is in (plan)
+                st.early.insert(request.to_string());
+            }
             return;
         };
         st.pending.clear();
-        let first = turn.heard.first;
-        st.turns.push(turn);
-        st.steps.add(first);
-        let State { summary, turns, .. } = &mut *st;
-        let cut = summary.due(turns);
-        if cut > 0 {
-            let sent = me.conversation(&st, Some(cut));
-            let shared = me.clone();
-            st.summary.start(cut, move || shared.compact(sent));
-        }
+        me.join(&mut st, turn);
     }
 
     /// The core no longer wants this reply: it stays out of the conversation. One still coming is told so, and one not
@@ -527,6 +677,7 @@ impl<F: Format> Planner for HostedPlanner<F> {
         let stop = {
             let mut st = self.shared.lock();
             st.pending.remove(request);
+            st.early.remove(request);
             let stop = st.stops.get(request).cloned();
             if stop.is_none() {
                 st.cancelled.add(request);
@@ -574,6 +725,18 @@ impl<F: Format> Planner for HostedPlanner<F> {
 
     fn set_writing(&self, writing: Option<Writing>) {
         *self.shared.writing.lock().unwrap_or_else(|e| e.into_inner()) = writing;
+    }
+
+    fn set_begins(&self, begins: Option<Begins>) {
+        *self.shared.begins.lock().unwrap_or_else(|e| e.into_inner()) = begins;
+    }
+
+    fn in_pieces(&self) -> bool {
+        self.shared.client.pieces()
+    }
+
+    fn set_acts(&self, acts: Option<Acts>) {
+        *self.shared.acts.lock().unwrap_or_else(|e| e.into_inner()) = acts;
     }
 }
 

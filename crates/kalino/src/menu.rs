@@ -1,8 +1,7 @@
 //! The menu on the agent's side (the Mac's menu bar, the tray on Windows), as the core sees it: the providers and their
 //! settings (providers) put into it, what the user picks and types there read from its inbox and kept as kalino login
 //! keeps it, the ChatGPT sign-in done through it, and the run handed a new planner when another model is picked, there
-//! or by kalino login in another terminal. A secret never goes back to the menu: it shows only whether one is set. As
-//! Python's kalino/menu.py.
+//! or by kalino login in another terminal. A secret never goes back to the menu: it shows only whether one is set.
 
 use crate::choose::plan_models;
 use crate::providers::{all_settings, capped, catalog, defined, gaps, keep, layered, listed, name, read_secret, saved,

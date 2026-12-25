@@ -1,5 +1,5 @@
 //! The user's language and the agent's own words in it. The code is written in English; every word in another
-//! language is in the core's languages file (kalino/base/languages.json), under that language and keyed by its
+//! language is in the core's languages file (crates/languages.json), under that language and keyed by its
 //! English, built into the agent.
 //! The language is KALINO_LANG when the file has it, else English, whatever Windows is set to. The
 //! core's lines (its status, the conversation) come already in the user's language; only the agent's own are put
@@ -12,7 +12,7 @@ pub const SOURCE: &str = "en";
 
 fn file() -> &'static Value {
     static FILE: OnceLock<Value> = OnceLock::new();
-    FILE.get_or_init(|| serde_json::from_str(include_str!("../../../kalino/base/languages.json")).unwrap_or_default())
+    FILE.get_or_init(|| serde_json::from_str(include_str!("../../languages.json")).unwrap_or_default())
 }
 
 /// The user's language, decided once.

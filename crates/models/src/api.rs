@@ -321,8 +321,16 @@ impl Url {
         self.netloc.rfind('@').map(|i| &self.netloc[..i])
     }
 
-    fn hostport(&self) -> &str {
+    /// The host and its port as written, without the user and password some addresses carry before them.
+    pub fn hostport(&self) -> &str {
         self.netloc.rfind('@').map_or(&self.netloc[..], |i| &self.netloc[i + 1..])
+    }
+
+    /// The address as a message may say it: its scheme, host, port and path. Never the user and password before the
+    /// host, nor the query or the fragment: either may hold a key (a signed address to a file holds one in its query).
+    pub fn shown(&self) -> String {
+        let scheme = if self.scheme.is_empty() { String::new() } else { format!("{}://", self.scheme) };
+        format!("{scheme}{}{}", self.hostport(), self.path)
     }
 
     /// The host, lowercased, without the brackets around an IPv6 address; None when there is none.
@@ -348,9 +356,9 @@ impl Url {
             return Ok(None);
         }
         if !digits.chars().all(|c| c.is_ascii_digit()) {
-            return Err(Error::Address(format!("the port of {:?} is no number", self.netloc)));
+            return Err(Error::Address(format!("the port of {:?} is no number", self.hostport())));
         }
-        digits.parse::<u16>().map(Some).map_err(|_| Error::Address(format!("the port of {:?} is out of range", self.netloc)))
+        digits.parse::<u16>().map(Some).map_err(|_| Error::Address(format!("the port of {:?} is out of range", self.hostport())))
     }
 
     /// The user named before the host, when there is one.
@@ -447,7 +455,7 @@ pub(crate) fn way(url: &str) -> Result<Way, Error> {
 /// The way to the API at `url` with these proxies.
 pub(crate) fn way_in(url: &str, all: &Proxies) -> Result<Way, Error> {
     let u = split(url);
-    let wrong = |why: &str| Error::Address(format!("not the address of an API: {} ({why})", kalino_base::py::repr_str(url)));
+    let wrong = |why: &str| Error::Address(format!("not the address of an API: {} ({why})", kalino_base::py::repr_str(&u.shown())));
     let host = u.hostname().filter(|_| u.scheme == "http" || u.scheme == "https")
         .ok_or_else(|| wrong("no http or https, or no host"))?;
     let port = default_port(&u).map_err(|e| wrong(&e.to_string()))?;
@@ -465,7 +473,7 @@ struct Proxy {
 
 fn proxy_of(address: &str) -> Result<Proxy, Error> {
     let at = split(&if address.contains("://") { address.to_string() } else { format!("http://{address}") });
-    let host = at.hostname().ok_or_else(|| Error::Address(format!("not the address of a proxy: {address:?}")))?;
+    let host = at.hostname().ok_or_else(|| Error::Address(format!("not the address of a proxy: {:?}", at.shown())))?;
     let port = default_port(&at)?;
     let login = at.username().map(|user| {
         let pair = format!("{}:{}", unquote(&user, false), unquote(&at.password().unwrap_or_default(), false));

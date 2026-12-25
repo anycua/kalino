@@ -227,7 +227,7 @@ impl Input {
         Ok(())
     }
 
-    /// `amount` notches, up (or right) when positive, at `at` or where the pointer is.
+    /// `amount` notches, up (or right) when positive, at `at` or where the pointer is; action::MOST_NOTCHES at most.
     pub fn scroll(&self, at: Option<(f64, f64)>, amount: i64, horizontal: bool, hold: &[Modifier]) -> Result<(), Error> {
         self.ready(Some(at.unwrap_or_else(Input::pointer)))?;
         let board = Board::now();
@@ -239,7 +239,7 @@ impl Input {
         events.extend(modifiers(&board, hold, true));
         let flag = if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL };
         let step = if amount > 0 { NOTCH } else { -NOTCH };
-        for _ in 0..amount.unsigned_abs().min(50) {
+        for _ in 0..crate::action::notches(amount).unsigned_abs() {
             events.push(mouse(flag, 0, 0, step));
         }
         events.extend(modifiers(&board, hold, false));

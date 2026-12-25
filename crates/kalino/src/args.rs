@@ -1,5 +1,5 @@
 //! A command line read as Python's argparse reads it, and its help, usage and errors written as argparse writes them,
-//! word for word: kalino's command line is the Python core's (kalino/cli.py), and a user who knew one knows the other.
+//! word for word.
 //! Only what kalino's parsers use is here: options and positionals, one value, an optional one, any number or at least
 //! one, a switch, an option given again (append), choices, a type, the help and the version, and commands, each a
 //! parser of its own. The rules are argparse's own (Python 3.12), ported step by step: how a line is matched to its
@@ -110,7 +110,15 @@ pub struct Arg {
     pub listed: Vec<(String, String)>,    // a command's: each command with help, as the help lists it
 }
 
+/// argparse.SUPPRESS as a help: the switch is read, and neither the usage nor the help names it.
+pub const SUPPRESS: &str = "==SUPPRESS==";
+
 impl Arg {
+    /// Whether the usage and the help name it (argparse.SUPPRESS).
+    fn shown(&self) -> bool {
+        self.help.as_deref() != Some(SUPPRESS)
+    }
+
     pub fn help(&mut self, text: &str) -> &mut Arg {
         self.help = Some(text.to_string());
         self
@@ -655,8 +663,8 @@ impl Parser {
     /// format_help: the usage, the description, then the positionals and the options, each with its help.
     pub fn help(&self) -> String {
         let mut f = Formatter::new(self.width());
-        let positionals: Vec<&Arg> = self.args.iter().filter(|a| a.flags.is_empty()).collect();
-        let options: Vec<&Arg> = self.args.iter().filter(|a| !a.flags.is_empty()).collect();
+        let positionals: Vec<&Arg> = self.args.iter().filter(|a| a.flags.is_empty() && a.shown()).collect();
+        let options: Vec<&Arg> = self.args.iter().filter(|a| !a.flags.is_empty() && a.shown()).collect();
         for a in positionals.iter().chain(options.iter()) {
             f.measure(a, 2);
         }
@@ -801,8 +809,8 @@ impl Formatter {
 
     fn usage(&self, p: &Parser) -> String {
         let prefix = "usage: ";
-        let optionals: Vec<&Arg> = p.args.iter().filter(|a| !a.flags.is_empty()).collect();
-        let positionals: Vec<&Arg> = p.args.iter().filter(|a| a.flags.is_empty()).collect();
+        let optionals: Vec<&Arg> = p.args.iter().filter(|a| !a.flags.is_empty() && a.shown()).collect();
+        let positionals: Vec<&Arg> = p.args.iter().filter(|a| a.flags.is_empty() && a.shown()).collect();
         let all: Vec<&Arg> = optionals.iter().chain(positionals.iter()).copied().collect();
         let action_usage = actions_usage(&all);
         let mut usage = [p.prog.as_str(), action_usage.as_str()].iter().filter(|s| !s.is_empty()).copied()

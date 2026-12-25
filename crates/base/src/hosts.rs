@@ -1,6 +1,5 @@
 //! Whose computer a host is, by its name or address in a URL. An address is read and judged as Python's ipaddress
-//! module does (the IANA registries' blocks that are not the internet's, as Python 3.12 lists them), so the core
-//! decides the same as Python's kalino/base/hosts.py.
+//! module does (the IANA registries' blocks that are not the internet's, as Python 3.12 lists them).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

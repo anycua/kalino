@@ -1,5 +1,5 @@
-//! A clock on which a run's threads take turns, for the tests: the rules of the clock Python's runtime runs on in its
-//! tests (live_sim.py), so that a session goes the same on both, in the same order at the same times.
+//! A clock on which a run's threads take turns, for the tests: a session goes the same in every run, in the same
+//! order at the same times.
 //!
 //! One thread runs at a time, until it waits: a sleep, a wait at a bell (an empty queue's take among them), a join.
 //! The clock stands still while a thread runs. Once every thread waits, the clock moves on to the time the first of

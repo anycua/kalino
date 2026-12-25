@@ -1,5 +1,4 @@
-//! Words: what users say to stop or go on, and the lines the core shows about steps and runs. The port of Python's
-//! kalino/base/lexicon.py.
+//! Words: what users say to stop or go on, and the lines the core shows about steps and runs.
 //!
 //! Stopping cannot wait for a planner: a stop phrase is heard in the words while they are being said, and the core
 //! pauses at once. The phrases are in the language file (lang), each language's own; users are understood in every
@@ -182,6 +181,18 @@ pub fn writing_line(text: &str, typing: bool, done: bool, cut: bool) -> String {
         tr("Writing the reply: {chars} characters so far. What you say meanwhile I'll take once it's done.",
             &[("chars", &chars)])
     }
+}
+
+/// A long reply's line while it has only thought, nothing of it written yet: what the user says starts its step again,
+/// with their words (the core's thinking).
+pub fn thinking_line() -> String {
+    tr("Thinking this step over. Say something and I'll start again with it.", &[])
+}
+
+/// A long reply's line once it is given up and its step goes on: the step is planned again (the user's words, another
+/// window in front, no answer in time).
+pub fn started_again_line() -> String {
+    tr("Starting this step again.", &[])
 }
 
 /// The lines of a text as Python's str.splitlines cuts it: at a new line, a carriage return or both, and at the

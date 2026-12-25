@@ -9,9 +9,8 @@
 //! says, and at the bottom how things stand now.
 //!
 //! What a line of kalino's looks like, how wide it is and where it is broken is said here for all of it, the start's
-//! questions and lines too (the kalino crate's prompt). The same bytes as Python's kalino/engine/terminal.py. What
-//! differs between the systems is in one table (SYSTEM): the terminal's width, Windows' console modes, and how keys are
-//! read one at a time.
+//! questions and lines too (the kalino crate's prompt). What differs between the systems is in one table (SYSTEM): the
+//! terminal's width, Windows' console modes, and how keys are read one at a time.
 
 use crate::chars;
 use kalino_base::lang::tr;

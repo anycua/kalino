@@ -1,5 +1,5 @@
 //! What the tests of this crate share: a home of their own for the whole test run, so that nothing a test does reaches
-//! the user's settings, keys or records (as the Python tests' conftest.py keeps theirs). Every test that reads where
+//! the user's settings, keys or records. Every test that reads where
 //! things are kept calls home() first. Nor the user's own API keys: a provider whose environment variable gives a key
 //! has none here.
 

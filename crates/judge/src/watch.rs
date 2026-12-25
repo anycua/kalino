@@ -1,7 +1,7 @@
 //! A watcher beside the planner: after each action a System One model (a OneJev model on this machine, see the models
 //! crate's systemone) reads what the user asked for, the steps taken so far and the screen before and after the
 //! latest of them, and gives one probability for each question in questions(). It only watches; what it says goes in
-//! the run's trace, beside what the planner did. The port of Python's kalino/judge/watch.py.
+//! the run's trace, beside what the planner did.
 
 use kalino_base::lexicon::caption;
 use kalino_base::protocol::Record;

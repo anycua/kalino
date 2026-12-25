@@ -24,6 +24,8 @@ mod tray;
 mod canvas;
 #[cfg(any(windows, test))]
 mod chat;
+#[cfg(any(windows, test))]
+mod named;
 #[cfg(windows)]
 mod win;
 

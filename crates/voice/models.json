@@ -1,5 +1,5 @@
 {
- "about": "The open models of the voice, each at a pinned revision of its Hugging Face repo, with its files' sizes and SHA-256. The core (kalino/voice) and the Rust port (crates/voice) both read this file.",
+ "about": "The open models of the voice, each at a pinned revision of its Hugging Face repo, with its files' sizes and SHA-256. The voice (crates/voice) reads this file, built in.",
  "recognizer": {
   "repo": "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
   "revision": "68818b2313fe77bd06f6a7c5068ff3ef59d02b8a",

@@ -1,12 +1,14 @@
 import Foundation
 
 /// One action as the host sends it: {"kind": ..., "target": ..., "args": {...}}, the fields of the core's Action
-/// that say what to do (kalino/base/protocol.py defines the kinds and their args). Geometry is in global
+/// that say what to do (crates/agent/src/action.rs defines the kinds and their args). Geometry is in global
 /// screen points with a top-left origin.
 public struct Action {
     public let kind: String
     public let target: String
     public let args: [String: Any]
+    /// The window its keys are for, as /focus names windows: it runs only with that window in front ("" for any).
+    public let window: String
 
     /// The kinds the agent runs: every kind of the protocol's ACTION_KINDS.
     public static let kinds: Set<String> = ["activate_app", "open_with", "press", "select", "set_value", "keys",
@@ -20,10 +22,11 @@ public struct Action {
     /// Their target is an element ref from the last observation, or a file.
     static let targeted: Set<String> = ["press", "select", "set_value", "open_with"]
 
-    public init(kind: String, target: String = "", args: [String: Any] = [:]) {
+    public init(kind: String, target: String = "", args: [String: Any] = [:], window: String = "") {
         self.kind = kind
         self.target = target
         self.args = args
+        self.window = window
     }
 
     /// An action from its JSON form, checked as the protocol checks a step.
@@ -31,7 +34,8 @@ public struct Action {
         guard let d = json as? [String: Any], let kind = d["kind"] as? String else {
             throw AgentError.bad("an action is {\"kind\": ..., \"args\": {...}}")
         }
-        self.init(kind: kind, target: d["target"] as? String ?? "", args: d["args"] as? [String: Any] ?? [:])
+        self.init(kind: kind, target: d["target"] as? String ?? "", args: d["args"] as? [String: Any] ?? [:],
+                  window: d["window"] as? String ?? "")
         try check()
     }
 

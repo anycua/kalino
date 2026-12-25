@@ -1,7 +1,5 @@
-//! Planner on a vision-language model behind an OpenAI-compatible endpoint, in the computer-use format Qwen trains on:
-//! the port of Python's kalino/planner/vlm.py, whose module docstring tells the design. Every request body goes out
-//! byte for byte as the Python planner's does (recorded sessions hold them); what differs is said where
-//! it does.
+//! Planner on a vision-language model behind an OpenAI-compatible endpoint, in the computer-use format Qwen trains on;
+//! recorded sessions hold every request body byte for byte.
 //!
 //! The computer_use tool is described in the system prompt with the screen presented as 1000x1000; the first user turn
 //! carries the screenshot and the instruction, every later turn the new screenshot inside <tool_response>; the model
@@ -9,11 +7,12 @@
 //! so the server's prefix cache reuses them. Screenshots older than the last `image_max` collapse to a line of text, a
 //! few at a time. With dialect "qwen4" the same conversation goes out in Qwen4's own message format.
 
+use crate::brief::{how_it_ran, noted, shortcuts_said, taken};
 use crate::brief::{click_of, folded, int_of, is_talk, laid_out, lines, miscalled, named, not_carried_out, number, only_waits,
-                   open_app, own_tools, round_and_round, round_of, identity, screen_date, to_type, wait_seconds,
-                   yes_answer, yes_question, check_answer, done_question, every, found, open_app_tool, replaced, Call,
-                   Failed, GivenUp, Heard, Machine, Planner, Tool, Writing, ALONGSIDE_TEXT, BATCH_TEXT, COLLAPSED,
-                   SPEECH_TEXT, TALK_QUESTION, UNFINISHED, WATCH_TEXT};
+                   open_app, own_tools, round_and_round, round_of, identity, screen_date, spoken_over, to_type,
+                   wait_seconds, yes_answer, yes_question, check_answer, done_question, every, found, open_app_tool,
+                   replaced, Begins, Call, Failed, GivenUp, Heard, Machine, Planner, Tool, Writing, ALONGSIDE_TEXT,
+                   BATCH_TEXT, COLLAPSED, SPEECH_TEXT, TALK_QUESTION, UNFINISHED, WATCH_TEXT};
 use kalino_agent_core::frame::Frame;
 use kalino_base::frames::{changed_parts, data_url, glance, pixels_of, same_screen, shrunk, Grey, Part};
 use kalino_base::json::{self as pyjson, PLAIN, WIRE};
@@ -214,6 +213,10 @@ pub fn system_prompt(today: &str, p: &Prompt) -> String {
     if !p.machine.platform.is_empty() {
         s += &format!("- You are {}.\n", identity(&p.runs_on));
         s += &format!("- You operate {}.\n", p.machine.called());
+        let said = shortcuts_said(&p.machine);
+        if !said.is_empty() {
+            s += &format!("- {said}\n");
+        }
     }
     s += &format!("- {GRID}\n");
     s += &format!("- Collapsed screenshots appear as text: {COLLAPSED}\n");
@@ -831,6 +834,7 @@ struct Shared {
     s: Settings,
     state: Mutex<State>,
     writing: Mutex<Option<Writing>>,
+    begins: Mutex<Option<Begins>>,
     /// Where a conversation read ahead in the background (a warm-up) goes instead, when set (tests).
     ahead: Mutex<Option<Box<dyn Fn(Vec<Value>) + Send + Sync>>>,
     /// Where any conversation read into the server's cache goes instead of the server, when set (tests).
@@ -856,7 +860,8 @@ impl VLMPlanner {
     pub fn new(s: Settings) -> VLMPlanner {
         let context = s.context;
         VLMPlanner { shared: Arc::new(Shared { s, state: Mutex::new(State { context, ..State::default() }),
-                                               writing: Mutex::new(None), ahead: Mutex::new(None),
+                                               writing: Mutex::new(None), begins: Mutex::new(None),
+                                               ahead: Mutex::new(None),
                                                read: Mutex::new(None), marks: Mutex::new(None) }) }
     }
 
@@ -1147,8 +1152,10 @@ impl Shared {
         items.iter().filter(|s| !s.is_empty()).map(|s| json!({"type": "text", "text": format!("{lead}{s}")})).collect()
     }
 
-    /// The whole conversation: what was sent before, word for word, then the new picture.
-    fn messages(&self, st: &mut State, image: &Url, words: &[String], note: &str, parts: Option<&Vec<View>>) -> Vec<Value> {
+    /// The whole conversation: what was sent before, word for word, then the new picture; `now` the words heard by
+    /// then, against which a turn planned while they were still spoken goes back as its call alone (spoken_over).
+    fn messages(&self, st: &mut State, image: &Url, words: &[String], note: &str, parts: Option<&Vec<View>>, now: &Heard)
+                -> Vec<Value> {
         st.folded = self.fold(st, self.images(parts));
         let today = st.today.clone();
         let mut msgs = vec![json!({"role": "system", "content": [{"type": "text", "text": self.system(&today)}]})];
@@ -1185,7 +1192,7 @@ impl Shared {
                 msgs.extend(self.result(st, i - 1, picture, &told, &words[i]));
             }
             if i < n {
-                msgs.push(self.reply(st, i));
+                msgs.push(self.reply(st, i, now));
             }
         }
         msgs
@@ -1213,11 +1220,14 @@ impl Shared {
         out
     }
 
-    fn reply(&self, st: &State, i: usize) -> Value {
+    /// Turn i's reply as the conversation sends it back, `now` the words heard by then: a hushed turn's, and one
+    /// spoken over in them, as its call alone.
+    fn reply(&self, st: &State, i: usize, now: &Heard) -> Value {
         let t = &st.turns[i];
-        let reasoning = if i + 1 <= st.folded || t.hushed { "" } else { t.reasoning.as_str() };
+        let hushed = t.hushed || spoken_over(&t.words, now);
+        let reasoning = if i + 1 <= st.folded || hushed { "" } else { t.reasoning.as_str() };
         if self.s.dialect == "qwen3" {
-            let text = match (t.hushed, t.reply.find("<tool_call>")) {
+            let text = match (hushed, t.reply.find("<tool_call>")) {
                 (true, Some(at)) => &t.reply[at..],
                 _ => t.reply.as_str(),
             };
@@ -1228,7 +1238,7 @@ impl Shared {
             return m;
         }
         let Read { calls, words } = t.read();
-        let words = if (self.s.bare || t.hushed) && !calls.is_empty() { "" } else { words.as_str() };
+        let words = if (self.s.bare || hushed) && !calls.is_empty() { "" } else { words.as_str() };
         let mut m = json!({"role": "assistant", "content": words, "reasoning": reasoning, "reasoning_content": reasoning});
         if !calls.is_empty() {
             m["tool_calls"] = Value::Array(calls.iter().enumerate().map(|(k, c)| json!({
@@ -1327,6 +1337,7 @@ impl Shared {
         let (mut content, mut reasoning, mut usage, mut finish, mut garbled) =
             (String::new(), String::new(), Value::Null, String::new(), false);
         let mut calls: BTreeMap<i64, (String, String)> = BTreeMap::new();
+        let mut begun = false;          // its first words or call told (set_begins)
         let cancelled = |shared: &Shared| shared.lock().cancelled.has(request);
         let reading = Reading::of(self, request);
         let opened = api::Stream::under(&self.endpoint(), &Value::Object(body), &self.headers(), self.s.timeout, 0,
@@ -1401,6 +1412,12 @@ impl Shared {
             if start.trim_start().starts_with(GARBLED) {
                 garbled = true;
                 break;
+            }
+            if !begun && !request.is_empty() && (!content.is_empty() || !calls.is_empty()) {
+                begun = true;
+                if let Some(b) = self.begins.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    b(request);
+                }
             }
         }
         let gone = cancelled(self);
@@ -1497,12 +1514,19 @@ impl Shared {
         self.mark("pictured");
         let pixels = if self.s.delta > 0.0 { pixels_of(&image).ok() } else { None };
         let (mut messages, words, note, parts, canvas, shown, think, run, period_);
+        let told: String;               // the note, how the last action ran, when the screenshot was taken
         {
             let mut st = self.lock();
             if st.today.is_empty() {
                 st.today = screen_date(&req.observation);
             }
             note = self.note(&st, &req.history, glanced.as_ref(), &req.unfinished);
+            // kept with the turn before (accept): the conversation's first screenshot keeps none, and goes without
+            told = st.turns.last().map_or(note.clone(), |t| {
+                let new = &req.history[t.seen.min(req.history.len())..];
+                let how = if t.called { how_it_ran(new) } else { String::new() };
+                noted(&[&note, &how, &taken(&req.since)])
+            });
             words = self.layout(&st, Some(&now));
             self.trim(&mut st, false);
             run = self.run(&st);
@@ -1510,7 +1534,7 @@ impl Shared {
             period_ = p;
             self.hush(&mut st, p * rounds);
             (parts, canvas) = self.parts(&st, pixels);
-            messages = self.messages(&mut st, &image, &words, &note, parts.as_ref());
+            messages = self.messages(&mut st, &image, &words, &told, parts.as_ref(), &now);
             st.latest = if parts.is_none() { image.clone() } else { Url::default() };
             shown = st.turns.iter().filter_map(|t| t.parts.clone()).flatten().chain(parts.clone().unwrap_or_default())
                 .collect::<Vec<View>>();
@@ -1529,7 +1553,7 @@ impl Shared {
                     // Laid out again from the turns as they are now: a reply accepted meanwhile has a turn, and words,
                     // of its own.
                     let words = self.layout(&st, Some(&now));
-                    messages = self.messages(&mut st, &image, &words, &note, parts.as_ref());
+                    messages = self.messages(&mut st, &image, &words, &told, parts.as_ref(), &now);
                 }
                 self.post(&messages, &req.request, think, true, 0.0)?
             }
@@ -1564,7 +1588,7 @@ impl Shared {
             let turn = Turn { image, reply: got.text, reasoning: got.reasoning, words: now, seen: req.history.len(),
                               called: !calls.is_empty(), ended: d.kind != "act", parts, glance: glanced,
                               ..Turn::default() };
-            st.pending.insert(req.request.clone(), (turn, note, canvas));
+            st.pending.insert(req.request.clone(), (turn, told, canvas));
         }
         drop(st);
         self.mark("decided");
@@ -1624,7 +1648,8 @@ impl Shared {
         let image = st.turns.last()?.image.clone();
         let mut words = self.layout(st, None);
         words.push(String::new());
-        let messages = self.messages(st, &image, &words, "", None);
+        let now = st.heard.clone();
+        let messages = self.messages(st, &image, &words, "", None, &now);
         let reply = messages.iter().rposition(|m| m["role"] == "assistant")?;
         messages[..reply].iter().any(pictured).then(|| warm_cut(&messages[..reply], true))
     }
@@ -1738,7 +1763,7 @@ impl Planner for VLMPlanner {
             let run = me.run(&st);
             let (p, rounds) = if me.came_back(&st, glanced.as_ref()) { period(&run) } else { (0, 0) };
             me.hush(&mut st, p * rounds);
-            me.messages(&mut st, &image, &words, &note, None)
+            me.messages(&mut st, &image, &words, &note, None, &now)
         };
         me.read_in(messages);
         Ok(true)
@@ -1849,7 +1874,7 @@ impl Planner for VLMPlanner {
             }
             let mut layout = words_now[..words_now.len() - 1].to_vec();
             layout.push(String::new());
-            let m = warm_cut(&me.messages(&mut st, &image, &layout, "", None), !image.is_empty());
+            let m = warm_cut(&me.messages(&mut st, &image, &layout, "", None, &now), !image.is_empty());
             st.warmed = Some(key);
             m
         };
@@ -1871,6 +1896,15 @@ impl Planner for VLMPlanner {
 
     fn set_writing(&self, writing: Option<Writing>) {
         *self.shared.writing.lock().unwrap_or_else(|e| e.into_inner()) = writing;
+    }
+
+    fn set_begins(&self, begins: Option<Begins>) {
+        *self.shared.begins.lock().unwrap_or_else(|e| e.into_inner()) = begins;
+    }
+
+    /// Its replies always come in pieces (request's stream).
+    fn in_pieces(&self) -> bool {
+        true
     }
 }
 

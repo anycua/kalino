@@ -1,7 +1,7 @@
 //! The model providers there are and what each needs (providers(), the one definition the menu and the questions in
 //! a terminal are drawn from), and the user's settings for them: one file only the user can read, the secrets in
-//! another beside it (keys.json). As Python's kalino/providers.py has them, in the same files: either core reads what
-//! the other wrote, save the keys Python's kept in the system's keychain (base's vault).
+//! another beside it (keys.json). The files are those of earlier versions, so what they wrote is read here, save the
+//! keys they kept in the system's keychain (base's vault).
 //!
 //! Four kinds of provider: a sign-in (a ChatGPT plan), an API with the user's key (Claude, DeepSeek, Gemini, OpenAI), a
 //! server of the user's own (vLLM, llama.cpp, Ollama or LM Studio, any model it serves), or another API that speaks

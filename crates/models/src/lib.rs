@@ -1,4 +1,4 @@
-//! How the Kalino core asks a model, the Rust port of Python's kalino/models: one client per wire format, for servers
+//! How the Kalino core asks a model: one client per wire format, for servers
 //! on this machine and hosted APIs alike, and the ledger that stops paid calls at the sum approved for them.
 //!
 //! The modules, each using only those above it: a reply's JSON read as Python reads it (values), the proxy a request

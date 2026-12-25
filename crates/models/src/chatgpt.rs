@@ -27,7 +27,7 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 use crate::api::{self, lock, Header, Stop};
-use crate::reply::{effort_instead, Asked, Client, Error, Grew, Reply};
+use crate::reply::{effort_instead, Asked, Client, Error, Grew, Piece, Reply};
 use crate::spend::Ledger;
 use crate::values::{self, count, or};
 
@@ -833,7 +833,9 @@ impl ChatGPTClient {
                     }
                 } else if let Some((_, piece)) = DELTAS.iter().find(|(k, _)| *k == kind) {
                     if let Some(g) = grew {
-                        g(piece, or(&e, "delta").and_then(Value::as_str).unwrap_or(""));
+                        let said = or(&e, "delta").and_then(Value::as_str).unwrap_or("");
+                        // no call's name is told here, so no call is read as it comes: its pieces are shown alone
+                        g(if *piece == "text" { Piece::Text(said) } else { Piece::Call(0, said) });
                     }
                 } else if kind == "response.output_item.done" && e.get("item").is_some_and(Value::is_object) {
                     let at = e.get("output_index").and_then(Value::as_i64).unwrap_or(done.len() as i64);
@@ -955,6 +957,7 @@ fn reply(resp: &Value, done: BTreeMap<i64, Value>, first: f64, t0: Instant) -> R
         first,
         request_id: or(resp, "id").and_then(Value::as_str).unwrap_or("").into(),
         model: or(resp, "model").and_then(Value::as_str).unwrap_or("").into(),
+        before: None,
     }
 }
 
@@ -987,6 +990,11 @@ impl Client for ChatGPTClient {
     fn connect(&self) {
         let session = self.session.clone();
         self.sockets.ahead(move || session.token(), self.timeout);
+    }
+
+    /// Its replies always come as events on its connection.
+    fn pieces(&self) -> bool {
+        true
     }
 }
 

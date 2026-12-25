@@ -146,7 +146,7 @@ fn main() {
         _ if level.is_err() => level,
         Some("bench") => bench(args.get(1).map_or("", String::as_str), threads, !given("--finals")),
         Some("fetch") => hear::here(given("--turns-only")),
-        Some("--version") => onnx::loaded().map(|lib| println!("kalino-hear {}, {lib}", env!("CARGO_PKG_VERSION"))),
+        Some("--version") => onnx::loaded().map(|lib| println!("kalino-hear {}, {lib}", kalino_voice::VERSION)),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             Ok(())

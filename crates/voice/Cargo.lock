@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-voice"
-version = "0.2.0"
+version = "0.0.0"
 dependencies = [
  "ort",
  "regex",
@@ -422,6 +422,7 @@ dependencies = [
  "tokenizers",
  "tungstenite",
  "unicode_categories",
+ "xz4rust",
 ]
 
 [[package]]
@@ -1175,6 +1176,12 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "xz4rust"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"
 
 [[package]]
 name = "zerocopy"

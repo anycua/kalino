@@ -1,5 +1,5 @@
-//! One action as the host sends it: {"kind": ..., "target": ..., "args": {...}}, the fields of the core's Action
-//! that say what to do. Geometry is in the screen's logical units (what Windows calls device-independent pixels)
+//! One action as the host sends it: {"kind": ..., "target": ..., "args": {...}, "window": ...}, the fields of the core's
+//! Action that say what to do, and for one that presses keys the window they are for (none: any). Geometry is in the screen's logical units (what Windows calls device-independent pixels)
 //! from the primary screen's top left.
 
 use crate::wire::{self, bad, Error, Json};
@@ -10,6 +10,8 @@ pub struct Action {
     pub kind: String,
     pub target: String,
     pub args: Json,
+    /// the window its keys are for, as /focus names windows: it runs only with that window in front ("" for any)
+    pub window: String,
 }
 
 /// The kinds the agent runs: every kind of the protocol's ACTION_KINDS.
@@ -31,6 +33,18 @@ pub fn needs(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// The most wheel notches one scroll goes, either way: a scroll asked for more goes this far, and the answer to POST
+/// /run says how far (SCROLLED).
+pub const MOST_NOTCHES: i64 = 50;
+/// The key of POST /run's answer that says how many notches a scroll cut short went (signed as asked); left out when it
+/// went as far as asked.
+pub const SCROLLED: &str = "scrolled";
+
+/// The notches a scroll of `amount` goes: as asked, MOST_NOTCHES at most either way.
+pub fn notches(amount: i64) -> i64 {
+    amount.clamp(-MOST_NOTCHES, MOST_NOTCHES)
+}
+
 /// Whether a kind needs a target: an element ref from the last observation, or a file.
 pub fn targeted(kind: &str) -> bool {
     matches!(kind, "press" | "select" | "set_value" | "open_with")
@@ -38,13 +52,15 @@ pub fn targeted(kind: &str) -> bool {
 
 impl Action {
     pub fn new(kind: &str, target: &str, args: Json) -> Action {
-        Action { kind: kind.into(), target: target.into(), args }
+        Action { kind: kind.into(), target: target.into(), args, window: String::new() }
     }
 
     fn loose(v: &Value) -> Option<Action> {
         let d = v.as_object()?;
-        Some(Action::new(d.get("kind")?.as_str().unwrap_or(""), d.get("target").and_then(Value::as_str).unwrap_or(""),
-            d.get("args").and_then(Value::as_object).cloned().unwrap_or_default()))
+        let mut a = Action::new(d.get("kind")?.as_str().unwrap_or(""), d.get("target").and_then(Value::as_str).unwrap_or(""),
+            d.get("args").and_then(Value::as_object).cloned().unwrap_or_default());
+        a.window = d.get("window").and_then(Value::as_str).unwrap_or("").into();
+        Some(a)
     }
 
     /// An action from its JSON form, checked as the protocol checks a step.
@@ -102,6 +118,12 @@ impl Action {
 
     pub fn string(&self, key: &str) -> Option<String> {
         wire::string(self.args.get(key))
+    }
+
+    /// How far the last of its scrolls that went less far than asked went (notches); None when every one went as far.
+    pub fn cut_short(&self) -> Option<i64> {
+        self.steps().iter().filter(|s| s.kind == "scroll").filter_map(|s| s.int("amount"))
+            .filter(|n| notches(*n) != *n).last().map(notches)
     }
 
     /// The point the action aims at, when it names one; None means where the pointer is.

@@ -9,8 +9,9 @@ use crate::prompt::say;
 use crate::providers::{chat_form, keyed, provider_of, providers_file, saved, value, Cfg, SettingsError};
 use crate::screen;
 use crate::session::{Begun, Engine, Options};
-use crate::start::{agent_gone, ready};
+use crate::start::{agent_gone, ready, untyped};
 use kalino_base::exceptions::Exception;
+use kalino_base::lexicon::Who;
 use kalino_base::lang::tr;
 use kalino_base::protocol::{Decision, Plan};
 use kalino_desktop::agent::{lacks, AgentDesktop, Options as Reach};
@@ -19,12 +20,12 @@ use kalino_desktop::link::Fault;
 use kalino_desktop::osworld::{OSWorldDesktop, Options as Guest};
 use kalino_desktop::own;
 use kalino_engine::ears::{agent_mic, clip_mic, hear, hear_at, speak, start_message, Clip};
-use kalino_engine::live::{live_core, live_voice_core, r3, Ask, Listen, Live, RunResult, Setup, LIVE_SESSION};
+use kalino_engine::live::{live_core, live_voice_core, r3, Ask, Listen, Live, RunResult, Setup, LIVE_SESSION, UNOPENED};
 use kalino_engine::machine::{Core, CoreConfig};
 use kalino_engine::terminal::{Conversation, Echo, Terminal, Timeline, View};
 use kalino_judge::safety::{kind_name, ACT_KINDS};
 use kalino_models::systemone::SystemOne;
-use kalino_planner::brief::{Call, Failed, Machine, Planner};
+use kalino_planner::brief::{Call, Failed, Machine, Planner, Shortcut};
 use kalino_planner::vlm::{Settings, VLMPlanner};
 use kalino_voice::endpoint::{Endpointer, Judge, HOLD, THETA};
 use kalino_voice::gateway::Ears;
@@ -110,7 +111,8 @@ fn dialect_of(kind: &str, model: &str, session: &Options) -> Result<String, Sett
 /// prices is not counted: it bills them itself. `machine`: the computer to drive, which the model is told of, as it is
 /// told the model it runs on (providers' runs_on): of the planner a session starts with, and of each one the user picks
 /// during the run. Every planner in the chat dialect gives the screen's actions as act; DeepSeek is told whether it
-/// thinks with its own switch (models' SWITCHED).
+/// thinks with its own switch (models' SWITCHED), and held to the session's thinking cap for an API by it
+/// (api_think_cap: kalino start's, or --think-cap's); a Qwen to think_cap, by its server.
 pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -> Result<Made, String> {
     use kalino_models::chatgpt::{ChatGPTClient, Session, Sockets, SOCKET, SOCKETS};
     use kalino_planner::hosted::{HostedPlanner, Settings as Hosted};
@@ -128,11 +130,11 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
     let settings = Hosted { think: think.clone(), effort: session.effort.clone(), max_calls: session.max_calls as usize,
                             spoken, alongside, machine: machine.clone(), runs_on: runs_on.clone(), ..Hosted::default() };
     let chat = Hosted { act: true, ..settings.clone() };
+    let format = || kalino_planner::chatgpt::ChatGPT::new(session.act_most.max(1) as usize);
     if kind == "chatgpt" {
         let account = Arc::new(Session::new(Path::new(&session.chatgpt_store).to_path_buf()));
         let client = ChatGPTClient::new(&model, account, Arc::new(Sockets::new(SOCKET, SOCKETS)));
-        return hosted(Arc::new(HostedPlanner::new(Box::new(client), kalino_planner::chatgpt::ChatGPT, chat)),
-                      "ChatGPTPlanner");
+        return hosted(Arc::new(HostedPlanner::new(Box::new(client), format(), chat)), "ChatGPTPlanner");
     }
     let ledger = if crate::providers::capped(kind, &store).map_err(fails)? {
         let cap = kalino_models::spend::cap_of(&value(cfg, "cap")).unwrap_or(0.0);
@@ -155,12 +157,14 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
                       "ClaudePlanner");
     }
     if chat_form(kind, &model, &store).map_err(fails)? {   // an API, or a server's model that is no Qwen
-        // The APIs in APIS have not been tried with replies that come in pieces: theirs come whole.
-        let streams = !kalino_models::chat::APIS.iter().any(|(k, _, _)| *k == kind);
+        // The APIs in APIS come whole but where the actions are to run as they are read (--stream-acts), and for
+        // DeepSeek's under a thinking cap, which are counted as they come (chat's think_cap).
+        let streams = session.stream_acts || !kalino_models::chat::APIS.iter().any(|(k, _, _)| *k == kind);
         let mut client = kalino_models::chat::ChatClient::new(&model, &key, &url, ledger, 120.0, streams);
         client.switch = kalino_models::chat::SWITCHED.contains(&kind);
-        return hosted(Arc::new(HostedPlanner::new(Box::new(client), kalino_planner::chatgpt::ChatGPT, chat)),
-                      "ChatGPTPlanner");
+        client.think_cap = session.api_think_cap;
+        client.sure = Some(Arc::new(kalino_planner::chatgpt::clear_target));   // for Reask::Bare
+        return hosted(Arc::new(HostedPlanner::new(Box::new(client), format(), chat)), "ChatGPTPlanner");
     }
     let url = value(cfg, "url");
     let backend = kalino_models::server::server_kind(&url, &key, 5.0);   // some take every picture in every request
@@ -199,14 +203,18 @@ fn ctrl_c() -> Arc<AtomicBool> {
     pressed
 }
 
-/// The computer an agent drives, as its /health says: its platform ("" where none says) and whether it opens apps by
-/// name.
+/// The computer an agent drives, as its /health says: its platform ("" where none says), whether it opens apps by
+/// name, and the user's own shortcuts there (an agent that says none has none told).
 fn machine_of(health: &Map<String, Value>) -> Machine {
     let platform = match health.get("platform") {
         None | Some(Value::Null) => String::new(),
         Some(v) => kalino_base::py::str_of(v),
     };
-    Machine { platform, apps: health.get("apps") == Some(&json!(true)) }
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let shortcuts = health.get("shortcuts").and_then(Value::as_array).into_iter().flatten()
+        .map(|v| Shortcut { keys: text(v, "keys"), does: text(v, "does"), off: v.get("off") == Some(&json!(true)) })
+        .filter(|s| !s.keys.is_empty() && !s.does.is_empty()).take(20).collect();
+    Machine { platform, apps: health.get("apps") == Some(&json!(true)), shortcuts }
 }
 
 /// A file's text, its ends trimmed (a token).
@@ -240,6 +248,8 @@ struct Run {
     agent: Option<Arc<own::Agent>>,
     /// what the user says, and where it is heard
     heard: Option<Heard>,
+    /// why kalino start found the microphone would not open, the session going on typed: for its record
+    unopened: Option<String>,
 }
 
 /// Where what the user says is heard: by the ears in this process (crates/voice's, loaded; their gateway started for the
@@ -263,6 +273,8 @@ enum Said {
 struct Heard {
     hearer: Hearer,
     said: Said,
+    /// the agent's microphone, opened already: kalino start opens it before it tells the user they may speak
+    opened: Mutex<Option<Mic>>,
 }
 
 impl Heard {
@@ -503,19 +515,24 @@ pub fn live(o: Options) -> i32 {
     // heard by the ears in this process (kalino start's way), unless --qvoice names a gateway
     let heard = match said {
         None => None,
-        Some(said) if o.qvoice != Options::default().qvoice => Some(Heard { hearer: Hearer::At(o.qvoice.clone()), said }),
-        Some(said) => match crate::hearing::load(EARS_THREADS, &crate::hearing::Coming::default()) {
-            Ok(ears) => Some(Heard { hearer: Hearer::Here(ears), said }),
+        Some(said) if o.qvoice != Options::default().qvoice => {
+            Some(Heard { hearer: Hearer::At(o.qvoice.clone()), said, opened: Mutex::default() })
+        }
+        Some(said) => match crate::hearing::load(EARS_THREADS, &crate::hearing::Coming::default(),
+                                                 &crate::hearing::Wanted::yes()) {
+            Ok(ears) => Some(Heard { hearer: Hearer::Here(ears), said, opened: Mutex::default() }),
             Err(why) => return fail(why),
         },
     };
-    run(Run { session: o, out, desk, made, kind, model, machine, first, agent: None, heard })
+    run(Run { session: o, out, desk, made, kind, model, machine, first, agent: None, heard, unopened: None })
 }
 
 /// kalino start's session, once the agent is up and the model picked: what the agent's desktop is, and how things
-/// stand before the user is asked anything (start's ready).
+/// stand before the user is asked anything (start's ready). The microphone is opened before the user is told they may
+/// speak: one that gives no sound at all is said, and the session goes on typed, with what it was asked (none to type
+/// in off a terminal, it stops as kalino --no-mic does); the ears are let go then.
 fn started(begun: Begun) -> i32 {
-    let Begun { session, agent, kind, cfg, voice, ears } = begun;
+    let Begun { mut session, agent, kind, cfg, voice, ears } = begun;
     let out = PathBuf::from(&session.out);
     let token = token_in(&session.computer_token_file).unwrap_or_default();
     let desk = match AgentDesktop::new(&session.computer, &out.join("shots"), Reach {
@@ -530,6 +547,25 @@ fn started(begun: Begun) -> i32 {
     };
     let health = desk.health().unwrap_or_default();
     let machine = machine_of(&health);
+    let played = health.get("played") == Some(&json!(true));
+    let mut unopened = None;
+    let heard = match ears.filter(|_| voice) {
+        None => None,
+        Some(ears) => match agent_mic(&session.mic, &token, played) {
+            Ok(mic) => Some(Heard { hearer: Hearer::Here(ears), said: Said::Agent { played, token: token.clone() },
+                                    opened: Mutex::new(Some(mic)) }),
+            Err(why) => {
+                say(&tr(UNOPENED, &[]));
+                if untyped(&session.text) {
+                    return 2;
+                }
+                (session.mic, session.hotwords) = (String::new(), Vec::new());
+                unopened = Some(why);
+                None
+            }
+        },
+    };
+    let voice = heard.is_some();
     let made = match planner_for(&kind, &cfg, &session, machine.clone()) {
         Ok(p) => p,
         Err(why) => {                         // as Python says a settings file that cannot be read, and stops
@@ -540,11 +576,9 @@ fn started(begun: Begun) -> i32 {
     if ready(&kind, &cfg, voice, agent.hears(), &session.text).is_err() {
         return 2;
     }
-    let played = health.get("played") == Some(&json!(true));
-    let heard = if voice { ears.map(|ears| Heard { hearer: Hearer::Here(ears), said: Said::Agent { played, token } }) }
-                else { None };
     let model = session.model.clone();
-    run(Run { session, out, desk, made, kind: kind.clone(), model, machine, first: (kind, cfg), agent: Some(agent), heard })
+    run(Run { session, out, desk, made, kind: kind.clone(), model, machine, first: (kind, cfg), agent: Some(agent), heard,
+              unopened })
 }
 
 /// The session runs to its end, and its record is kept: the code kalino ends with.
@@ -607,13 +641,17 @@ fn run(r: Run) -> i32 {
     };
     let mut live = match Live::new(r.desk.clone(), r.made.planner.clone(), Box::new(Core::new(LIVE_SESSION, config, None)),
                                    &r.out.join("trace.jsonl"), Setup { look: o.look, enter: typed, view, watcher, prefill,
-                                                                       hold_by_ear, ..Setup::default() }) {
+                                                                       hold_by_ear, stream_acts: o.stream_acts,
+                                                                       blind: o.blind, ..Setup::default() }) {
         Ok(l) => l,
         Err(e) => {
             say(&e.to_string());
             return 2;
         }
     };
+    if let Some(why) = &r.unopened {
+        live.s.log(Who::RUNTIME, &format!("microphone failed: {why}"), false, &[]);
+    }
     // what is said: a microphone listened to all the run, or recordings each a request, with the windows an open
     // microphone's judge judged them by, for the record
     let windows: Windows = Arc::default();
@@ -668,9 +706,17 @@ fn run(r: Run) -> i32 {
             .map(|w| Value::Array(w.lock().unwrap_or_else(|e| e.into_inner()).clone())).collect()
     };
     let summary = record(&r, &dialect, &live, &result, &made.lock().unwrap_or_else(|e| e.into_inner()), windows);
-    let _ = std::fs::write(r.out.join("result.json"),
-                           kalino_base::json::dumps(&summary, kalino_base::json::Style { indent: Some(1), ascii: false }));
-    say(&tr("This session's record is in {folder}", &[("folder", &r.out.display().to_string())]));
+    let kept = std::fs::write(r.out.join("result.json"),
+                              kalino_base::json::dumps(&summary, kalino_base::json::Style { indent: Some(1), ascii: false }));
+    // what of the record could not be written (a full disk, a folder that may not be written) is said, not where it is
+    let lost: Vec<String> = live.s.trace_lost().map(|e| format!("trace.jsonl: {e}")).into_iter()
+        .chain(kept.err().map(|e| format!("result.json: {e}"))).collect();
+    let folder = r.out.display().to_string();
+    say(&if lost.is_empty() {
+        tr("This session's record is in {folder}", &[("folder", &folder)])
+    } else {
+        tr("This session's record in {folder} is incomplete: {lost}", &[("folder", &folder), ("lost", &lost.join("; "))])
+    });
     let code = gone.load(Ordering::SeqCst);
     if let (true, Some(agent)) = (code != i32::MIN, &r.agent) {
         return agent_gone(code, &agent.log_tail());
@@ -696,7 +742,11 @@ fn said(h: &Heard, o: &Options, live: &Live, windows: &Windows) -> Result<Listen
     match &h.said {
         Said::Agent { played, token } => {
             let channels = if *played { 2 } else { 1 };
-            let mic = agent_mic(&o.mic, token, *played)?;
+            let opened = h.opened.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let mic = match opened {
+                Some(mic) => mic,
+                None => agent_mic(&o.mic, token, *played)?,
+            };
             Ok((Some(listen(Box::new(live.s.microphone(mic, channels)), channels)), None, None))
         }
         Said::Clips(paths) => Ok((Some(listen(clip_mic(paths, o.gap, CLIPS_TAIL), 1)), None, None)),
@@ -890,6 +940,12 @@ fn record(r: &Run, dialect: &str, live: &Live, result: &RunResult, made: &[Made]
     put("regroup", json!(o.regroup));
     put("warm", json!(!o.no_warm));
     put("look", json!(o.look));
+    for (on, k, v) in [(o.stream_acts, "stream_acts", json!(true)), (o.blind, "blind", json!(true)),
+                       (o.act_most != Options::default().act_most, "act_most", json!(o.act_most))] {
+        if on {                                   // said where set: a record of a session without them is as before
+            put(k, v);
+        }
+    }
     put("jpeg", json!(o.jpeg));
     put("picture_width", json!(o.picture_width));
     put("delta", json!(o.delta));
@@ -897,6 +953,9 @@ fn record(r: &Run, dialect: &str, live: &Live, result: &RunResult, made: &[Made]
     put("effort", json!(o.effort));
     put("think_switch", json!(o.think_switch));
     put("think_cap", json!(o.think_cap));
+    if o.api_think_cap != 0 {                     // said where set, as the switches of this kalino's own above
+        put("api_think_cap", json!(o.api_think_cap));
+    }
     put("check_done", json!(o.check_done));
     if let Value::Object(numbers) = result.summary() {
         for (k, v) in numbers {

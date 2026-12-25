@@ -1,22 +1,24 @@
-//! ONNX Runtime, loaded from its library at run time (ORT_DYLIB_PATH's, or the one the install has: library()), and its
-//! sessions set up as the core sets up the recognizer's: intra-op threads as asked, one inter-op thread, every graph
-//! optimization (fewer where the library lacks a kernel for one: LEVELS), and no memory arena (it keeps what decoding
-//! once took: 1.81 G after 12 utterances where 1.39 G is left without it, for about 13 ms more an utterance).
+//! ONNX Runtime, loaded from its library at run time (ORT_DYLIB_PATH's, or the one the install has: library(); kalino's
+//! wheel has it packed, unpacked into the cache at its first use: unpack()), and its sessions set up as the core sets
+//! up the recognizer's: intra-op threads as asked, one inter-op thread, every graph optimization (fewer where the
+//! library lacks a kernel for one: LEVELS), and no memory arena (it keeps what decoding once took: 1.81 G after 12
+//! utterances where 1.39 G is left without it, for about 13 ms more an utterance).
 
 use ort::environment::Environment;
 use ort::ep::CPU;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{RunOptions, Session, SessionInputValue, SessionOutputs};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::install;
+use crate::{install, models};
 
 pub type Inputs<'v> = Vec<(Cow<'static, str>, SessionInputValue<'v>)>;
 
@@ -30,29 +32,150 @@ pub fn library_name() -> String {
     format!("{}onnxruntime{}", env::consts::DLL_PREFIX, env::consts::DLL_SUFFIX)
 }
 
+/// The library as kalino's wheel carries it: xz-compressed, under its name and PACKED; beside it, under its name and
+/// SUMMED, the SHA-256 of the library itself, a line as sha256sum writes it. The packaging makes the wheel with these
+/// two names (its own PACKED and SUMMED, which a test holds to these).
+pub const PACKED: &str = ".xz";
+pub const SUMMED: &str = ".sha256";
+
+/// How the install has the library: as it is, or packed (kalino's wheel), to be unpacked at its first use.
+enum Kept {
+    Plain(PathBuf),
+    Packed(PathBuf),
+}
+
 /// Where the library is: ORT_DYLIB_PATH, else beside this program (its own file, when it was started through a link),
 /// else where the install keeps what goes with the program (install): in share/kalino beside the program's folder, as
-/// kalino's wheel puts it, and on Windows in the environment uv keeps kalino in, whose program uv copied out. The
-/// system is not searched for it by name: what it finds may be another version's (Windows has an old one of its own in
-/// System32).
-pub fn library() -> PathBuf {
+/// kalino's wheel puts it, and on Windows in the environment uv keeps kalino in, whose program uv copied out; in the
+/// same places packed, where kalino's wheel has it. The system is not searched for it by name: what it finds may be
+/// another version's (Windows has an old one of its own in System32).
+fn kept() -> Kept {
     if let Some(p) = env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
+        return Kept::Plain(PathBuf::from(p));
     }
     // a Mac names the program as it was started, link and all; Windows' names need no resolving (and resolved, they
     // take the \\?\ form)
     let exe = env::current_exe().ok().map(|e| if cfg!(unix) { e.canonicalize().unwrap_or(e) } else { e });
     let folder = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
-    install::find(&library_name(), &folder, if cfg!(windows) { install::uv_tool() } else { None }.as_deref())
+    let tool = if cfg!(windows) { install::uv_tool() } else { None };
+    let plain = install::find(&library_name(), &folder, tool.as_deref());
+    if plain.is_file() {
+        return Kept::Plain(plain);
+    }
+    let packed = install::find(&format!("{}{PACKED}", library_name()), &folder, tool.as_deref());
+    if packed.is_file() { Kept::Packed(packed) } else { Kept::Plain(plain) }
+}
+
+/// Where the library is loaded from (kept): where the install has it, or, where it has it packed, where it is
+/// unpacked to in the cache (unpacked_in).
+pub fn library() -> PathBuf {
+    match kept() {
+        Kept::Plain(lib) => lib,
+        Kept::Packed(xz) => summed(&xz).map(|sha| unpacked_in(&models::cache(), &sha)).unwrap_or(xz),
+    }
+}
+
+/// Whether the install has the library, as it is or packed.
+pub fn installed() -> bool {
+    match kept() {
+        Kept::Plain(lib) => lib.is_file(),
+        Kept::Packed(_) => true,
+    }
+}
+
+/// The SHA-256 the file beside the packed library `xz` gives the library: its first word, in lower case.
+fn summed(xz: &Path) -> Result<String, String> {
+    let file = xz.with_file_name(format!("{}{SUMMED}", library_name()));
+    let said = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    said.split_whitespace().next().filter(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase).ok_or_else(|| format!("{}: no SHA-256 in it", file.display()))
+}
+
+/// Where the library whose SHA-256 is `sha` goes in the cache `cache`: a folder of this version's (the release's,
+/// crate::VERSION) and of that SHA-256.
+pub fn unpacked_in(cache: &Path, sha: &str) -> PathBuf {
+    cache.join("onnxruntime").join(crate::VERSION).join(sha).join(library_name())
+}
+
+/// The packed library `xz` unpacked into the cache `cache` (unpacked_in), where a later start finds it, checked
+/// (whole). The first start unpacks it into a file of its own in that folder, checks it against the SHA-256 beside
+/// `xz`, and renames it into place whole, so a start finds all of the library there or none of it; one there that is
+/// not whole (cut short, or changed since) is replaced so, once the new one is checked. Two first starts at once each
+/// write their own: the second rename puts the same bytes where the first did (a start that loaded the first's keeps
+/// it), or, on Windows, which replaces no library a process has loaded, fails, and the one there is taken.
+pub fn unpack(xz: &Path, cache: &Path) -> Result<PathBuf, String> {
+    let sha = summed(xz)?;
+    let lib = unpacked_in(cache, &sha);
+    if whole(&lib, &sha) {
+        return Ok(lib);
+    }
+    let folder = lib.parent().unwrap_or(cache).to_path_buf();
+    let unwritable = |e: io::Error| format!("ONNX Runtime cannot be unpacked into {} ({e}): kalino keeps it there from \
+                                             its first start on. Let kalino write there, or name another folder in \
+                                             XDG_CACHE_HOME.", folder.display());
+    fs::create_dir_all(&folder).map_err(unwritable)?;
+    let mut data = Vec::new();
+    fs::File::open(xz).and_then(|f| xz4rust::XzReader::new(f).read_to_end(&mut data))
+        .map_err(|e| format!("{}: {e}", xz.display()))?;
+    let got = models::hex(&Sha256::digest(&data));
+    if got != sha {
+        return Err(format!("{}: unpacked, the library's SHA-256 is {got}, not the {sha} beside it", xz.display()));
+    }
+    static PARTS: AtomicUsize = AtomicUsize::new(0);         // this process's, each of its own
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let part = folder.join(format!("{}.{}-{}-{nanos}.part", library_name(), std::process::id(),
+                                   PARTS.fetch_add(1, Ordering::SeqCst)));
+    let written = OpenOptions::new().write(true).create_new(true).open(&part)
+        .and_then(|mut f| f.write_all(&data).and_then(|()| f.sync_all()));
+    let moved = written.and_then(|()| {
+        let mut tries = 0;
+        loop {
+            match fs::rename(&part, &lib) {
+                // a virus scanner may hold a new file a moment on Windows
+                Err(_) if cfg!(windows) && tries < 5 && !whole(&lib, &sha) => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                done => return done,
+            }
+        }
+    });
+    match moved {
+        Ok(()) => Ok(lib),
+        Err(_) if whole(&lib, &sha) => {
+            let _ = fs::remove_file(&part);
+            Ok(lib)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            Err(unwritable(e))
+        }
+    }
+}
+
+/// Whether the library at `lib` is there whole: its SHA-256 the one the wheel gives it. It is read whole at every start
+/// that loads it, on the thread that loads the ears (16 MB on Linux, 22 MB on Windows: 40 ms for 22 MB, as measured
+/// with this crate's SHA-256 on an ARM machine, beside some 4 s the ears take to load); a check by size and time would
+/// save that and miss a library changed in place.
+fn whole(lib: &Path, sha: &str) -> bool {
+    lib.is_file() && models::sha256(lib).is_ok_and(|got| got == sha)
+}
+
+/// The library, ready to load: where library() says, unpacked there first when the install has it packed and no start
+/// has unpacked it yet.
+fn ready() -> Result<PathBuf, String> {
+    match kept() {
+        Kept::Plain(lib) if lib.is_file() => Ok(lib),
+        Kept::Plain(lib) => Err(format!("ONNX Runtime is not there: {} (ORT_DYLIB_PATH names another place)",
+                                        lib.display())),
+        Kept::Packed(xz) => unpack(&xz, &models::cache()),
+    }
 }
 
 fn environment() -> Result<&'static Environment, String> {
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     ENV.get_or_init(|| {
-        let lib = library();
-        if !lib.is_file() {
-            return Err(format!("ONNX Runtime is not there: {} (ORT_DYLIB_PATH names another place)", lib.display()));
-        }
+        let lib = ready()?;
         let builder = ort::init_from(&lib).map_err(|e| format!("ONNX Runtime ({}): {e}", lib.display()))?;
         builder.with_name("kalino-voice").build().map_err(|e| e.to_string())
     }).as_ref().map_err(Clone::clone)

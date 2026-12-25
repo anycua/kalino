@@ -1,12 +1,12 @@
-//! The task state machine: speech and screen in, one checked action at a time out. The port of Python's
-//! kalino/engine/machine.py, made to give the same effects for the same events, byte for byte (sessions recorded from
-//! Python's core say what it gives).
+//! The task state machine: speech and screen in, one checked action at a time out. It gives the same effects for the
+//! same events, byte for byte (recorded sessions say what it gives).
 //!
 //! Pure: it never reads a clock, never does I/O, never starts a thread. The runtime feeds it events and carries out
 //! the effects it returns, so offline replay and the live desktop client drive exactly the same object.
 //!
 //! What it guarantees (each one has test cases behind it):
-//!   * At most one operation is in flight: an observation, a plan or an action.
+//!   * At most one operation is in flight: an observation, a plan or an action; with a reply streamed (Streamed), at
+//!     most one plan and one action, the actions of a plan running in its order, one at a time.
 //!   * New speech, pause, resume and cancel each bump the intent version, and the executor gate refuses actions
 //!     stamped with any other version.
 //!   * A model reply is used only if it answers the plan in flight, for the current version, made from an observation
@@ -20,6 +20,10 @@
 //!   * A plan may start from a look: the screen as an action left it, before it came to rest. Its action runs only
 //!     once the screen has come to rest as the look showed it; if the screen moved on, the plan is void and the screen
 //!     is looked at again.
+//!   * A reply streamed runs its actions as they are read whole, each checked as a step of a whole reply is (the
+//!     version, the user's yes, the words planned from, the screen at rest); they make one batch, recorded once as the
+//!     batch would be. One that cannot run ends the batch: the rest of the reply is read and not run. Once one of its
+//!     actions has gone, the reply is read to its end, whatever stops the batch, and the next plan waits for it.
 //!
 //! Its numbers are the protocol's Num: an int or a float as Python had it, so a time the core works out is written as
 //! Python's core writes it.
@@ -27,14 +31,17 @@
 use kalino_base::frames::{glance, same_screen};
 use kalino_base::lang::{self, tr};
 use kalino_base::lexicon::{self as lx, Trouble};
-use kalino_base::protocol::{check_decision, meets, period, switch_step, Accepted, Action, CancelPlan, CheckDone,
+use kalino_base::protocol::{check_decision, meets, period, switch_step, Accepted, Action, Began, CancelPlan, CheckDone,
     CheckTalk, CheckYes, Choice, Coming, Control, Decision, Dispatch, DoneChecked, Dropped, Effect, Element, Event,
     Executed, FocusChanged, Gate, Link, Long, Num, Observation, Observe, Observed, Overlay, Plan, Planned, Probe, Probed,
     Record, Say, Settled, Show, Speech, Start, StartTimer, Step, TalkChecked, Timer, Typed, Words, YesChecked,
     ELEMENT_BOUND, LONGEST_LOOP};
+use kalino_base::protocol::{not_known, ran_in_part, ran_in_part_of, step_parts, Since};
 use kalino_judge::safety::{refuse, same_act, same_step, ACT_KINDS};
+use kalino_base::protocol::Json;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 
 fn float(x: f64) -> Num {
     Num::Float(x)
@@ -134,7 +141,9 @@ pub struct CoreConfig {
     #[serde(default = "defaults::talk_timeout")]
     pub talk_timeout: Num,
     /// Seconds a plan from finished words has been out after which its reply is a long one: words heard meanwhile
-    /// wait for it and the step it takes. 0: words void it at once, as they void a short one.
+    /// wait for it and the step it takes. One that has only thought so far, as the runtime tells (Core::thinking),
+    /// waits for nothing: words void it as they void a short one, and the step is planned again with them. 0: words
+    /// void it at once, as they void a short one.
     #[serde(default)]
     pub keep_long: Num,
 }
@@ -235,14 +244,65 @@ fn whole(x: Num) -> i64 {
 
 /// A step waiting on a judge, or held for more words: its probe's request, the step, its version, its control.
 type Pending = (String, Step, i64, Option<Element>);
-/// A refused step put to the user: why, the step, the window it was in.
-pub type Asked = (String, Step, String);
+/// A refused step put to the user: why, the step, the window it was in, and the action the runtime refused it as for
+/// the control under its click ("" where the core refused it, for the model's words or keys).
+pub type Asked = (String, Step, String, String);
 
-/// What a long reply set going and is waited for too: its step, or a second look.
+/// What a long reply set going and is waited for too: its step, a second look, or its actions run as they were read
+/// (Stream, by its plan's request).
 #[derive(Clone, Debug, PartialEq)]
 enum After {
     Acting(String),
     Judging(String),
+    Streaming(String),
+}
+
+/// One more action of the reply to a plan, read whole while the reply is still being written (the runtime streams
+/// replies: --stream-acts), in the reply's order; or, with no step, why the reply's next action could not be read, after
+/// which none of its actions comes. The runtime's own input (Core::stream), beside the protocol's events.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Streamed {
+    pub t: Num,
+    pub request: String,
+    pub step: Option<Step>,
+    pub error: String,
+}
+
+/// A reply whose actions run as they are read (Streamed). They make one batch: an action at a time, in the reply's
+/// order, each checked as a step of a whole reply is (send_next), and recorded once, as run_action records a batch
+/// (finish_stream).
+#[derive(Clone, Debug, Default)]
+struct Stream {
+    request: String,
+    /// actions read whole and not yet sent
+    queue: VecDeque<Step>,
+    /// every action read whole, in order, sent or not
+    read: Vec<Step>,
+    /// actions that could not be read, a step each (the reply's actions end at the first), and why
+    unread: usize,
+    broken: String,
+    /// an action of it went, or was put to the user: the reply joins the conversation and is read to its end
+    accepted: bool,
+    /// the next action sent is the stream's, with this many steps of the reply before it
+    next: Option<usize>,
+    /// the actions sent, in order, and the steps they make
+    sent: Vec<Action>,
+    steps: usize,
+    /// steps that ran, and what those said of how they ran; actions answered, and those of them done
+    ran: usize,
+    told: Vec<String>,
+    answered: usize,
+    done: usize,
+    /// the batch ended before its end: the status and why of what ended it; nothing more of it runs
+    over: Option<(String, String)>,
+    /// the reply is in: nothing more of it is read
+    complete: bool,
+    /// the look the last action took, for the plan after the batch
+    look: Option<(String, Observation)>,
+    /// a refusal recorded the batch already
+    recorded: bool,
+    /// the reply's words for its actions, once it is in (the batch's label)
+    label: String,
 }
 
 /// Asked for an app to bring forward from words still being said ("open Finder"), before any planner.
@@ -285,6 +345,11 @@ pub struct Core {
     plan_partial: bool,
     plan_at: Num,
     came_at: Num,
+    /// The runtime's replies come in pieces, and it tells when one begins writing (Began): as it says from the start
+    /// (set_pieces), or as a Began shows. A reply it has not told of then has only thought so far.
+    pieces: bool,
+    /// the request whose reply has begun writing, once the plan out's has
+    began: String,
     writing: Option<String>,
     after: Option<After>,
     pub later: Vec<Speech>,
@@ -302,7 +367,14 @@ pub struct Core {
     check_failures: i64,
     /// A refused step put to the user, while their answer is awaited.
     pub(crate) asked: Option<Asked>,
+    /// When it was put, and whether an utterance was under way then: that one answers nothing (final_words).
+    asked_at: Num,
+    asked_across: bool,
     yes: Option<Asked>,
+    /// The step the user's yes to the control under a click the runtime refused (Asked's fourth) goes with, written
+    /// otherwise than that click: its action, the refused one and the act the user said yes to. The runtime lets it do
+    /// that act only where its click lands on that control (Action.yes is for the step written the same).
+    pub(crate) consent: (String, String, String),
     answering: Option<(String, Asked)>,
     after_answer: Option<(Num, Decision, i64, String)>,
     back_to: String,
@@ -334,6 +406,17 @@ pub struct Core {
     pub history: Vec<Record>,
     steps_run: Vec<(String, String)>,
     n: i64,
+    /// when the latest words the request is planned from were heard (Plan.since)
+    words_at: Option<Num>,
+    /// the latest plan's request and the time of its screenshot; the time of the screenshot of the plan acted on last
+    plan_shot: (String, Num),
+    kept_shot: Option<Num>,
+    /// the reply whose actions run as they are read
+    stream: Option<Stream>,
+    /// The streamed action sent last: its id, the steps of its reply before it, whether more of the reply may follow it
+    /// (the runtime takes no look after one that may be followed), and the reply's step after it where that is read
+    /// already (the runtime goes on to it as a batch goes on to its next step).
+    pub(crate) streaming: (String, usize, bool, Option<(String, Json)>),
 }
 
 impl Core {
@@ -353,38 +436,59 @@ impl Core {
             speaking: false, void: false, esc_stopped: false, final_at: None, settling: None, speech_paused: false,
             stopped: vec![], stops_heard: 0, switched: HashSet::new(), obs: None, observing: None, planning: None,
             plan_from: vec![], plan_partial: false, plan_at: Num::Float(0.0), came_at: Num::Float(f64::NEG_INFINITY),
+            pieces: false, began: String::new(),
             writing: None, after: None, later: vec![], used: false, probing: None, held: None, bar, acting: None,
             unsettled: None, early_reply: None, want_cycle: false, timer: None, holding: None, checking: None,
-            check_failures: 0, asked: None, yes: None, answering: None, after_answer: None, back_to: String::new(),
+            check_failures: 0, asked: None, asked_at: Num::Float(0.0), asked_across: false,
+            yes: None, consent: Default::default(), answering: None, after_answer: None,
+            back_to: String::new(),
             returning: String::new(), with_it: Num::Float(f64::NEG_INFINITY), whose: vec![], ours: String::new(),
             let_go: String::new(), again_until: Num::Float(0.0), talk: String::new(), among: false, judging: None,
             sent_back: 0, unfinished: String::new(), request_from: 0, let_by: -1, kept: false, strikes: 0,
             unanswered: 0, slow: false, server: String::new(), offline_tries: 0, link_back: false, focus_epoch: 0,
-            bridge_up: true, history: vec![], steps_run: vec![], n: 0,
+            bridge_up: true, history: vec![], steps_run: vec![], n: 0, words_at: None,
+            plan_shot: (String::new(), Num::Float(0.0)), kept_shot: None, stream: None, streaming: Default::default(),
         }
     }
 
     pub fn handle(&mut self, ev: &Event) -> Vec<Effect> {
-        let out = self.handled(ev);
-        for e in &out {
+        let out = self.handled(time(ev), matches!(ev, Event::Typed(_) | Event::Control(_)), |c| c.dispatch(ev));
+        self.timed(time(ev), &out);
+        out
+    }
+
+    /// One more action of the reply in flight, read whole (Streamed), handled as an event is.
+    pub fn stream(&mut self, ev: &Streamed) -> Vec<Effect> {
+        let out = self.handled(ev.t, false, |c| c.streamed(ev));
+        self.timed(ev.t, &out);
+        out
+    }
+
+    /// The user is taken to be speaking to Kalino for a while after its step or words (CoreConfig.with_it).
+    fn timed(&mut self, t: Num, out: &[Effect]) {
+        for e in out {
             let asks = match e {
                 Effect::Dispatch(_) => false,
                 Effect::Say(s) => asks_something(&s.text),
                 _ => continue,
             };
-            self.with_it = time(ev) + self.cfg.with_it * Num::Int(if asks { 4 } else { 1 });
+            self.with_it = t + self.cfg.with_it * Num::Int(if asks { 4 } else { 1 });
         }
-        out
     }
 
-    fn handled(&mut self, ev: &Event) -> Vec<Effect> {
-        if !self.later.is_empty() && matches!(ev, Event::Typed(_) | Event::Control(_)) {
+    /// `typed_or_control`: the event is a typed line or a control, which come after the words heard first. Whatever the
+    /// event, a streamed reply's next action then goes if it may, or its batch ends once nothing more of it can run
+    /// (pump): every event that ends a batch, or brings in the reply or the answer it waited for, lets go of it so.
+    fn handled(&mut self, t: Num, typed_or_control: bool, dispatch: impl FnOnce(&mut Core) -> Vec<Effect>) -> Vec<Effect> {
+        if !self.later.is_empty() && typed_or_control {
             let mut out = self.let_in();          // the words heard first, then what came after
-            out.extend(self.dispatch(ev));
+            out.extend(dispatch(self));
+            out.extend(self.pump(t));
             return out;
         }
         let (acting, judging) = (self.acting_id(), self.judging_id());
-        let mut out = self.dispatch(ev);
+        let mut out = dispatch(self);
+        out.extend(self.pump(t));
         if self.later.is_empty() {
             return out;
         }
@@ -393,18 +497,25 @@ impl Core {
                 return out;                       // still being written
             }
             self.writing = None;
-            if self.acting.is_some() && self.acting_id() != acting {
+            if let Some(s) = self.stream.as_ref().filter(|s| s.accepted) {
+                self.after = Some(After::Streaming(s.request.clone()));
+            } else if self.acting.is_some() && self.acting_id() != acting {
                 self.after = self.acting_id().map(After::Acting);
             } else if self.judging.is_some() && self.judging_id() != judging {
                 self.after = self.judging_id().map(After::Judging);
             }
         }
-        if let Some(a) = &self.after {
-            if Some(a.clone()) == self.acting_id().map(After::Acting) || Some(a.clone()) == self.judging_id().map(After::Judging) {
-                return out;
-            }
+        let holds = match &self.after {
+            Some(After::Acting(id)) => self.acting_id().as_ref() == Some(id),
+            Some(After::Judging(id)) => self.judging_id().as_ref() == Some(id),
+            Some(After::Streaming(r)) => self.stream.as_ref().is_some_and(|s| s.request == *r),
+            None => false,
+        };
+        if holds {
+            return out;
         }
         out.extend(self.let_in());
+        out.extend(self.pump(t));
         out
     }
 
@@ -425,6 +536,7 @@ impl Core {
             Event::Choice(e) => self.choice(e),
             Event::Observed(e) => self.observed(e),
             Event::Coming(e) => self.coming(e),
+            Event::Began(e) => self.began(e),
             Event::Planned(e) => self.planned(e.clone()),
             Event::Probed(e) => self.probed(e),
             Event::Executed(e) => self.executed(e),
@@ -443,7 +555,7 @@ impl Core {
         let later = std::mem::take(&mut self.later);
         self.writing = None;
         self.after = None;
-        self.asked = None;                        // said before that reply put its question: no answer to it
+        // Said before that reply put its question, they answer it only with what came after it (spoken, final_words).
         let mut out = vec![];
         for ev in later {
             out.extend(self.spoken(&ev));
@@ -465,7 +577,7 @@ impl Core {
 
     fn idle(&self) -> bool {
         !(self.observing.is_some() || self.planning.is_some() || self.probing.is_some() || self.acting.is_some()
-          || self.settling.is_some() || self.judging.is_some())
+          || self.settling.is_some() || self.judging.is_some() || self.stream.as_ref().is_some_and(|s| s.accepted))
     }
 
     /// commit = partial: all that is in flight reads words still being spoken (an observation, a plan from a partial,
@@ -520,8 +632,14 @@ impl Core {
             self.cancelled = true;
         }
         let mut out = vec![self.gate()];
+        // as the gate says it of what it holds back now
+        let why = if self.cancelled { "cancelled" } else if self.paused { "paused" } else { "stale_version" };
         if let Some(p) = self.planning.take() {
-            out.push(Effect::CancelPlan(CancelPlan { request: p.0 }));
+            if !self.stream_ends(&p.0, why) {
+                out.push(Effect::CancelPlan(CancelPlan { request: p.0 }));
+            }
+        } else if let Some(r) = self.stream.as_ref().map(|s| s.request.clone()) {
+            self.stream_ends(&r, why);
         }
         self.probing = None;
         self.held = None;
@@ -549,11 +667,12 @@ impl Core {
         vec![self.gate(), show(Overlay::LISTENING, "")]
     }
 
-    /// Words heard while a long reply is written wait for it (keep_long; see handle), unless they say stop.
+    /// Words heard while a long reply is written wait for it (keep_long; see handle), unless they say stop. One that
+    /// has only thought so far (thinking) is no long one: they void it, and the step is planned again with them.
     fn speech(&mut self, ev: &Speech) -> Vec<Effect> {
         if self.writing.is_none() && self.after.is_none() {
             let long = self.cfg.keep_long.f() != 0.0 && self.planning.is_some() && !self.plan_partial && !self.paused
-                && !self.cancelled && ev.t - self.plan_at >= self.cfg.keep_long;
+                && !self.cancelled && ev.t - self.plan_at >= self.cfg.keep_long && !self.thinking();
             if !long {
                 return self.spoken(ev);
             }
@@ -570,6 +689,9 @@ impl Core {
     fn spoken(&mut self, ev: &Speech) -> Vec<Effect> {
         if self.cancelled {
             return vec![];
+        }
+        if !ev.r#final && self.asked.is_some() && ev.t < self.asked_at {
+            self.asked_across = true;             // heard before the question (a long reply's, let in after it)
         }
         if self.void {
             // The rest of the utterance starts nothing, and a stop in it stops what is under way all the same (Enter
@@ -589,6 +711,7 @@ impl Core {
                 return vec![];
             }
             self.kept = false;
+            self.words_at = Some(ev.t);
             self.segments.push(Words::from(ev.text.as_str()));
             if self.paused {
                 return vec![];
@@ -629,6 +752,9 @@ impl Core {
             // Planned from: every change of the words, or (lull) the words the user fell silent on; not those read
             // to be talk with somebody else (talk_checked).
             if (ev.lull || self.cfg.early != "lull") && (self.talk.is_empty() || lx::bare(&said) != self.talk) {
+                if !said.is_empty() {
+                    self.words_at = Some(ev.t);
+                }
                 self.partial = said;
             } else if lx::bare(&said) != lx::bare(&self.partial) {
                 self.partial = String::new();     // they speak on: nothing to plan from until they fall silent again
@@ -715,22 +841,33 @@ impl Core {
         if lx::says_nothing(&text.text) {
             return self.no_words(t);
         }
+        self.words_at = Some(t);
         if self.cfg.session && OVER.contains(&self.status) {
             self.next_request();
         }
         // Words after a refused step answer it: a request of its own reads whether they say yes (CheckYes), and the
-        // model may take that very step once only on a yes (blocked); later words take the answer back.
+        // model may take that very step once only on a yes (blocked); later words take the answer back. An utterance
+        // the user began before the question was put answers nothing, however it goes on: what they said before it
+        // was not said to it, and no part of their words stands for the whole ("no" heard by then and "no, you may
+        // not" in the end is no "you may"). The question waits for words begun after it.
         let asked = self.asked.take();
+        let across = std::mem::take(&mut self.asked_across);
         self.yes = None;
         self.answering = None;
         self.after_answer = None;
         let mut out = vec![];
         if let Some(asked) = asked {
-            let rid = self.next("y");
-            self.answering = Some((rid.clone(), asked.clone()));
-            out = vec![Effect::CheckYes(CheckYes { request: rid.clone(), act: asked.0.clone(), step: asked.1.label.clone(),
-                                                   asked: asking(&asked.0), answer: text.text.clone() }),
-                       start_timer(&format!("yes:{rid}"), t + self.cfg.check_timeout)];
+            let answer = (!across && t >= self.asked_at && !lx::says_nothing(&text.text)).then(|| text.text.clone());
+            match answer {
+                None => self.asked = Some(asked),
+                Some(answer) => {
+                    let rid = self.next("y");
+                    self.answering = Some((rid.clone(), asked.clone()));
+                    out = vec![Effect::CheckYes(CheckYes { request: rid.clone(), act: asked.0.clone(),
+                                                           step: asked.1.label.clone(), asked: asking(&asked.0), answer }),
+                               start_timer(&format!("yes:{rid}"), t + self.cfg.check_timeout)];
+                }
+            }
         }
         out.extend(self.heard(t, text, continuing));
         out
@@ -806,6 +943,7 @@ impl Core {
         self.switched = HashSet::new();
         self.plan_from = vec![];
         self.asked = None;                        // asked in the request before
+        self.asked_across = false;
         self.yes = None;
         self.answering = None;
         self.after_answer = None;
@@ -815,6 +953,7 @@ impl Core {
         if self.cancelled || self.halted {
             return vec![];
         }
+        self.words_at = Some(ev.t);
         self.segments.push(Words::typed(&tr("Pick number {n}", &[("n", &ev.index.to_string())])));
         self.final_at = None;
         self.new_intent(ev.t)
@@ -1007,13 +1146,16 @@ impl Core {
         let window = a.window.clone();
         self.history.push(Record { action: a, status: "refused".into(), reason: why.into() });
         self.used = true;
-        self.left_to_user(why, step, &window)
+        self.left_to_user(t, why, step, &window, "")
     }
 
-    /// The user is asked about a refused step: once they answer, the model may take it once, in the window it was in;
-    /// else the user does it or says what is next. Words they are saying as it is put are no answer to it.
-    fn left_to_user(&mut self, why: &str, step: Step, window: &str) -> Vec<Effect> {
-        self.asked = if self.speaking { None } else { Some((why.into(), step, window.into())) };
+    /// The user is asked about a refused step (`on`: the action the runtime refused it as, for the control under its
+    /// click): once they answer, the model may take it once, in the window it was in; else the user does it or says
+    /// what is next. Words they are saying as it is put answer nothing: their next utterance does (final_words).
+    fn left_to_user(&mut self, t: Num, why: &str, step: Step, window: &str, on: &str) -> Vec<Effect> {
+        self.asked_at = t;
+        self.asked_across = self.speaking;
+        self.asked = Some((why.into(), step, window.into(), on.into()));
         self.stuck(&tr("Needs your yes: {why}", &[("why", why)]), &asking(why))
     }
 
@@ -1033,9 +1175,22 @@ impl Core {
         self.yes.as_ref().is_some_and(|y| same_step(step, &y.1) && y.2 == self.obs.as_ref().map_or("", |o| o.focused.as_str()))
     }
 
-    /// Whether the step is the one whose answer is being read: it waits for the reading (yes_checked).
+    /// Whether the step put to the user was a click the runtime refused for the control under it, and this step clicks
+    /// in the window in front now: a yes to that one goes with it, for the runtime to let it run only where its click
+    /// lands on that control (consent), however it is written.
+    fn on_control(&self, asked: &Asked, step: &Step) -> bool {
+        let front = self.obs.as_ref().map_or("", |o| o.focused.as_str());
+        self.cfg.reads_controls && !asked.3.is_empty() && asked.2 == front
+            && step_parts(&step.kind, &step.args).iter().any(|(kind, _)| kind == "click")
+    }
+
+    fn yes_on_control(&self, step: &Step) -> bool {
+        self.yes.as_ref().is_some_and(|y| self.on_control(y, step))
+    }
+
+    /// Whether the step may be the one whose answer is being read: it waits for the reading (yes_checked).
     fn answering_for(&self, step: &Step) -> bool {
-        self.answering.as_ref().is_some_and(|a| same_step(step, &(a.1).1))
+        self.answering.as_ref().is_some_and(|a| same_step(step, &(a.1).1) || self.on_control(&a.1, step))
     }
 
     fn yes_checked(&mut self, ev: &YesChecked) -> Vec<Effect> {
@@ -1066,6 +1221,7 @@ impl Core {
         self.timer = None;
         self.unsettled = None;
         self.early_reply = None;
+        self.stream = None;                       // none of it went (else the core would not be idle): void with its plan
         if !self.back_to.is_empty() {
             let app = std::mem::take(&mut self.back_to);
             let mut args = kalino_base::protocol::Json::new();
@@ -1130,16 +1286,22 @@ impl Core {
     fn plan(&mut self, t: Num) -> Vec<Effect> {
         let rid = self.next("p");
         self.held = None;
+        if self.stream.as_ref().is_some_and(|s| !s.accepted) {
+            self.stream = None;
+        }
         let (transcript, partial) = self.plan_input();
         self.planning = Some((rid.clone(), self.version, self.focus_epoch));
         self.plan_from = transcript.clone();
         self.plan_partial = partial;
         self.plan_at = t;
+        let observation = self.obs.clone().expect("a plan follows a look");
+        let after = |then: Option<Num>| then.map(|then| (observation.t - then).f()).filter(|s| *s >= 0.0);
+        let since = Since { request: after(self.words_at), screenshot: after(self.kept_shot) };
+        self.plan_shot = (rid.clone(), observation.t);
         let mut out = vec![
-            Effect::Plan(Plan { request: rid.clone(), version: self.version, transcript,
-                                observation: self.obs.clone().expect("a plan follows a look"),
+            Effect::Plan(Plan { request: rid.clone(), version: self.version, transcript, observation,
                                 history: self.history.clone(), partial: partial && !self.at_lull(), first: self.before,
-                                unfinished: self.unfinished.clone() }),
+                                unfinished: self.unfinished.clone(), since }),
             start_timer(&format!("plan:{rid}"), t + self.cfg.plan_timeout),
         ];
         if !partial {
@@ -1224,7 +1386,7 @@ impl Core {
         let still = !self.partial.is_empty() && lx::bare(&self.partial) == said;   // it is still being spoken
         let rest: Vec<Words> = self.segments.iter().filter(|w| lx::bare(&w.text) != said).cloned().collect();
         if !(!said.is_empty() && ev.talk) || !still && rest.len() == self.segments.len() {
-            return self.reply_stands();       // for Kalino, or an utterance since gone on with, or of a request that is over
+            return self.reply_stands();   // for Kalino, or an utterance since gone on with, or of a request that is over
         }
         self.let_go = said.clone();
         self.again_until = ev.t + Num::Float(SAID_AGAIN);
@@ -1253,16 +1415,21 @@ impl Core {
         vec![start_timer(&format!("long:{rid}"), later_of(t, at))]
     }
 
-    /// The plan out can act on nothing any more: it is dropped, its reply too if that is back.
+    /// The plan out can act on nothing any more: it is dropped, its reply too if that is back; one whose actions ran as
+    /// they were read is read to its end, and nothing more of it runs.
     fn void_plan(&mut self, why: &str) -> Vec<Effect> {
         let rid = self.planning.take().expect("a plan is out").0;
+        if self.stream_ends(&rid, why) {
+            return vec![];
+        }
         match self.early_reply.take() {
             Some(_) => vec![Effect::Drop(Dropped { request: rid, reason: why.into() })],
             None => vec![Effect::CancelPlan(CancelPlan { request: rid })],
         }
     }
 
-    /// What the plan's reply was waiting for has come: it is handled now, if it is back.
+    /// What the plan's reply was waiting for has come: it is handled now, if it is back; else the actions read of it so
+    /// far may go (pump, after the event).
     fn reply_stands(&mut self) -> Vec<Effect> {
         match self.early_reply.take() {
             Some(reply) => self.planned(reply),
@@ -1271,13 +1438,43 @@ impl Core {
     }
 
     fn coming(&mut self, ev: &Coming) -> Vec<Effect> {
-        if self.planning.as_ref().is_some_and(|p| p.0 == ev.request) {
+        if self.planning.as_ref().is_some_and(|p| p.0 == ev.request) || self.reading() == Some(&ev.request) {
             self.came_at = ev.t;
         }
         vec![]
     }
 
+    /// The reply to a plan has begun writing its words or a call: once the plan out's has, a long one holds the words
+    /// heard meanwhile (speech). The runtime that tells this tells it of each reply that comes in pieces (thinking).
+    fn began(&mut self, ev: &Began) -> Vec<Effect> {
+        self.pieces = true;
+        if self.planning.as_ref().is_some_and(|p| p.0 == ev.request) {
+            self.began = ev.request.clone();
+        }
+        vec![]
+    }
+
+    /// Whether the plan out has only thought so far: the runtime's replies come in pieces, and it has told nothing of
+    /// this one beginning to write (Began). Where they may come whole, the core cannot tell whether one has only
+    /// thought.
+    pub fn thinking(&self) -> bool {
+        self.pieces && self.planning.as_ref().is_some_and(|p| p.0 != self.began)
+    }
+
+    /// Whether the runtime's replies come in pieces, each told when it begins writing (Began), as it knows from its
+    /// planner: from the first reply of the session on. The 12-24 review, P1-4 (b): the core learned it from the first Began
+    /// alone, so the first long reply of a session held the user's words though it had only thought.
+    pub fn set_pieces(&mut self, pieces: bool) {
+        self.pieces = pieces;
+    }
+
     fn planned(&mut self, ev: Planned) -> Vec<Effect> {
+        if self.stream.as_ref().is_some_and(|s| s.request == ev.request) {
+            if self.stream.as_ref().is_some_and(|s| s.accepted) {
+                return self.stream_in(ev);
+            }
+            self.stream = None;                   // none of its actions went: the reply is taken whole, as before
+        }
         let p = self.planning.clone();
         let current = p.as_ref().is_some_and(|p| ev.request == p.0 && p.1 == self.version && p.2 == self.focus_epoch)
             && !self.paused && !self.cancelled;
@@ -1315,6 +1512,9 @@ impl Core {
             return out;
         }
         self.unfinished = String::new();
+        if self.plan_shot.0 == request {
+            self.kept_shot = Some(self.plan_shot.1);
+        }
         let mut all = vec![Effect::Accepted(Accepted { request: request.into() })];
         all.extend(out);
         all
@@ -1632,12 +1832,17 @@ impl Core {
     /// with no other.
     fn action(&mut self, t: Num, step: &Step, version: i64, el: Option<&Element>) -> Action {
         let yes = if self.yes_for(step) { self.yes.as_ref().expect("checked").0.clone() } else { String::new() };
+        let on = if self.yes_for(step) || !self.yes_on_control(step) { None } else {
+            self.yes.clone().map(|y| (y.3, y.0))
+        };
         self.yes = None;
-        if self.answering.as_ref().is_some_and(|a| !same_step(step, &(a.1).1)) {
+        if self.answering.as_ref().is_some_and(|a| !same_step(step, &(a.1).1) && !self.on_control(&a.1, step)) {
             self.answering = None;                // another step first: the answer read later lets nothing run
             self.after_answer = None;
         }
-        self.stamped(t, step, version, el, &yes)
+        let a = self.stamped(t, step, version, el, &yes);
+        self.consent = on.map_or_else(Default::default, |(on, why)| (a.action_id.clone(), on, why));
+        a
     }
 
     fn stamped(&mut self, t: Num, step: &Step, version: i64, el: Option<&Element>, yes: &str) -> Action {
@@ -1654,6 +1859,15 @@ impl Core {
 
     fn send(&mut self, t: Num, step: Step, version: i64, el: Option<Element>) -> Vec<Effect> {
         let a = self.action(t, &step, version, el.as_ref());
+        if let Some(s) = self.stream.as_mut() {
+            if let Some(after) = s.next.take() {  // the stream's: the runtime runs it as the batch's later steps
+                s.sent.push(a.clone());
+                s.steps += step_parts(&a.kind, &a.args).len();
+                let more = !(s.complete && s.queue.is_empty());
+                let next = s.queue.front().and_then(|q| step_parts(&q.kind, &q.args).into_iter().next());
+                self.streaming = (a.action_id.clone(), after, more, next);
+            }
+        }
         self.acting = Some(a.clone());
         self.used = true;
         self.stopped = vec![];                    // a step for what was asked since the stop: "continue" is for that now
@@ -1675,6 +1889,9 @@ impl Core {
         if a.action_id == self.returning {        // no step of the model's: it sees what came of it
             let look = ev.look.clone().map(|l| (a.action_id.clone(), l));
             return self.cycle(ev.t, "answered", look);
+        }
+        if self.stream.as_ref().is_some_and(|s| s.sent.last().is_some_and(|x| x.action_id == a.action_id)) {
+            return self.stream_ran(ev, a);
         }
         let (mut status, mut reason) = (ev.status.clone(), ev.reason.clone());
         if status == "refused" && (a.version != self.version || !self.fresh()) {
@@ -1701,7 +1918,7 @@ impl Core {
             "refused" => {
                 let step = Step { kind: a.kind.clone(), target: a.target.clone(), args: a.args.clone(),
                                   label: a.label.clone(), ..Step::default() };
-                self.left_to_user(&reason, step, &a.window)
+                self.left_to_user(ev.t, &reason, step, &a.window, &a.action_id)
             }
             _ => self.strike(ev.t, &tr("“{label}” did not work", &[("label", &a.label)])),
         }
@@ -1720,6 +1937,295 @@ impl Core {
         let mut out = if self.planning.is_some() { self.void_plan("the screen changed again") } else { vec![] };
         out.extend(self.cycle(ev.t, "moved", None));
         out
+    }
+
+    // --------------------------------------------------- streamed replies
+
+    /// The plan whose reply's actions run as they are read, while that reply is still coming.
+    fn reading(&self) -> Option<&String> {
+        self.stream.as_ref().filter(|s| s.accepted && !s.complete).map(|s| &s.request)
+    }
+
+    /// The next action of the reply in flight is read whole. It waits its turn (pump); a reply from words still being
+    /// spoken, but for one asked at a lull, is taken whole as before (tentative). Nothing of a reply is read after it
+    /// is in, or after an action of it could not be read.
+    fn streamed(&mut self, ev: &Streamed) -> Vec<Effect> {
+        let ours = self.stream.as_ref().is_some_and(|s| s.request == ev.request);
+        if !ours {
+            let current = self.planning.as_ref().is_some_and(|p| p.0 == ev.request && p.1 == self.version
+                                                              && p.2 == self.focus_epoch);
+            if !current || self.paused || self.cancelled || self.plan_partial && !self.at_lull() {
+                return vec![];
+            }
+            self.stream = Some(Stream { request: ev.request.clone(), ..Stream::default() });
+        }
+        let s = self.stream.as_mut().expect("its stream");
+        if s.complete || s.unread > 0 {
+            return vec![];
+        }
+        match &ev.step {
+            Some(step) => {
+                s.read.push(step.clone());
+                if s.over.is_none() {
+                    s.queue.push_back(step.clone());
+                }
+            }
+            None => {
+                s.unread = 1;
+                s.broken = ev.error.clone();
+            }
+        }
+        vec![]                                    // it goes when it may (pump)
+    }
+
+    /// Whether the stream's actions may go now: as a step of the whole reply would (planned, decide) — the plan the
+    /// current one (or its reply in and the batch not ended since), from finished words heard as they are now, read to
+    /// be for Kalino, the screen at rest as the plan saw it, no answer to a question being read, the user not stopped.
+    fn may_stream(&self) -> bool {
+        let Some(s) = &self.stream else { return false };
+        let current = match &self.planning {
+            Some(p) => p.0 == s.request && p.1 == self.version && p.2 == self.focus_epoch,
+            None => s.complete && s.accepted,
+        };
+        current && s.over.is_none() && !self.paused && !self.cancelled && !self.plan_partial && self.fresh()
+            && self.unsettled.is_none() && !self.unread(&self.plan_from) && self.answering.is_none()
+            && self.observing.is_none() && self.probing.is_none() && self.judging.is_none()
+    }
+
+    /// One action at a time: the stream's next goes once nothing else is under way and it may (may_stream); with none
+    /// left to go once the reply is in, the batch ends (finish_stream). Run after every event (handled), the one place a
+    /// stream goes on or ends: a next action that cannot go (a control not there, one put to the user) ends the batch
+    /// here too.
+    fn pump(&mut self, t: Num) -> Vec<Effect> {
+        let mut out = vec![];
+        while let Some(s) = &self.stream {
+            if self.acting.is_some() || self.settling.is_some() {
+                break;
+            }
+            if s.over.is_none() && !s.queue.is_empty() {
+                if !self.may_stream() {
+                    break;
+                }
+                out.extend(self.send_next(t));
+                continue;
+            }
+            if s.accepted && s.complete {
+                out.extend(self.finish_stream(t));
+            }
+            break;
+        }
+        out
+    }
+
+    /// The stream's next action, checked as decide checks a step: a control it names that is not there ends the batch;
+    /// one this release leaves to the user ends it too, and is put to them; else it goes (commit). The first one to go,
+    /// or to be put to the user, makes the reply one the core acts on (Accepted).
+    fn send_next(&mut self, t: Num) -> Vec<Effect> {
+        let s = self.stream.as_mut().expect("a stream");
+        let step = s.queue.pop_front().expect("one to send");
+        let (first, request, after) = (!s.accepted, s.request.clone(), s.steps);
+        s.accepted = true;
+        let mut out = if first {
+            self.unfinished = String::new();
+            if self.plan_shot.0 == request {
+                self.kept_shot = Some(self.plan_shot.1);
+            }
+            vec![Effect::Accepted(Accepted { request: request.clone() })]
+        } else {
+            vec![]
+        };
+        if self.status == "offline" {
+            self.status = "working";
+        }
+        self.offline_tries = 0;
+        let version = self.version;
+        let el = self.element_of(&step);
+        if ELEMENT_BOUND.contains(&step.kind.as_str()) && el.is_none() {
+            self.stream_over("failed", &tr("The control the model pointed at is not there", &[]));
+            return out;
+        }
+        let why = self.blocked(&step, el.as_ref());
+        if !why.is_empty() {
+            self.stream_over("refused", &why);
+            out.extend(self.record_ran());
+            out.extend(self.refuse_step(t, step, version, el, &why));
+            return out;
+        }
+        self.stream.as_mut().expect("a stream").next = Some(after);
+        out.extend(self.commit(t, step, version, el));
+        out
+    }
+
+    /// The batch ends here: nothing more of it runs, the rest of its reply is read and not run.
+    fn stream_over(&mut self, status: &str, why: &str) {
+        if let Some(s) = self.stream.as_mut() {
+            if s.over.is_none() {
+                s.over = Some((status.into(), why.into()));
+            }
+            s.queue.clear();
+            s.next = None;
+        }
+    }
+
+    /// Whatever voids the plan `request` ends its stream: nothing more of it runs, `why` the batch's word for it. True
+    /// where the stream had begun (an action of it went, or was put to the user): its reply is read to its end, for the
+    /// conversation, so the plan is not given up; else the stream goes with the plan.
+    fn stream_ends(&mut self, request: &str, why: &str) -> bool {
+        let Some(s) = self.stream.as_ref().filter(|s| s.request == request) else { return false };
+        if !s.accepted {
+            self.stream = None;
+            return false;
+        }
+        self.stream_over("rejected", why);
+        true
+    }
+
+    /// A streamed action is back: what of it ran counts for the batch, and the next one goes; one that did not run all
+    /// through ends the batch, and one the runtime refused for the control under its click is put to the user (the
+    /// batch recorded before it, as what ran).
+    fn stream_ran(&mut self, ev: &Executed, a: Action) -> Vec<Effect> {
+        let (mut status, mut reason) = (ev.status.clone(), ev.reason.clone());
+        if status == "refused" && (a.version != self.version || !self.fresh()) {
+            (status, reason) = ("rejected".into(), "stale_version".into());   // as executed: new words meanwhile
+        }
+        let parts = step_parts(&a.kind, &a.args).len();
+        let s = self.stream.as_mut().expect("its stream");
+        s.answered += 1;
+        match status.as_str() {
+            "done" => {
+                s.ran += parts;
+                s.done += 1;
+                if !reason.is_empty() {
+                    s.told.push(reason);
+                }
+                s.look = ev.look.clone().filter(|_| a.expect.is_empty()).map(|l| (a.action_id.clone(), l));
+                self.checking = if a.version == self.version { Some(a.clone()) } else { None };
+                self.check_failures = 0;
+            }
+            "refused" => {
+                self.stream_over("refused", &reason);
+                let mut out = self.record_ran();
+                self.history.push(Record { action: a.clone(), status: status.clone(), reason: reason.clone() });
+                if self.cancelled {
+                    return out;
+                }
+                let step = Step { kind: a.kind.clone(), target: a.target.clone(), args: a.args.clone(),
+                                  label: a.label.clone(), ..Step::default() };
+                out.extend(self.left_to_user(ev.t, &reason, step, &a.window, &a.action_id));
+                return out;
+            }
+            _ => {
+                let (n, why) = match ran_in_part_of(&reason) {
+                    Some((n, _, why)) => (n, why),
+                    None => (0, reason),
+                };
+                s.ran += n;
+                if s.over.is_none() {
+                    s.over = Some((status, why));
+                }
+                s.queue.clear();
+            }
+        }
+        vec![]                                    // the next goes, or the batch ends, as it may (pump)
+    }
+
+    /// The reply is in, whole or broken: nothing more of it is read. Steps it has that were not read as it came go
+    /// after the others; a reply that broke off ends the batch.
+    fn stream_in(&mut self, ev: Planned) -> Vec<Effect> {
+        if self.planning.as_ref().is_some_and(|p| p.0 == ev.request) {
+            self.planning = None;
+        }
+        let s = self.stream.as_mut().expect("its stream");
+        s.complete = true;
+        if !ev.error.is_empty() {
+            if s.unread == 0 {
+                s.unread = 1;                     // the action it was writing when it broke
+                s.broken = ev.error.clone();
+            }
+            s.queue.clear();
+        } else if let Some(step) = ev.decision.as_ref().filter(|d| d.kind == "act").and_then(|d| d.step.as_ref()) {
+            s.label = step.label.clone();
+            let read: Vec<(String, Json)> = s.read.iter().flat_map(|r| step_parts(&r.kind, &r.args)).collect();
+            let whole = step_parts(&step.kind, &step.args);
+            if s.unread == 0 && whole.len() > read.len() && whole[..read.len()] == read[..] {
+                let rest: Vec<Value> = whole[read.len()..].iter().map(|(k, a)| json!({"kind": k, "args": a})).collect();
+                let more = if rest.len() == 1 {
+                    let (kind, args) = whole[read.len()].clone();
+                    Step { kind, args, label: step.label.clone(), ..Step::default() }
+                } else {
+                    Step { kind: "seq".into(), args: Json::from_iter([("steps".to_string(), Value::Array(rest))]),
+                           label: step.label.clone(), ..Step::default() }
+                };
+                s.read.push(more.clone());
+                if s.over.is_none() {
+                    s.queue.push_back(more);
+                }
+            }
+        }
+        if ev.error.is_empty() {
+            self.unanswered = 0;
+        }
+        vec![]                                    // what is left goes, or the batch ends, as it may (pump)
+    }
+
+    /// What of the batch ran so far, recorded as one action as run_action records a batch that ran all through: before
+    /// the step after it is put to the user. The actions that ran alone: the 12-24 review, P1-2, the record held every action
+    /// read, the one put to the user and those after it too. Nothing where nothing ran.
+    fn record_ran(&mut self) -> Vec<Effect> {
+        let Some(s) = self.stream.as_mut() else { return vec![] };
+        s.recorded = true;
+        if s.done == 0 {
+            return vec![];
+        }
+        let reason = s.told.join(" ");
+        let action = ran_action(s);
+        self.history.push(Record { action, status: "done".into(), reason });
+        vec![]
+    }
+
+    /// The batch is over: its reply is in and nothing more of it runs. It is recorded as one action, the status and
+    /// why run_action gives a batch (unless a refusal recorded it already), and the step ends as a batch's does: done,
+    /// the screen is checked and the next plan asked for; held back by the gate, looked at again; failed, a strike.
+    fn finish_stream(&mut self, t: Num) -> Vec<Effect> {
+        let s = self.stream.take().expect("a stream");
+        if s.recorded || s.sent.is_empty() {
+            return self.cycle(t, "streamed", None);    // a want_cycle from what voided it, if any
+        }
+        let all = s.read.iter().map(|r| step_parts(&r.kind, &r.args).len()).sum::<usize>() + s.unread;
+        // an action sent whose answer never came (the desktop's link went down): whether it ran is not known
+        let unknown: usize = s.sent[s.answered.min(s.sent.len())..].iter().map(|a| step_parts(&a.kind, &a.args).len()).sum();
+        let (status, reason) = match &s.over {
+            _ if s.ran >= all => ("done".to_string(), s.told.join(" ")),
+            Some((status, why)) if unknown > 0 => (status.clone(), not_known(s.ran, unknown, all, why)),
+            None => ("failed".to_string(), ran_in_part(s.ran, all, &s.broken)),
+            Some((status, why)) => (status.clone(), if s.ran > 0 { ran_in_part(s.ran, all, why) } else { why.clone() }),
+        };
+        let action = batch_action(&s);
+        let label = action.label.clone();
+        self.history.push(Record { action: action.clone(), status: status.clone(), reason });
+        if self.cancelled {
+            return vec![];
+        }
+        if s.over.is_none() || status == "done" {
+            if action.kind != "wait" {            // as decide: a batch that goes round stops
+                let key = serde_json::json!([action.kind, action.target, action.args]);
+                let key = kalino_base::json::dumps(&kalino_models::values::sorted(&key), kalino_base::json::WIRE);
+                let image = self.obs.as_ref().map_or(String::new(), |o| o.image.clone());
+                self.steps_run.push((key, image));
+                let keys: Vec<&String> = self.steps_run.iter().map(|(k, _)| k).collect();
+                let (p, n) = period(&keys);
+                if self.cfg.max_round != 0 && (n * p) as i64 >= self.cfg.max_round && self.came_back(p) {
+                    self.steps_run = vec![];
+                    return self.stuck(&lx::round_line(p, n), "");
+                }
+            }
+            let look = if status == "done" && s.ran == s.steps { s.look.clone() } else { None };
+            return self.cycle(t, "check", look);
+        }
+        if status == "rejected" {
+            return self.cycle(t, "rejected", None);
+        }
+        self.strike(t, &tr("“{label}” did not work", &[("label", &label)]))
     }
 
     // ------------------------------------------------------------- world
@@ -1761,7 +2267,11 @@ impl Core {
             self.bridge_up = false;
             let mut out = vec![];
             if let Some(p) = self.planning.take() {
-                out.push(Effect::CancelPlan(CancelPlan { request: p.0 }));
+                if !self.stream_ends(&p.0, "revoked") {
+                    out.push(Effect::CancelPlan(CancelPlan { request: p.0 }));
+                }
+            } else if let Some(r) = self.stream.as_ref().map(|s| s.request.clone()) {
+                self.stream_ends(&r, "revoked");
             }
             self.observing = None;
             self.unsettled = None;
@@ -1806,6 +2316,16 @@ impl Core {
             self.observing = None;
             return self.strike(ev.t, &tr("The screen could not be read", &[]));
         }
+        if let Some(rid) = self.reading().filter(|r| name == format!("plan:{r}")).cloned() {
+            // a reply whose actions run as they are read: given up once it stops coming, what ran of it recorded
+            let more = self.cfg.plan_timeout / Num::Int(3);
+            if ev.t - self.came_at < more {
+                return vec![start_timer(name, ev.t + more)];
+            }
+            let mut out = vec![Effect::CancelPlan(CancelPlan { request: rid.clone() })];
+            out.extend(self.stream_in(Planned { t: ev.t, request: rid, decision: None, error: Trouble::TIMEOUT.into() }));
+            return out;
+        }
         if let Some(rid) = plan.clone().filter(|p| name == format!("plan:{p}") && self.early_reply.is_none()) {
             let more = self.cfg.plan_timeout / Num::Int(3);
             if ev.t - self.came_at < more {      // still being written
@@ -1838,6 +2358,35 @@ impl Core {
     }
 }
 
+/// The batch a stream made, as one action stamped as its first was: every action its reply gave that was read whole, in
+/// order (a seq of their steps where there are several), labelled with the reply's words for them.
+fn batch_action(s: &Stream) -> Action {
+    let first = s.sent.first().cloned().unwrap_or_default();
+    if s.read.len() == 1 && s.sent.len() == 1 {
+        return first;
+    }
+    let parts: Vec<Value> = s.read.iter().flat_map(|r| step_parts(&r.kind, &r.args))
+        .map(|(kind, args)| json!({"kind": kind, "args": args})).collect();
+    let label = if s.label.is_empty() { first.label.clone() } else { s.label.clone() };
+    Action { kind: "seq".into(), target: String::new(), args: Json::from_iter([("steps".to_string(), Value::Array(parts))]),
+             expect: Json::new(), label, frame: None, ..first }
+}
+
+/// The actions of a stream that ran (the first `done` sent), as one action stamped as its first was: a seq of their
+/// steps where there are several, labelled as the batch is.
+fn ran_action(s: &Stream) -> Action {
+    let ran = &s.sent[..s.done.min(s.sent.len())];
+    let first = ran.first().cloned().unwrap_or_default();
+    if ran.len() == 1 {
+        return first;
+    }
+    let parts: Vec<Value> = ran.iter().flat_map(|a| step_parts(&a.kind, &a.args))
+        .map(|(kind, args)| json!({"kind": kind, "args": args})).collect();
+    let label = if s.label.is_empty() { first.label.clone() } else { s.label.clone() };
+    Action { kind: "seq".into(), target: String::new(), args: Json::from_iter([("steps".to_string(), Value::Array(parts))]),
+             expect: Json::new(), label, frame: None, ..first }
+}
+
 /// When an event came.
 fn time(ev: &Event) -> Num {
     match ev {
@@ -1848,6 +2397,7 @@ fn time(ev: &Event) -> Num {
         Event::Choice(e) => e.t,
         Event::Observed(e) => e.t,
         Event::Coming(e) => e.t,
+        Event::Began(e) => e.t,
         Event::Planned(e) => e.t,
         Event::Probed(e) => e.t,
         Event::DoneChecked(e) => e.t,

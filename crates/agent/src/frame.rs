@@ -1,6 +1,6 @@
 //! A picture of the screen and how two of them differ: the box that changed, whether that counts as a change, and
 //! the 32-pixel squares that changed, cut out side by side in a strip of their own (the core's Canvas in
-//! kalino/base/frames.py puts them back). The same rules as the Mac agent's (client/mac/Sources/KalinoCore).
+//! crates/base/src/frames.rs puts them back). The same rules as the Mac agent's (client/mac/Sources/KalinoCore).
 
 /// Four bytes a pixel, BGRA as the screen hands it over, rows one after another with no gap. A frame always has pixels:
 /// new() refuses a size with none, and the frames cut here from another (a strip of its squares, a band of a strip, the
@@ -34,7 +34,7 @@ impl Frame {
     }
 }
 
-/// The square of pixels one token of the model covers (16-pixel patches merged 2x2): TILE in kalino/base/frames.py.
+/// The square of pixels one token of the model covers (16-pixel patches merged 2x2).
 pub const TILE: usize = 32;
 
 /// A box of the screen in pixels, x1 and y1 one past its last column and row.

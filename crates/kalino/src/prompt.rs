@@ -1,7 +1,6 @@
 //! kalino in a terminal, before a session begins: the lines it says, one column in as Claude Code's are; a step under
 //! way, with its turning mark, and one done, with its ✓; a question and its typed answer; one picked from a list with
-//! the arrow keys; and a list of things to come, each ticked as it does. The same lines, rows and keys as the Python
-//! core's (kalino/prompt.py), written through the terminal of screen.
+//! the arrow keys; and a list of things to come, each ticked as it does. Written through the terminal of screen.
 
 use crate::screen::{self, Key};
 use kalino_base::lang::tr;
@@ -120,10 +119,19 @@ pub fn done(text: &str, seconds: Option<f64>) {
 
 /// Waits until finished(), saying meanwhile what is under way: a turning mark, `label` (as it is by then), then how
 /// `far` it is, or `…` and the seconds since `began` when that cannot be told (an empty `far`); redrawn in place on a
-/// terminal, elsewhere each label once. Nothing when it is finished already.
-pub fn under_way(label: &dyn Fn() -> String, finished: &dyn Fn() -> bool, began: Instant, far: &dyn Fn() -> String) {
+/// terminal, elsewhere each label once. Nothing when it is finished already. The lines `news` gives (each once, as it
+/// comes) are said above it, the last of them once it is finished too.
+pub fn under_way(label: &dyn Fn() -> String, finished: &dyn Fn() -> bool, began: Instant, far: &dyn Fn() -> String,
+                 news: &dyn Fn() -> Vec<String>) {
     let (mut turn, mut said) = (0usize, String::new());
     while !finished() {
+        let lines = news();
+        if !lines.is_empty() && turn > 0 && screen::tty() {
+            screen::write("\r\x1b[K");           // the turning row, given to them
+        }
+        for line in lines {
+            say(&line);
+        }
         let now = label();
         if screen::tty() {
             let how = far();
@@ -141,6 +149,9 @@ pub fn under_way(label: &dyn Fn() -> String, finished: &dyn Fn() -> bool, began:
     }
     if turn > 0 && screen::tty() {
         screen::write("\r\x1b[K");
+    }
+    for line in news() {
+        say(&line);
     }
 }
 

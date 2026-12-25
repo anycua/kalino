@@ -1,10 +1,10 @@
 //! The parts of a screenshot that changed since the screen the model was last shown, on the grid the model reads
 //! pictures in, each cut out as a picture of its own (the planner's delta frames); the screen as an agent sends it in
 //! squares, put back together (Canvas); a glance at a screen, to tell whether it came back to where it was; and a
-//! picture shrunk, or a part of it enlarged, for the model. The port of Python's kalino/base/frames.py, without numpy
-//! and Pillow: a picture is the agent crate's Frame (four bytes a pixel, BGRA, alpha always 255 here), written as the
-//! agents write theirs (its picture module: PNG fast, JPEG at quality 95 with no chroma subsampling), and resized by
-//! Pillow's own two-pass convolution, ported to the bit, so a picture resized here has the pixels Python's had.
+//! picture shrunk, or a part of it enlarged, for the model. Neither numpy nor Pillow is used: a picture is the agent
+//! crate's Frame (four bytes a pixel, BGRA, alpha always 255 here), written as the agents write theirs (its picture
+//! module: PNG fast, JPEG at quality 95 with no chroma subsampling), and resized by Pillow's own two-pass convolution,
+//! ported to the bit, so a picture resized here has the pixels Pillow gives.
 //!
 //! Qwen's vision encoder turns each 32x32 square of a picture into one token, so a whole 1920x1080 screenshot costs
 //! about 2040 tokens of prefill at every step, though an action usually changes a small part of the screen. A delta

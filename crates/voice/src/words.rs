@@ -1,6 +1,6 @@
-//! The words a context names to the recognizer, read as the core reads them (kalino/voice/recognizer.py): a context
+//! The words a context names to the recognizer: a context
 //! of the form HOTWORDS + "Preview, Downloads", the label and the marks between the words taken from the core's
-//! kalino/base/languages.json; where a transcript recites that list back; and two measures of a transcript, its
+//! crates/languages.json; where a transcript recites that list back; and two measures of a transcript, its
 //! syllables and its letters.
 
 use crate::classes::{has, SPACES};
@@ -11,7 +11,7 @@ use unicode_categories::UnicodeCategories;
 pub const ECHO: usize = 4;          // this many hotwords in a row, in the context's order, are the context recited
 pub const HOT_LIMIT: usize = 32;    // a context names at most this many words
 const CONTEXT_LANGUAGE: &str = "zh"; // the context the recognizer was measured with is written in it
-const LANGUAGES: &str = include_str!("../../../kalino/base/languages.json");
+const LANGUAGES: &str = include_str!("../../languages.json");
 
 struct Marks {
     label: String,      // HOTWORDS: what a context that names words starts with

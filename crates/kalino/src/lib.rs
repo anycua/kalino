@@ -1,5 +1,4 @@
-//! The kalino program, the Rust port of Python's application layer (kalino/cli.py, start.py, session.py, choose.py,
-//! prompt.py, menu.py, providers.py): its command line, the questions it asks in a terminal, the model picked and
+//! The kalino program: its command line, the questions it asks in a terminal, the model picked and
 //! kept, the sign-in, and the start up to the session, which the engine runs.
 //!
 //! The modules, each using only those above it: the terminal (screen), a command line read as argparse reads it

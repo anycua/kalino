@@ -127,7 +127,7 @@ public struct TriggerKey {
     }
 }
 
-/// The core's states: the id /show sends with each status line (kalino/base/protocol.py, Overlay).
+/// The core's states: the id /show sends with each status line (crates/base/src/protocol.rs, Overlay).
 public enum CoreState: String, CaseIterable {
     case listening = "Listening"
     case acting = "Acting"

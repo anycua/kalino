@@ -29,6 +29,7 @@
 
 ## 🔥 News
 
+- 🎉 **2026-12-25** Kalino 0.2.1 takes up to 12 steps a reply and checks each click before it lands.
 - 🎉 **2026-12-23** Kalino 0.2.0 is one compiled program on Linux, macOS and Windows.
 - 🎉 **2026-12-21** We released Kalino 0.1.0 on [PyPI](https://pypi.org/project/kalino/) for macOS and Linux, with your ChatGPT plan, an API key or your own server.
 - 🌐 **2026-12-21** We opened [heykalino.com](https://heykalino.com), with the [docs](https://heykalino.com/docs/).

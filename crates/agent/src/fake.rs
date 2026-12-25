@@ -1,7 +1,7 @@
 //! A stand-in desktop for tests and for `kalino-agent --fake`, the same as the Mac agent's FakeDesktop: a 640 by
 //! 400 screen that answers actions the way an app would, a little later and in two redraws (a click draws a square
 //! where it landed, typing draws a line of text, a key draws a mark in the corner), two windows, and a microphone
-//! playing a tone. The core's client (kalino/desktop/agent.py) is tested against it.
+//! playing a tone. The core's client (crates/desktop/src/agent.rs) is tested against it.
 
 use crate::action::Action;
 use crate::desktop::Desktop;

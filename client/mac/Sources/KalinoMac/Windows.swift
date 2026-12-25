@@ -216,13 +216,82 @@ final class Windows {
     private static let framing: [String] = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute,
                                             kAXParentAttribute]
 
-    /// What says something within `reach` points of a point (in points): [{"role", "label", "value", "frame"}], the
-    /// label being the title, else the description. Read breadth first under the smallest element at the point that
-    /// holds the whole reach (its window or web page at most), into the elements that reach into it only, at most
-    /// `limit` of them and for at most `budget` seconds.
-    func near(x: Double, y: Double, reach: Double, limit: Int = 600, budget: Double = 0.15) -> [[String: Any]] {
-        let t0 = monotonic()
-        let area = CGRect(x: x - reach, y: y - reach, width: 2 * reach, height: 2 * reach)
+    /// What says something within reach of a point on the main display (in points): [{"role", "label", "value",
+    /// "frame"}], the label being the title, else the description, read as Nearby.read reads (breadth first, what
+    /// shows on the screen, at most ask.limit elements and for at most ask.budget seconds). Read under the smallest
+    /// element at the point that holds the whole reach (its window or web page at most); when the reach holds the
+    /// whole screen, under what the app in front shows (Nearby.front: its open menus and popovers first, then its
+    /// focused window, read whole, its web page with it).
+    func near(_ ask: NearAsk) -> Nearby {
+        let start = monotonic()
+        let screen = CGDisplayBounds(CGMainDisplayID())
+        guard let area = ask.area(on: screen) else {
+            return Nearby()
+        }
+        let roots = (ask.whole(screen) ? front(on: screen) : nil).flatMap { $0.isEmpty ? nil : $0 }
+            ?? holder(of: area, at: ask.x, ask.y).map { [$0] } ?? []
+        return Nearby.read(from: roots, in: area, screen: screen, limit: ask.limit, budget: ask.budget,
+                           start: start) { seen($0) }
+    }
+
+    /// An element as Nearby reads it: its role, label, value and frame, whether it is selected, what it holds.
+    private func seen(_ el: AXUIElement) -> Nearby.Element<AXUIElement>? {
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(el, Windows.wanted as CFArray, AXCopyMultipleAttributeOptions(),
+                                                     &values) == .success,
+              let v = values as? [Any], v.count == Windows.wanted.count else {
+            return nil
+        }
+        return Nearby.Element(role: v[0] as? String ?? "", label: labelOf(v), value: text(v[3]), frame: frameOf(v),
+                              selected: (v[6] as? Bool) ?? false, children: v[7] as? [AXUIElement] ?? [])
+    }
+
+    private static let holding: [String] = [kAXMenuBarAttribute, kAXChildrenAttribute, kAXWindowsAttribute]
+
+    /// Where a reading of the whole front window starts (Nearby.front), in the app with the keyboard focus: its open
+    /// menus and popovers, then its focused window when some of it shows on `screen`. Nil when no app has the focus,
+    /// or this one has.
+    private func front(on screen: CGRect) -> [AXUIElement]? {
+        guard let app = focusedApp(), app.pid != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        let el = AXUIElementCreateApplication(app.pid)
+        AXUIElementSetMessagingTimeout(el, 0.25)
+        var values: CFArray?
+        var held: [AXUIElement] = []
+        if AXUIElementCopyMultipleAttributeValues(el, Windows.holding as CFArray, AXCopyMultipleAttributeOptions(),
+                                                  &values) == .success,
+           let v = values as? [Any], v.count == Windows.holding.count {
+            let bar = v[0] as CFTypeRef
+            if CFGetTypeID(bar) == AXUIElementGetTypeID() {
+                held.append(bar as! AXUIElement)
+            }
+            held += (v[1] as? [AXUIElement] ?? []) + (v[2] as? [AXUIElement] ?? [])
+        }
+        return Nearby.front(app: held, window: shownWindow(of: app.pid, on: screen), same: { CFEqual($0, $1) }) {
+            seen($0)
+        }
+    }
+
+    private static let placing: [String] = [kAXPositionAttribute, kAXSizeAttribute]
+
+    /// The focused window of the app `pid`, when some of it shows on `screen`.
+    private func shownWindow(of pid: pid_t, on screen: CGRect) -> AXUIElement? {
+        guard let window = focusedWindowElement(pid) else {
+            return nil
+        }
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(window, Windows.placing as CFArray, AXCopyMultipleAttributeOptions(),
+                                                     &values) == .success,
+              let v = values as? [Any], v.count == 2, let o = point(v[0]), let s = size(v[1]),
+              overlap(CGRect(origin: o, size: s), screen) != nil else {
+            return nil
+        }
+        return window
+    }
+
+    /// The smallest element at a point (in points) that holds the whole of `area`: its window or web page at most.
+    private func holder(of area: CGRect, at x: Double, _ y: Double) -> AXUIElement? {
         var root = under(x, y)
         for _ in 0..<40 {
             var values: CFArray?
@@ -242,32 +311,7 @@ final class Windows {
             }
             root = (parent as! AXUIElement)
         }
-        var queue: [AXUIElement] = root.map { [$0] } ?? []
-        var out: [[String: Any]] = []
-        var read = 0
-        while !queue.isEmpty && read < limit && monotonic() - t0 < budget {
-            let el = queue.removeFirst()
-            read += 1
-            var values: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(el, Windows.wanted as CFArray, AXCopyMultipleAttributeOptions(),
-                                                         &values) == .success,
-                  let v = values as? [Any], v.count == Windows.wanted.count else {
-                continue
-            }
-            let frame = frameOf(v)
-            if let frame, !frame.intersects(area) {
-                continue                         // nor what it holds: off the reach
-            }
-            if let children = v[7] as? [AXUIElement] {
-                queue.append(contentsOf: children)
-            }
-            let (label, value) = (labelOf(v), text(v[3]))
-            guard let frame, !label.isEmpty || !value.isEmpty else {
-                continue
-            }
-            out.append(["role": v[0] as? String ?? "", "label": label, "value": value, "frame": box(frame)])
-        }
-        return out
+        return root
     }
 
     /// The deepest element at a point of the screen. Our own windows are looked through: when the point hits one,
@@ -394,6 +438,51 @@ final class Windows {
         case .none:
             throw AgentError.unable("no app named \(name)")
         }
+    }
+
+    /// Bring forward the window a click at `point` would land in, where it is an app's window behind the one in front:
+    /// a click on a window behind brings it forward and goes no further in many apps (Chrome's pages among them), and
+    /// would be lost (a run of 12-25: Gmail on a Google page behind Finder came forward and did not open). Nothing
+    /// where the first thing at the point, front to back, is the window in front, a menu, a popover or anything else
+    /// above the apps' windows, or one of this agent's own. True where that window is in front within `within` s; the
+    /// click goes either way.
+    @discardableResult
+    func bringForward(at point: CGPoint, within: Double = 0.5) -> Bool {
+        let me = Int(ProcessInfo.processInfo.processIdentifier)
+        guard let hit = onScreen().first(where: { w, _, box in
+            box.contains(point) && (w[kCGWindowOwnerPID as String] as? Int) != me
+        }), hit.level == 0, let number = hit.window[kCGWindowNumber as String] as? Int,
+              let owner = hit.window[kCGWindowOwnerPID as String] as? Int else {
+            return false
+        }
+        let id = Windows.hex(CGWindowID(number))
+        if focus().window == id {
+            return true
+        }
+        let pid = pid_t(owner)
+        NSRunningApplication(processIdentifier: pid)?.activate()
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+           let windows = value as? [AXUIElement] {
+            for w in windows {
+                var wid: CGWindowID = 0
+                if _AXUIElementGetWindow(w, &wid) == .success && wid == CGWindowID(number) {
+                    AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                    AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    break
+                }
+            }
+        }
+        let until = monotonic() + within
+        while monotonic() < until {
+            if focus().window == id {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return false
     }
 
     /// Bring an app to the front, opening it if it is not running, as clicking its Dock icon does.

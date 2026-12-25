@@ -1,4 +1,4 @@
-//! Kalino's action protocol, the port of Python's kalino/base/protocol.py. Every message that crosses a boundary is
+//! Kalino's action protocol. Every message that crosses a boundary is
 //! defined here, once: events go into the core and effects come out of it. A message's JSON form is Python's
 //! json.dumps(to_wire(m), ensure_ascii=False), byte for byte: its fields in their order, each written even when it
 //! holds its default, a number as the int or the float it came as, then "type". The action kinds and the args each
@@ -307,6 +307,16 @@ pub struct Observation {
     pub image: String,
 }
 
+/// Steps whose keys reach whatever window is in front: they go only with the window they are for in front (the
+/// runtime's held_from, and the agent itself right before it presses them, told that window in the action it is sent).
+pub const PRESSES: [&str; 5] = ["type", "keys", "key_down", "key_up", "set_value"];
+
+/// The window that shows at a point of the screen, of `windows` front to back (an observation's): the first whose frame
+/// holds it.
+pub fn window_at(windows: &[Window], x: f64, y: f64) -> Option<&Window> {
+    windows.iter().find(|w| w.frame.contains(x, y))
+}
+
 impl Observation {
     pub fn window(&self, wid: &str) -> Option<&Window> {
         self.windows.iter().find(|w| w.id == wid)
@@ -394,6 +404,69 @@ pub fn ran_in_part(n: usize, all: usize, why: &str) -> String {
     py::format(RAN_IN_PART, &[("n", &n.to_string()), ("all", &all.to_string()), ("why", why)])
 }
 
+/// Why a batch stops where one of its steps was sent and no answer came (the desktop's link went down): whether those
+/// ran is not known.
+pub const NOT_KNOWN: &str = "the first {n} of its {all} steps ran, whether the next {k} ran is not known, the rest did \
+    not ({why})";
+
+/// NOT_KNOWN said of a batch.
+pub fn not_known(n: usize, k: usize, all: usize, why: &str) -> String {
+    py::format(NOT_KNOWN, &[("n", &n.to_string()), ("k", &k.to_string()), ("all", &all.to_string()), ("why", why)])
+}
+
+/// What NOT_KNOWN says of a batch, read back: the steps that ran, those not known, of how many, and why. None for words
+/// that are not NOT_KNOWN's.
+pub fn not_known_of(reason: &str) -> Option<(usize, usize, usize, String)> {
+    let rest = reason.strip_prefix("the first ")?;
+    let (n, rest) = rest.split_once(" of its ")?;
+    let (all, rest) = rest.split_once(" steps ran, whether the next ")?;
+    let (k, rest) = rest.split_once(" ran is not known, the rest did not (")?;
+    let why = rest.strip_suffix(')')?;
+    Some((n.parse().ok()?, k.parse().ok()?, all.parse().ok()?, why.to_string()))
+}
+
+/// What RAN_IN_PART says of a batch, read back: how many of its steps ran, of how many, and why the rest did not. None
+/// for words that are not RAN_IN_PART's.
+pub fn ran_in_part_of(reason: &str) -> Option<(usize, usize, String)> {
+    let (head, rest) = RAN_IN_PART.split_once("{n}")?;
+    let (between, rest) = rest.split_once("{all}")?;
+    let (before_why, tail) = rest.split_once("{why}")?;
+    let (n, rest) = reason.strip_prefix(head)?.split_once(between)?;
+    let (all, why) = rest.split_once(before_why)?;
+    Some((n.parse().ok()?, all.parse().ok()?, why.strip_suffix(tail)?.to_string()))
+}
+
+/// What the model hears of a wait it asked for, once it is over: how long it lasted. A step that ran says how it ran
+/// where the screen may not show it; the steps of a batch that say so, one after another.
+pub const WAITED: &str = "Waited {seconds} seconds.";
+/// What the model hears of a scroll its executor cut short (kalino_agent_core's MOST_NOTCHES): how far it went.
+pub const SCROLLED: &str = "Scrolled {done} of the {asked} notches asked.";
+
+/// WAITED said of a wait of `seconds`, to a tenth of a second.
+pub fn waited(seconds: f64) -> String {
+    py::format(WAITED, &[("seconds", &format!("{seconds:.1}"))])
+}
+
+/// SCROLLED said of a scroll that went `done` notches of the `asked` (each counted either way).
+pub fn scrolled(done: i64, asked: i64) -> String {
+    py::format(SCROLLED, &[("done", &done.unsigned_abs().to_string()), ("asked", &asked.unsigned_abs().to_string())])
+}
+
+/// The name a click gives what it clicks (its args' "name"), trimmed: a string with something besides spaces in it, or
+/// a number as it is written (a calculator's key 5 given as 5). None for no name, "", spaces, null, true or false, a
+/// list or an object: none of those names a thing, nor stands in for the click's point.
+pub fn named_as(args: &Json) -> Option<String> {
+    match args.get("name")? {
+        Value::String(s) => Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Why a batch stops before a click that gives neither a point nor a name (named_as): nothing says where it goes, and
+/// it is not made where the pointer happens to be.
+pub const NO_TARGET: &str = "click {n} gives neither a point nor a name";
+
 /// Why a batch stops before a click that names what it clicks where neither the control under it nor one near it has
 /// that name after the steps before it (judge's found).
 pub const NAMED_GONE: &str = "the control under click {n} is not {name} after the steps before it";
@@ -402,6 +475,52 @@ pub const NAMED_GONE: &str = "the control under click {n} is not {name} after th
 pub fn named_gone(n: usize, name: &str) -> String {
     py::format(NAMED_GONE, &[("n", &n.to_string()), ("name", name)])
 }
+
+/// Why a batch stops before a click that names what it clicks and gives no point, where the controls of the window in
+/// front were read and none of them has that name (judge's found_in_window).
+pub const NAMED_NOWHERE: &str = "click {n} names {name}, and no control in the window in front has that name";
+/// Why a batch stops before a click that names what it clicks and gives no point, where nothing in the window in front
+/// could be read.
+pub const NAMED_UNREAD: &str = "click {n} names {name} and gives no point, and the controls of the window in front \
+    could not be read";
+
+/// Why a batch stops before a click that names what it clicks where nothing at or near its point has that name and
+/// the window in front holds several things that have it (judge's found).
+pub const NAMED_SEVERAL: &str = "click {n} names {name}, and {count} controls in the window in front have that name, \
+    none of them at or near its point";
+/// Why a batch stops before a click that names what it clicks and gives no point, where the window in front holds
+/// several things that have that name (judge's found_in_window).
+pub const NAMED_SEVERAL_NO_POINT: &str = "click {n} names {name} and gives no point, and {count} controls in the \
+    window in front have that name";
+
+/// Why a batch stops before a click that names what it clicks where what was read near its point, or in the window in
+/// front, was cut short or could not be read, and does not say where the thing of that name is (judge's found).
+pub const NAMED_UNSURE: &str = "click {n} names {name}, and the controls near its point or in the window in front could \
+    not be read in full";
+/// Why a batch stops before a click that names what it clicks, moved onto the thing of that name, where what is at that
+/// point now is not that thing (a menu or another window over it).
+pub const NAMED_COVERED: &str = "click {n} names {name}, and what is at the point of the thing of that name is not it";
+
+/// One of NAMED_GONE, NAMED_NOWHERE, NAMED_UNREAD, NAMED_UNSURE and NAMED_COVERED said of click `n` of a batch (from 1),
+/// its name as written for the model (Python's repr).
+pub fn named_why(why: &str, n: usize, name: &str) -> String {
+    py::format(why, &[("n", &n.to_string()), ("name", &py::repr_str(name))])
+}
+
+/// NAMED_SEVERAL or NAMED_SEVERAL_NO_POINT said of click `n` of a batch (from 1) and the `count` things of its name.
+pub fn named_several(why: &str, n: usize, name: &str, count: usize) -> String {
+    py::format(why, &[("n", &n.to_string()), ("name", &py::repr_str(name)), ("count", &count.to_string())])
+}
+
+/// GET /near?x=&y=&reach=&budget= (the agents' API, crates/agent's agent.rs and controls.rs, and the Mac's): what bears
+/// a name within `reach` of the point (x, y), in logical units, as {"near": [{role, label, value, frame}], "ms": n},
+/// each frame the part of the control that shows. `budget` (NEAR_BUDGET) is how many milliseconds the agent may spend
+/// reading (150 where it is left out); the answer has "partial": true (NEAR_PARTIAL) besides where controls were still
+/// to be read when the budget, or the agent's limit on how many it reads (4 a millisecond), ended the reading: what was
+/// read comes then. A reach whose square covers the screen (window_reach, the diagonal) reads the window with the
+/// keyboard's focus whole, from (NO_POINT, NO_POINT) too, for a click that gives no point. An agent that knows no budget
+/// reads as it did, and its answer is read as before.
+pub use kalino_agent_core::controls::{window_reach, BUDGET as NEAR_BUDGET, NO_POINT, PARTIAL as NEAR_PARTIAL};
 
 /// CHANGED_UNDER said of a batch.
 pub fn changed_under(n: usize, why: &str) -> String {
@@ -447,12 +566,13 @@ pub fn window_bound(kind: &str, args: &Json) -> bool {
 /// other (a shortcut, Enter, Esc) may bring up what the next step goes to: a search field, a new tab, a page.
 const IN_PLACE: &[&str] = &["up", "down", "left", "right", "pageup", "pagedown", "home", "end", "tab", "backspace",
     "delete"];
-/// Select all, cut, paste, bold, italics, underline, with any of these held: in the text the app has the focus in.
-const EDITS: (&[&str], &str) = (&["cmd", "super", "ctrl"], "axvbiu");
+/// Select all, copy, cut, paste, bold, italics, underline, with any of these held: in the text the app has the focus in.
+const EDITS: (&[&str], &str) = (&["cmd", "super", "ctrl"], "acxvbiu");
 
 /// Whether what follows a step may follow at once: it brings nothing new up that the next step would go to (the app
 /// in front takes input in the order it comes). An app opened does; so does a key press, but for the keys that move,
-/// page, erase or edit in place, shift held or not.
+/// page, erase or edit in place, shift held or not. The runtime lets a batch's keys follow what came up only after a
+/// step that is not in place (live's held_from).
 pub fn in_place(kind: &str, args: &Json) -> bool {
     if kind == "keys" {
         let combo = keys::combo(&args.get("combo").map_or(String::new(), py::str_of));
@@ -754,6 +874,15 @@ pub struct Coming {
     pub request: String,
 }
 
+/// The reply to a plan has begun writing: the first piece of its words or of a call has come (what the model thinks is
+/// neither). A runtime whose replies come in pieces tells it, once a reply. This protocol's alone: Python's has none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Began {
+    pub t: Num,
+    pub request: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Planned {
@@ -903,6 +1032,18 @@ pub struct Plan {
     /// what a second look found against the task the model last called done
     #[serde(default)]
     pub unfinished: String,
+    /// how long before the screenshot the user's request and the screenshot before it were: the runtime's, as its clock
+    /// has them (the trace keeps the times they are worked out from)
+    #[serde(skip)]
+    pub since: Since,
+}
+
+/// Seconds from the user's latest words for the request, and from the screenshot before this one that the model has,
+/// to a plan's screenshot: None where there is none, or where the screenshot was taken before the words.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Since {
+    pub request: Option<f64>,
+    pub screenshot: Option<f64>,
 }
 
 /// Before a step planned from unfinished speech runs: how likely is it that the user, once finished, still wants it?
@@ -1050,8 +1191,9 @@ pub struct StartTimer {
     pub at: Num,
 }
 
-/// A plan's reply is a long one (the core's keep_long): the user is shown it being written, and words heard meanwhile
-/// wait for it.
+/// A plan's reply is a long one (the core's keep_long): the user is shown it being written. Words heard meanwhile wait
+/// for it, but while it has only thought, where the runtime tells when a reply begins writing (Began): they start its
+/// step again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Long {
@@ -1136,9 +1278,9 @@ messages!(
     /// What goes into the core.
     Event {
         Start(Start), Speech(Speech), Typed(Typed), Control(Control), Choice(Choice), Observed(Observed),
-        Coming(Coming), Planned(Planned), Probed(Probed), DoneChecked(DoneChecked), YesChecked(YesChecked),
-        TalkChecked(TalkChecked), Executed(Executed), Settled(Settled), FocusChanged(FocusChanged), Link(Link),
-        Timer(Timer),
+        Coming(Coming), Began(Began), Planned(Planned), Probed(Probed), DoneChecked(DoneChecked),
+        YesChecked(YesChecked), TalkChecked(TalkChecked), Executed(Executed), Settled(Settled),
+        FocusChanged(FocusChanged), Link(Link), Timer(Timer),
     }
 );
 
