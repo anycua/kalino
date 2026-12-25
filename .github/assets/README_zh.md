@@ -30,6 +30,7 @@
 ## 🔥 动态
 
 - 🎉 **2026-12-25** Kalino 0.2.1 一次回复最多走 12 步，每次点击前先核对控件。
+- 🎬 **2026-12-25** [实测视频](https://www.youtube.com/watch?v=A-lNqd_bwKo)上线 YouTube：全程语音操作，Kalino 查出两个年份，再用计算器算出相差几年（94 秒）。
 - 🎉 **2026-12-23** Kalino 0.2.0 现在是一个编译好的程序，Linux、macOS、Windows 都能用。
 - 🎉 **2026-12-21** Kalino 0.1.0 发布到 [PyPI](https://pypi.org/project/kalino/)，支持 macOS 和 Linux，可用 ChatGPT 订阅、API key 或自己部署的服务。
 - 🌐 **2026-12-21** 官网 [heykalino.com](https://heykalino.com/zh-cn/) 上线，附[文档](https://heykalino.com/zh-cn/docs/)。
