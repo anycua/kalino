@@ -49,12 +49,19 @@ kalino
 
 ```bash
 curl -LsSf https://heykalino.com/install.sh | sh
+kalino
 ```
 
 Windows 上，在 PowerShell 或 cmd 里运行：
 
 ```powershell
 powershell -ExecutionPolicy ByPass -c "irm https://heykalino.com/install.ps1 | iex"
+```
+
+装完打开一个新的终端窗口，运行：
+
+```powershell
+kalino
 ```
 
 第一次启动会让你选模型：ChatGPT 订阅、API key 或自己部署的服务，还会下载语音模型（约 1 GB，只下一次）。Mac 上另要给终端打开四项权限：屏幕录制、辅助功能、输入监控、麦克风，给齐后自动继续。然后直接说。Mac 上单击右 Command 停止听，连按两下接着听。中文界面：`kalino --lang zh`，设一次就记住。

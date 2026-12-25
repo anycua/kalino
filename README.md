@@ -49,12 +49,19 @@ Without uv, one line installs it, and then you run `kalino`. On Linux or macOS:
 
 ```bash
 curl -LsSf https://heykalino.com/install.sh | sh
+kalino
 ```
 
 On Windows, in PowerShell or cmd:
 
 ```powershell
 powershell -ExecutionPolicy ByPass -c "irm https://heykalino.com/install.ps1 | iex"
+```
+
+Then, in a new terminal:
+
+```powershell
+kalino
 ```
 
 The first start asks which model to use: your ChatGPT plan, an API key or your own server. It also downloads the voice models (about 1 GB, once), and on a Mac it waits while you grant your terminal four permissions: Screen Recording, Accessibility, Input Monitoring and Microphone. Then just speak. On a Mac, tap Right Command to stop listening, twice to listen again.
