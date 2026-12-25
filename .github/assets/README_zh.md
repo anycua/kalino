@@ -52,6 +52,8 @@ curl -LsSf https://heykalino.com/install.sh | sh
 kalino
 ```
 
+提示找不到 `kalino` 的话，重开一个终端窗口再运行。
+
 Windows 上，在 PowerShell 或 cmd 里运行：
 
 ```powershell

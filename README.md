@@ -52,6 +52,8 @@ curl -LsSf https://heykalino.com/install.sh | sh
 kalino
 ```
 
+If the terminal cannot find `kalino`, open a new one and run it there.
+
 On Windows, in PowerShell or cmd:
 
 ```powershell

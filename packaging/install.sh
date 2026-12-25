@@ -2,13 +2,15 @@
 # Kalino on this Linux desktop (or Mac) in one line, its compiled programs:
 #     curl -LsSf <this file's raw address> | sh
 # It finds this system's newest package in the release's SHA256SUMS, downloads it, checks it against its SHA-256,
-# unpacks it into ~/.local/share/kalino/<version>/ and points ~/.local/bin/kalino at it. No root; run it again to
-# update, or to mend an install that lost a file (the link moves to the new version in one step, the old version stays
-# until removed). To remove Kalino: delete ~/.local/bin/kalino and the version folders in ~/.local/share/kalino/ (its
-# settings are in ~/.config/kalino/).
+# unpacks it into ~/.local/share/kalino/<version>/ and points ~/.local/bin/kalino at it. When ~/.local/bin is not on
+# PATH (a Mac's own PATH lacks it), a line in the shell's profile puts it there. No root; run it again to update, or to
+# mend an install that lost a file (the link moves to the new version in one step, the old version stays until removed).
+# To remove Kalino: delete ~/.local/bin/kalino and the version folders in ~/.local/share/kalino/ (its settings are in
+# ~/.config/kalino/), and that line.
 #   KALINO_FROM   where the release is: a URL or a folder with SHA256SUMS and the packages (GitHub's latest release
 #                 by default)
 #   KALINO_BIN    where the kalino link goes (~/.local/bin by default)
+#   KALINO_NO_MODIFY_PATH   set: no profile is changed
 set -eu
 
 FROM=${KALINO_FROM:-https://github.com/anycua/kalino/releases/latest/download}
@@ -50,6 +52,44 @@ whole() {
         fi
     done < "$1/$RECORD"
     [ "$first" = 0 ]
+}
+
+# Puts $BIN on the PATH of every terminal opened from now on, by a line in the file this user's shell reads as it starts
+# (not a second time where the line is), and says how to go on.
+on_path() {
+    dir=$BIN
+    case $BIN in "$HOME"/*) dir="\$HOME${BIN#"$HOME"}" ;; esac
+    line="export PATH=\"$dir:\$PATH\""
+    case ${SHELL:-} in
+        */zsh) file=${ZDOTDIR:-$HOME}/.zshrc ;;
+        */bash)
+            file=$HOME/.bashrc
+            if [ "$(uname -s)" = Darwin ]; then     # a Mac's terminal opens a login shell, which reads the first of these
+                file=$HOME/.bash_profile
+                for f in .bash_profile .bash_login .profile; do
+                    if [ -e "$HOME/$f" ]; then file=$HOME/$f; break; fi
+                done
+            fi ;;
+        */fish)
+            file=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/kalino.fish
+            line="set -gx PATH \"$dir\" \$PATH" ;;
+        *) file=$HOME/.profile ;;
+    esac
+    if [ -z "${KALINO_NO_MODIFY_PATH:-}" ]; then
+        if grep -qsxF -- "$line" "$file" || {
+            mkdir -p "${file%/*}" && {
+                [ ! -s "$file" ] || say ""           # after a last line with no end, too
+                say "# where the kalino command is"
+                say "$line"
+            } >> "$file"
+        } 2> /dev/null; then
+            say "A line in $file puts $BIN on your PATH."
+            say "Open a new terminal window and run: kalino"
+            say "Or start it in this one: $BIN/kalino"
+            return
+        fi
+    fi
+    say "$BIN is not on your PATH: add it (for example: $line in your shell's profile), then run: kalino"
 }
 
 # All of it in one function, called on the last line: a download cut short runs nothing.
@@ -136,7 +176,7 @@ main() {
     say "Kalino $version is in $DATA/$version, and $BIN/kalino runs it."
     case ":$PATH:" in
         *":$BIN:"*) say "Run: kalino" ;;
-        *) say "$BIN is not on your PATH: add it (for example: export PATH=\"$BIN:\$PATH\" in your shell's profile), then run: kalino" ;;
+        *) on_path ;;
     esac
 }
 
