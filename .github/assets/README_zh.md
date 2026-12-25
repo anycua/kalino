@@ -29,9 +29,9 @@
 
 ## 🔥 动态
 
-- 🎉 **2026-12-25** [Kalino 0.2.1](https://github.com/anycua/kalino/releases/tag/v0.2.1) 正式发布：支持批量执行，单次响应最多连续完成 12 步操作，每次点击前自动核验目标控件。
-- 🎬 **2026-12-25** [实测视频](https://www.youtube.com/watch?v=A-lNqd_bwKo)上线 YouTube：全程语音操作，Kalino 查出两个年份，再用计算器算出相差几年（94 秒）。
-- 🎉 **2026-12-23** Kalino 0.2.0 现在是一个编译好的程序，Linux、macOS、Windows 都能用。
+- 🎉 **2026-12-25** 我们发布了 [Kalino 0.2.1](https://github.com/anycua/kalino/releases/tag/v0.2.1)，速度更快，操作更准，一次能连续执行更多步骤。
+- 🎬 **2026-12-25** 我们在 YouTube 上传了实测视频，👉 [看看实操表现](https://www.youtube.com/watch?v=A-lNqd_bwKo)。
+- 🎉 **2026-12-23** 我们发布了 [Kalino 0.2.0](https://github.com/anycua/kalino/releases/tag/v0.2.0)，核心用 Rust 重写，新增 Windows 支持。
 - 🎉 **2026-12-21** Kalino 0.1.0 发布到 [PyPI](https://pypi.org/project/kalino/)，支持 macOS 和 Linux，可用 ChatGPT 订阅、API key 或自己部署的服务。
 - 🌐 **2026-12-21** 官网 [heykalino.com](https://heykalino.com/zh-cn/) 上线，附[文档](https://heykalino.com/zh-cn/docs/)。
 
