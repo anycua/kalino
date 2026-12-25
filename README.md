@@ -29,7 +29,7 @@
 
 ## 🔥 News
 
-- 🎉 **2026-12-25** Kalino 0.2.1 takes up to 12 steps a reply and checks each click before it lands.
+- 🎉 **2026-12-25** Introducing [Kalino 0.2.1](https://github.com/anycua/kalino/releases/tag/v0.2.1): batched execution, up to 12 actions per turn, with target verification before every click.
 - 🎬 **2026-12-25** Our [demo video](https://www.youtube.com/watch?v=VuxPY-w-cfQ) is on YouTube: Kalino looks up two years and works out the gap on a calculator, all by voice (90 s).
 - 🎉 **2026-12-23** Kalino 0.2.0 is one compiled program on Linux, macOS and Windows.
 - 🎉 **2026-12-21** We released Kalino 0.1.0 on [PyPI](https://pypi.org/project/kalino/) for macOS and Linux, with your ChatGPT plan, an API key or your own server.
