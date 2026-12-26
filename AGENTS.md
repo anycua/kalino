@@ -29,7 +29,7 @@
 2. **权限与安全红线（`crates/judge/src/safety.rs`）**：
    - 默认审批列表为 `DEFAULT_ASKS = ["delete", "pay"]`：日常导航、打开网页、切窗、滚屏与**发送消息/提交**零确认直通；仅对不可逆删除、磁盘格式化、破坏性系统命令、破坏性/支付类 MCP 工具与付款转账弹窗审批（带 600 ms 长按蓄力保护）。
 3. **四档语音识别后端**：
-   - 控制中心「更多设置 → `// 语音识别后端`」支持 4 档：`xasr-stream`（默认主力，0 VRAM）、`xasr-offline`（0 VRAM）、`qwen3-torch`（PyTorch BF16 按需拉起，切回 X-ASR 100% 释放 VRAM）、`custom-api`（自定义 OpenAI 兼容端点，Key 界面脱敏并通过进程级环境变量 `SKYVOX_CUSTOM_STT_KEY` 注入，绝不落命令行）。
+   - 控制中心「更多设置 → `// 语音识别后端`」支持 4 档：`xasr-offline`（默认主力，0 VRAM，71.6 ms 双向高精度）、`xasr-stream`（0 VRAM，36.1 ms 边说边跳字）、`qwen3-torch`（PyTorch BF16 / DirectML ONNX 按需拉起，切回 X-ASR 100% 释放 VRAM）、`custom-api`（自定义 OpenAI 兼容端点，Key 界面脱敏并通过进程级环境变量 `SKYVOX_CUSTOM_STT_KEY` 注入，绝不落命令行）。
 4. **文档与 CLI 一致性**：
    - `README.md` 与 `README_ZH.md` 中的三条 `.\crates\target\release\skyvox.exe start --voice-...` 示例命令受 `skyvox_cli::both_readmes_use_launchable_speech_profiles` 单测校验，修改 README 时必须跑通该测试。
    - `README.md` 保持全英文（仅顶部留切换中文按钮），`README_ZH.md` 保持全中文，末尾合规保留 Apache-2.0 对 `anycua/kalino` 的致谢。

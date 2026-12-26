@@ -1493,23 +1493,23 @@ fn confirm_asr_download(backend: AsrBackend) -> bool {
     let zh = lang::code() == "zh";
     let (heading, note, ok) = match (backend, zh) {
         (AsrBackend::XAsrStream, true) => (
-            "下载 X-ASR 流式模型",
-            "本机尚未安装 X-ASR 流式 INT8 模型（约 125 MB，0 显存实时转写）。\n确认后将从 GitHub Release 下载、校验 SHA-256 并自动启用。",
-            "下载并启用",
+            "按需下载 X-ASR 流式模型",
+            "X-ASR 流式 INT8（约 121 MB，0 显存边说边出字）未包含在安装包中。\n确认后将从 GitHub Release 单独下载、校验 SHA-256 并自动切换。",
+            "下载并切换",
         ),
         (AsrBackend::XAsrStream, false) => (
             "Download X-ASR Streaming model",
-            "X-ASR Streaming INT8 (~125 MB, 0 VRAM) is not installed locally.\nConfirm to download from GitHub Releases with SHA-256 verification.",
+            "X-ASR Streaming INT8 (~121 MB, 0 VRAM live captions) is an optional download.\nConfirm to download from GitHub Releases with SHA-256 verification.",
             "Download",
         ),
         (AsrBackend::XAsrOffline, true) => (
-            "按需下载 X-ASR 离线模型",
-            "X-ASR 离线 INT8（约 130 MB，0 显存双向高精度）未包含在安装包中。\n确认后将从 GitHub Release 单独下载、校验 SHA-256 并自动切换。",
-            "下载并切换",
+            "下载 X-ASR 离线模型",
+            "本机尚未安装 X-ASR 离线 INT8 模型（约 125 MB，0 显存 71ms 双向高精度）。\n确认后将从 GitHub Release 下载、校验 SHA-256 并自动启用。",
+            "下载并启用",
         ),
         (AsrBackend::XAsrOffline, false) => (
             "Download X-ASR Offline model",
-            "X-ASR Offline INT8 (~130 MB, 0 VRAM bidirectional) is an optional download.\nConfirm to download from GitHub Releases with SHA-256 verification.",
+            "X-ASR Offline INT8 (~125 MB, 0 VRAM 71ms high-accuracy) is not installed locally.\nConfirm to download from GitHub Releases with SHA-256 verification.",
             "Download",
         ),
         (AsrBackend::Qwen3Torch, true) => (

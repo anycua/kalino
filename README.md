@@ -106,12 +106,12 @@ Talking to a voice agent while watching a video on speakers usually causes two f
 
 ## Speech Engines
 
-Switch between **4 speech recognition tiers** directly inside **Control Center → More settings** without editing config files by hand. Only **`X-ASR Streaming INT8`** is bundled in the installer; optional local models (**`X-ASR Offline INT8`** and **`Qwen3-ASR-0.6B GPU`**) are **never downloaded silently in the background** — SkyVox prompts for your confirmation when you click to use them and downloads them on demand with SHA-256 verification:
+Switch between **4 speech recognition tiers** directly inside **Control Center → More settings** without editing config files by hand. Only **`X-ASR Offline INT8`** is bundled in the installer (highest bidirectional accuracy at just **71.6 ms** short-phrase median, **0 MB VRAM**); optional local models (**`X-ASR Streaming INT8`** and **`Qwen3-ASR-0.6B GPU`**) are **never downloaded silently in the background** — SkyVox prompts for your confirmation when you click to use them and downloads them on demand with SHA-256 verification:
 
 | Backend | Compute &amp; Footprint | Speed (Same-Machine Measured) | Best For |
 | --- | --- | --- | --- |
-| **`X-ASR Streaming INT8`** *(Default)* | Pure Rust CPU · **~295–312 MB RAM** · **0 MB VRAM** | **36.1 ms** tail on 18.2 s utterance · **48 ms** short-phrase P50 | Everyday commands, mixed Chinese/English, gaming or GPU-heavy workloads, live streaming words as you speak. Includes dynamic window hotwords (`Edge`, `T3`, `PR`, `VS Code`, `Cursor`, `GitHub`). |
-| **`X-ASR Offline INT8`** | Pure Rust CPU · **0 MB VRAM** | **71.6 ms** short-phrase P50 · **635 ms** on 18.2 s utterance | Higher single-pass bidirectional accuracy on short/medium utterances while keeping GPU completely free. |
+| **`X-ASR Offline INT8`** *(Default)* | Pure Rust CPU · **~310 MB RAM** · **0 MB VRAM** | **71.6 ms** short-phrase P50 · **635 ms** on 18.2 s utterance | Everyday default: full-utterance bidirectional context for higher Chinese/English accuracy while staying near-instant with zero VRAM usage. Includes dynamic window hotwords (`Edge`, `T3`, `PR`, `VS Code`, `Cursor`, `GitHub`). |
+| **`X-ASR Streaming INT8`** | Pure Rust CPU · **~295–312 MB RAM** · **0 MB VRAM** | **36.1 ms** tail on 18.2 s utterance · **48 ms** short-phrase P50 | Live word-by-word captions while speaking and ultra-low tail latency on long continuous dictation. |
 | **`Qwen3-ASR-0.6B GPU`** | Local GPU (`PyTorch CUDA BF16` server or Rust `ONNX DirectML/CUDA` with `IoBinding` GPU-resident KV cache) | Full local LLM-grade ASR (`3,720 ms` realtime tail / `6,141 ms` batch on 18.2 s utterance) | Long conversational dictation and open vocabulary without curated hotwords. Switching back to X-ASR terminates the local Python server and **releases 100% of VRAM automatically**. |
 | **`Custom OpenAI-Compatible API`** | Remote or self-hosted `/v1/audio/transcriptions` | Depends on provider (Groq, OpenAI, SiliconFlow, self-hosted Whisper, etc.) | Cloud-scale multilingual accuracy or custom Whisper deployments. Configure Base URL, model name, and API key directly in Control Center — keys are **masked in UI** and injected at runtime via **process-scoped environment variable** (`SKYVOX_CUSTOM_STT_KEY`), never passed on command lines. |
 
@@ -161,7 +161,7 @@ Measured on the same Windows 11 machine (**Intel Core i9-13900HX · NVIDIA RTX 5
 ### Option A — Ready-to-Run Windows 11 Release *(Recommended)*
 
 1. Go to the [**Latest Release**](https://github.com/zjc1772665101-source/SkyVox/releases/latest) and choose either package:
-   - **Installer with X-ASR Built In *(Recommended)***: Download **`SkyVox-v1.0.0-Setup.exe`** and double-click to install. Bundles the **X-ASR Streaming INT8** model (`models\zipformer-480ms`, **0 MB VRAM** ready out of the box), requires no admin rights, creates desktop &amp; Start Menu shortcuts with the SkyVox icon, and launches silently into the system tray.
+   - **Installer with X-ASR Offline Built In *(Recommended)***: Download **`SkyVox-v1.0.0-Setup.exe`** and double-click to install. Bundles the **X-ASR Offline INT8** model (`models\zipformer-offline`, **71.6 ms** median, **0 MB VRAM** ready out of the box), requires no admin rights, creates desktop &amp; Start Menu shortcuts with the SkyVox icon, and launches silently into the system tray.
    - **Lightweight Portable ZIP *(No Bundled Models)***: Download **`SkyVox-v1.0.0-windows-x64.zip`**, extract to any folder (e.g. `D:\APP\SkyVox`), and double-click **`Launch-SkyVox.vbs`** for silent tray launch (also used by the built-in auto-updater for fast in-place binary upgrades without re-downloading models).
 2. *(Optional)* Verify file integrity against **`SkyVox-v1.0.0-SHA256SUMS.txt`**:
    ```powershell

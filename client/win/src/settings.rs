@@ -16,16 +16,16 @@ pub type Place = [f64; 4];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AsrBackend {
     #[default]
-    XAsrStream,
     XAsrOffline,
+    XAsrStream,
     Qwen3Torch,
     CustomApi,
 }
 
 impl AsrBackend {
     pub const ALL: [AsrBackend; 4] = [
-        AsrBackend::XAsrStream,
         AsrBackend::XAsrOffline,
+        AsrBackend::XAsrStream,
         AsrBackend::Qwen3Torch,
         AsrBackend::CustomApi,
     ];
@@ -50,7 +50,7 @@ impl AsrBackend {
             "xasr-offline" | "xasr_offline" | "offline" => AsrBackend::XAsrOffline,
             "qwen3-torch" | "qwen3_torch" | "qwen3" | "qwen" => AsrBackend::Qwen3Torch,
             "custom-api" | "custom_api" | "custom" => AsrBackend::CustomApi,
-            _ => AsrBackend::XAsrStream,
+            _ => AsrBackend::XAsrOffline,
         }
     }
 
@@ -212,7 +212,7 @@ pub struct Settings {
     pub island: Option<bool>,
     /// Optional user-dragged top-left origin `[x, y]` in logical units; None means centred at the top.
     pub island_pos: Option<[f64; 2]>,
-    /// Active speech recognition backend (`"xasr-stream"` default).
+    /// Active speech recognition backend (`"xasr-offline"` default).
     pub asr_backend: AsrBackend,
     /// Custom OpenAI-compatible STT API base URL (used when `asr_backend == CustomApi`).
     pub custom_stt_url: String,

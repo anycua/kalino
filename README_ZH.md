@@ -106,12 +106,12 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
 
 ## 语音引擎对比
 
-无需手改配置文件，在 **控制中心 → 更多设置（`更多`）** 即可一键切换四档语音识别后端。安装程序仅内置第 1 档 **`X-ASR 流式 INT8`**；其余本地后端（**`X-ASR 离线 INT8`**、**`Qwen3-ASR-0.6B GPU`**）**绝不会在后台偷偷下载**，仅在你需要使用并点击确认后才单独按需下载并校验 SHA-256：
+无需手改配置文件，在 **控制中心 → 更多设置（`更多`）** 即可一键切换四档语音识别后端。安装程序默认内置准确度更高的 **`X-ASR 离线 INT8`**（短句仅 **71.6 ms**、**0 显存**、整句双向纠错）；其余本地后端（**`X-ASR 流式 INT8`**、**`Qwen3-ASR-0.6B GPU`**）**绝不会在后台偷偷下载**，仅在你需要使用并点击确认后才单独按需下载并校验 SHA-256：
 
 | 语音后端 | 硬件与资源占用 | 同机实测速度 | 适用场景与核心优势 |
 | --- | --- | --- | --- |
-| **`X-ASR 流式 INT8`** *(默认主力)* | 纯 Rust CPU · **~295–312 MB RAM** · **0 MB VRAM** | 18.2 s 长句尾延迟 **36.1 ms** · 短句 P50 **48 ms** | 日常短口令、中英混排、游戏或 GPU 高负载场景，边说边出字。内置当前窗口动态热词偏置（`Edge`、`T3`、`PR`、`VS Code`、`Cursor`、`GitHub`）。 |
-| **`X-ASR 离线 INT8`** | 纯 Rust CPU · **0 MB VRAM** | 短句 P50 **71.6 ms** · 18.2 s 长句 **635 ms** | 不占显存的前提下追求更高准确率，说完后基于整句双向语境一次性纠错解码。 |
+| **`X-ASR 离线 INT8`** *(默认主力)* | 纯 Rust CPU · **~310 MB RAM** · **0 MB VRAM** | 短句 P50 **71.6 ms** · 18.2 s 长句 **635 ms** | 日常主力首选：71 ms 体感几乎瞬时、不占显存，同时基于整句双向语境一次性纠错解码，中英混排准确率显著高于流式。内置当前窗口动态热词偏置（`Edge`、`T3`、`PR`、`VS Code`、`Cursor`、`GitHub`）。 |
+| **`X-ASR 流式 INT8`** | 纯 Rust CPU · **~295–312 MB RAM** · **0 MB VRAM** | 18.2 s 长句尾延迟 **36.1 ms** · 短句 P50 **48 ms** | 追求边说边跳字的实时字幕体验，或十几秒长句极低尾延迟时按需切换。 |
 | **`Qwen3-ASR-0.6B GPU`** | 本机 GPU（官方 `PyTorch CUDA BF16` 服务或纯 Rust `ONNX DirectML/CUDA` + `IoBinding` 显存常驻 KV Cache） | 本地大模型级识别（18.2 s 长句流式尾延迟 `3,720 ms` / 批处理 `6,141 ms`） | 长段口语听写、无预设热词的复杂自由表达。切回 X-ASR 时自动清理本地 Python 服务，**100% 释放显存**。 |
 | **`自定义 OpenAI 兼容 API`** | 远程或自建 `/v1/audio/transcriptions` 接口 | 取决于所选服务商（Groq / OpenAI / 硅基流动 / 自建 Whisper 等） | 需要云端多语种模型或复用自建转写集群。直接在控制中心填写 URL、模型名与 API Key —— 界面**自动脱敏**，运行时通过**进程级环境变量**（`SKYVOX_CUSTOM_STT_KEY`）注入，绝不落盘到进程命令行。 |
 
@@ -161,14 +161,14 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
 ### 方式 A：开箱即用 Release 下载（推荐）
 
 1. 前往 [**Releases 最新版本**](https://github.com/zjc1772665101-source/SkyVox/releases/latest)，按需任选以下安装包：
-   - **一键安装程序 · 内置 X-ASR 流式模型（推荐）**：下载 **`SkyVox-v1.0.0-Setup.exe`** 双击安装。已内置 **X-ASR 流式 INT8** 模型（`models\zipformer-480ms`，**0 显存开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
+   - **一键安装程序 · 内置 X-ASR 离线模型（推荐）**：下载 **`SkyVox-v1.0.0-Setup.exe`** 双击安装。已内置 **X-ASR 离线 INT8** 模型（`models\zipformer-offline`，**71.6 ms / 0 显存双向高精度开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
    - **轻量绿色便携包（不含模型）**：下载 **`SkyVox-v1.0.0-windows-x64.zip`**，解压至任意目录（例如 `D:\APP\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（同时也是内置自动更新器用于原地快速升级程序的轻量包，不会覆盖你已有的本地模型）。
 2. *(可选)* 对照 **`SkyVox-v1.0.0-SHA256SUMS.txt`** 核验安装包哈希：
    ```powershell
    Get-FileHash .\SkyVox-v1.0.0-Setup.exe -Algorithm SHA256
    ```
 3. 运行 `.\skyvox.exe login`（或在 **顶部灵动岛 → 更多设置 → 模型与服务商** 中）登录 ChatGPT 套餐，或配置 Claude / DeepSeek / Gemini / OpenAI / 本地大模型服务。
-4. 随时在 **更多设置** 中一键切换 `X-ASR 流式` / `X-ASR 离线` / `Qwen3 GPU` / `自定义 API`，或点击 **检查更新** 体验内置的 **SHA-256 强校验一键升级**。
+4. 随时在 **更多设置** 中一键切换 `X-ASR 离线` / `X-ASR 流式` / `Qwen3 GPU` / `自定义 API`，或点击 **检查更新** 体验内置的 **SHA-256 强校验一键升级**。
 
 > **立即体验：** 在 Edge 或 Chrome 里外放任意视频，直接说一句 **“暂停视频”**。*（注：无黑框托盘脚本依赖 PowerShell 7 `pwsh.exe`；若本机未安装，可执行 `winget install Microsoft.PowerShell` 或直接运行 `skyvox.exe start`。）*
 

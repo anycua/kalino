@@ -346,10 +346,10 @@ fn stuck_modifiers_self_heal_via_physical_state_and_win_alt_hotkeys_request_menu
 
 #[test]
 fn asr_backend_settings_roundtrip_legacy_compat_and_hit_testing() {
-    // Legacy settings.json without asr_backend or custom_stt_* fields defaults safely to XAsrStream
+    // Legacy settings.json without asr_backend or custom_stt_* fields defaults safely to XAsrOffline
     let legacy = Settings::of(&json!({"always_listen": true}));
-    assert_eq!(legacy.asr_backend, AsrBackend::XAsrStream);
-    assert_eq!(legacy.asr_backend.cli_mode(), "xasr-stream");
+    assert_eq!(legacy.asr_backend, AsrBackend::XAsrOffline);
+    assert_eq!(legacy.asr_backend.cli_mode(), "xasr-offline");
     assert!(legacy.custom_stt_url.is_empty());
     assert!(legacy.custom_stt_model.is_empty());
     assert!(legacy.custom_stt_key.is_empty());

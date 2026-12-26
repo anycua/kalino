@@ -370,8 +370,8 @@ impl SettingsLayout {
                 let seg_w = viewport.w / 4.0;
                 let seg_h = 28.0;
                 asr_segs = Some([
-                    (crate::settings::AsrBackend::XAsrStream, RectF { x: viewport.x, y, w: seg_w, h: seg_h }),
-                    (crate::settings::AsrBackend::XAsrOffline, RectF { x: viewport.x + seg_w, y, w: seg_w, h: seg_h }),
+                    (crate::settings::AsrBackend::XAsrOffline, RectF { x: viewport.x, y, w: seg_w, h: seg_h }),
+                    (crate::settings::AsrBackend::XAsrStream, RectF { x: viewport.x + seg_w, y, w: seg_w, h: seg_h }),
                     (crate::settings::AsrBackend::Qwen3Torch, RectF { x: viewport.x + seg_w * 2.0, y, w: seg_w, h: seg_h }),
                     (crate::settings::AsrBackend::CustomApi, RectF { x: viewport.x + seg_w * 3.0, y, w: seg_w, h: seg_h }),
                 ]);

@@ -1,6 +1,6 @@
 ; SkyVox Windows 11 x64 Installer Script (Inno Setup 6)
-; Build example (with bundled X-ASR Streaming model):
-;   ISCC.exe /DMyAppVersion=1.0.0 /DPayloadDir="path\to\payload" /DXAsrModelDir="path\to\zipformer-480ms" /DOutputDir="path\to\out" SkyVox-Setup.iss
+; Build example (with bundled X-ASR Offline model):
+;   ISCC.exe /DMyAppVersion=1.0.0 /DPayloadDir="path\to\payload" /DXAsrModelDir="path\to\zipformer-offline" /DOutputDir="path\to\out" SkyVox-Setup.iss
 
 #ifndef MyAppVersion
   #define MyAppVersion "1.0.0"
@@ -56,7 +56,7 @@ Name: "autostart"; Description: "Start SkyVox automatically when Windows starts"
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 #ifdef XAsrModelDir
-Source: "{#XAsrModelDir}\*"; DestDir: "{app}\models\zipformer-480ms"; Excludes: "test_onnx.py"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#XAsrModelDir}\*"; DestDir: "{app}\models\zipformer-offline"; Excludes: "test_onnx.py"; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif
 
 [Icons]

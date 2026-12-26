@@ -29,11 +29,11 @@ if (Test-Path $settingsPath) {
 }
 
 if ($Mode -eq 'auto') {
-    $saved = if ($settings -and $settings.asr_backend) { [string]$settings.asr_backend } else { 'xasr-stream' }
+    $saved = if ($settings -and $settings.asr_backend) { [string]$settings.asr_backend } else { 'xasr-offline' }
     if ($saved -in @('xasr-stream', 'xasr-offline', 'qwen3-torch', 'custom-api')) {
         $Mode = $saved
     } else {
-        $Mode = 'xasr-stream'
+        $Mode = 'xasr-offline'
     }
 }
 
@@ -117,11 +117,11 @@ function Download-ReleaseModel([string]$assetName, [string]$targetSubDir) {
     }
 }
 
-function Prompt-InitialStreamDownload {
+function Prompt-InitialOfflineDownload {
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $res = [System.Windows.Forms.MessageBox]::Show(
-            "SkyVox did not find a local X-ASR Streaming model (~125 MB, 0 VRAM).`r`n`r`nDownload it now from GitHub Releases (SHA-256 verified)?`r`nClick No to cancel without downloading anything.",
+            "SkyVox did not find a local X-ASR Offline model (~125 MB, 0 VRAM, 71 ms high-accuracy).`r`n`r`nDownload it now from GitHub Releases (SHA-256 verified)?`r`nClick No to cancel without downloading anything.",
             "SkyVox — Download Speech Model",
             [System.Windows.Forms.MessageBoxButtons]::YesNo,
             [System.Windows.Forms.MessageBoxIcon]::Question
@@ -137,26 +137,10 @@ function Prompt-InitialStreamDownload {
 $resolvedModelDir = $null
 $qwenUseTorch = $false
 switch ($Mode) {
-    'xasr-stream' {
-        $resolvedModelDir = Resolve-ModelDir 'zipformer-480ms'
-        if (-not $resolvedModelDir) {
-            if ($AllowDownload -or (Prompt-InitialStreamDownload)) {
-                try {
-                    $resolvedModelDir = Download-ReleaseModel 'SkyVox-Model-X-ASR-Stream.zip' 'zipformer-480ms'
-                } catch {
-                    "[$(Get-Date -Format s)] Failed to download X-ASR Streaming model: $($_.Exception.Message)" | Out-File -FilePath $logFile -Append
-                    exit 1
-                }
-            } else {
-                "[$(Get-Date -Format s)] X-ASR Streaming model missing and download declined; exiting without background download." | Out-File -FilePath $logFile -Append
-                exit 0
-            }
-        }
-    }
     'xasr-offline' {
         $resolvedModelDir = Resolve-ModelDir 'zipformer-offline'
         if (-not $resolvedModelDir) {
-            if ($AllowDownload) {
+            if ($AllowDownload -or (Prompt-InitialOfflineDownload)) {
                 try {
                     $resolvedModelDir = Download-ReleaseModel 'SkyVox-Model-X-ASR-Offline.zip' 'zipformer-offline'
                 } catch {
@@ -164,14 +148,37 @@ switch ($Mode) {
                     exit 1
                 }
             } else {
-                # Never silently download on startup; fall back safely to bundled xasr-stream if installed.
                 $fallback = Resolve-ModelDir 'zipformer-480ms'
                 if ($fallback) {
-                    "[$(Get-Date -Format s)] X-ASR Offline not downloaded; falling back to bundled X-ASR Streaming without downloading." | Out-File -FilePath $logFile -Append
+                    "[$(Get-Date -Format s)] X-ASR Offline not downloaded; falling back to installed X-ASR Streaming." | Out-File -FilePath $logFile -Append
                     $Mode = 'xasr-stream'
                     $resolvedModelDir = $fallback
                 } else {
-                    "[$(Get-Date -Format s)] X-ASR Offline not downloaded and -AllowDownload not set; refusing silent download." | Out-File -FilePath $logFile -Append
+                    "[$(Get-Date -Format s)] X-ASR Offline model missing and download declined; exiting without background download." | Out-File -FilePath $logFile -Append
+                    exit 0
+                }
+            }
+        }
+    }
+    'xasr-stream' {
+        $resolvedModelDir = Resolve-ModelDir 'zipformer-480ms'
+        if (-not $resolvedModelDir) {
+            if ($AllowDownload) {
+                try {
+                    $resolvedModelDir = Download-ReleaseModel 'SkyVox-Model-X-ASR-Stream.zip' 'zipformer-480ms'
+                } catch {
+                    "[$(Get-Date -Format s)] Failed to download X-ASR Streaming model: $($_.Exception.Message)" | Out-File -FilePath $logFile -Append
+                    exit 1
+                }
+            } else {
+                # Never silently download on startup; fall back safely to bundled xasr-offline if installed.
+                $fallback = Resolve-ModelDir 'zipformer-offline'
+                if ($fallback) {
+                    "[$(Get-Date -Format s)] X-ASR Streaming not downloaded; falling back to bundled X-ASR Offline without downloading." | Out-File -FilePath $logFile -Append
+                    $Mode = 'xasr-offline'
+                    $resolvedModelDir = $fallback
+                } else {
+                    "[$(Get-Date -Format s)] X-ASR Streaming not downloaded and -AllowDownload not set; refusing silent download." | Out-File -FilePath $logFile -Append
                     exit 0
                 }
             }
@@ -183,10 +190,11 @@ switch ($Mode) {
         } elseif ((Test-Qwen3OnnxCached) -or $AllowDownload) {
             $qwenUseTorch = $false
         } else {
-            $fallback = Resolve-ModelDir 'zipformer-480ms'
+            $fallback = Resolve-ModelDir 'zipformer-offline'
+            if (-not $fallback) { $fallback = Resolve-ModelDir 'zipformer-480ms' }
             if ($fallback) {
-                "[$(Get-Date -Format s)] Qwen3 GPU model not downloaded; falling back to bundled X-ASR Streaming without downloading." | Out-File -FilePath $logFile -Append
-                $Mode = 'xasr-stream'
+                "[$(Get-Date -Format s)] Qwen3 GPU model not downloaded; falling back to bundled X-ASR without downloading." | Out-File -FilePath $logFile -Append
+                $Mode = if ($fallback -like '*zipformer-offline*') { 'xasr-offline' } else { 'xasr-stream' }
                 $resolvedModelDir = $fallback
             } else {
                 "[$(Get-Date -Format s)] Qwen3 GPU model not downloaded and -AllowDownload not set; refusing silent download." | Out-File -FilePath $logFile -Append
@@ -260,9 +268,10 @@ try {
             $model = if ($settings -and $settings.custom_stt_model) { ([string]$settings.custom_stt_model).Trim() } else { '' }
             $key = if ($settings -and $settings.custom_stt_key) { ([string]$settings.custom_stt_key).Trim() } else { '' }
             if ([string]::IsNullOrWhiteSpace($url)) {
-                $dir = Resolve-ModelDir 'zipformer-480ms'
+                $dir = Resolve-ModelDir 'zipformer-offline'
+                if (-not $dir) { $dir = Resolve-ModelDir 'zipformer-480ms' }
                 if ($dir) {
-                    "[SkyVox] custom-api selected without custom_stt_url; falling back to bundled xasr-stream" | Out-File -FilePath $logFile -Append
+                    "[SkyVox] custom-api selected without custom_stt_url; falling back to bundled X-ASR" | Out-File -FilePath $logFile -Append
                     & $exe start --voice-model-dir $dir --hotwords $Hotwords *>> $logFile
                 } else {
                     "[SkyVox] custom-api selected without custom_stt_url and no local model installed" | Out-File -FilePath $logFile -Append
