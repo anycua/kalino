@@ -31,7 +31,9 @@
 
 ---
 
-Say **"pause the video"** while a browser is playing audio over your speakers. **SkyVox** cancels speaker playback in real time, finalizes your words on CPU with **0 MB VRAM**, and dispatches the command straight to Windows **WinRT GSMTC** in **under 200 ms** — with **0 LLM calls**, no stolen focus, and your cursor untouched. When a request is multi-step or open-ended, SkyVox seamlessly hands it to your chosen planning model with low-friction guardrails reserved strictly for irreversible risk.
+**SkyVox** is an open-source, local-first Windows 11 voice desktop agent — a native Rust alternative to cloud computer-use voice agents like **OpenAI Skydive**, giving you **0 MB VRAM** on-device ASR, **&lt; 200 ms** native Windows shortcuts, and full freedom to bring your own model (**ChatGPT**, **Claude**, **DeepSeek**, **Gemini**, or local servers).
+
+Say **"pause the video"** while a browser is playing audio over your speakers. SkyVox cancels speaker playback in real time, finalizes your words on CPU, and dispatches the command straight to Windows **WinRT GSMTC** in **under 200 ms** — with **0 LLM calls**, no stolen focus, and your cursor untouched. When a request is multi-step or open-ended, it seamlessly hands off to your chosen planner with low-friction guardrails reserved strictly for irreversible risk.
 
 ---
 
