@@ -14,6 +14,7 @@ mod mic;
 mod playing;
 mod paint;
 mod ask;
+mod island;
 mod panel;
 pub mod takeover;
 mod ui;

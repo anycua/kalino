@@ -7,6 +7,7 @@ pub mod bubble;
 pub mod canvas;
 pub mod chat;
 pub mod hotkey;
+pub mod island;
 pub mod motion;
 pub mod named;
 pub mod place;

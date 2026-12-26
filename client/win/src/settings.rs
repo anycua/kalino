@@ -23,6 +23,10 @@ pub struct Settings {
     pub hotkeys: HotkeyConfig,
     /// Mouse guard sensitivity policy: `"relaxed"` (default), `"click_only"`, or `"strict"`.
     pub mouse_guard: MouseGuard,
+    /// Whether the top Dynamic Island capsule is shown; None defaults to true.
+    pub island: Option<bool>,
+    /// Optional user-dragged top-left origin `[x, y]` in logical units; None means centred at the top.
+    pub island_pos: Option<[f64; 2]>,
 }
 
 impl Settings {
@@ -32,6 +36,9 @@ impl Settings {
             a.iter().filter_map(|k| k.as_u64()).filter_map(|k| u16::try_from(k).ok()).collect()
         });
         let place: Vec<f64> = v["place"].as_array().map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect());
+        let island_pos: Vec<f64> = v["island_pos"]
+            .as_array()
+            .map_or(vec![], |a| a.iter().filter_map(Value::as_f64).filter(|n| n.is_finite()).collect());
         let hk = &v["hotkeys"];
         let hotkeys = HotkeyConfig {
             listen: HotkeyConfig::normalized_or_default(HotkeyAction::Listen, hk["listen"].as_str()),
@@ -49,6 +56,8 @@ impl Settings {
             place: Place::try_from(place).ok(),
             hotkeys,
             mouse_guard,
+            island: v["island"].as_bool(),
+            island_pos: <[f64; 2]>::try_from(island_pos).ok(),
         }
     }
 
@@ -65,6 +74,12 @@ impl Settings {
         if let Some(place) = self.place {
             out.insert("place".into(), json!(place));
         }
+        if let Some(island) = self.island {
+            out.insert("island".into(), json!(island));
+        }
+        if let Some(pos) = self.island_pos {
+            out.insert("island_pos".into(), json!(pos));
+        }
         out.insert(
             "hotkeys".into(),
             json!({
@@ -80,6 +95,11 @@ impl Settings {
     /// Heard all the time, unless the user has turned it off: an agent just started is one to speak to.
     pub fn hears_always(&self) -> bool {
         self.always.unwrap_or(true)
+    }
+
+    /// Whether the top Dynamic Island capsule is enabled (defaults to true until hidden by the user).
+    pub fn shows_island(&self) -> bool {
+        self.island.unwrap_or(true)
     }
 
     pub fn load(file: &Path) -> Settings {

@@ -5,9 +5,10 @@
 //! time from the start, until they turn it off. The overlay lets every click through and is left out of the agent's
 //! own picture.
 
-use super::ask::ask;
+use super::ask::{ask, capture_hotkey, CaptureOutcome};
 use super::hotkey::{HotkeyManager, RegisteredHotkeys};
 use super::input::{Input, MARK};
+use super::island;
 use super::paint::{lettered, put, text_width, Gdi};
 use super::panel;
 use super::screen::{pixels, scale, Dib};
@@ -20,7 +21,7 @@ use crate::hand::{CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
 use crate::hotkey::{HotkeyAction, HotkeyConfig, HotkeySpec};
 use crate::keys;
 use crate::lang;
-use crate::model_menu::{self, Act, Entry, Question};
+use crate::model_menu::{self, Act, Entry};
 use crate::motion::{MotionGuard, MotionOutcome, MouseGuard};
 use crate::pose;
 use crate::settings::Settings;
@@ -67,6 +68,7 @@ const ID_CHANGE_TRIGGER: usize = 4;
 const ID_RESET_TRIGGER: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_PANEL: usize = 7;
+const ID_ISLAND: usize = 8;
 const ID_GUARD_RELAXED: usize = 10;
 const ID_GUARD_CLICK_ONLY: usize = 11;
 const ID_GUARD_STRICT: usize = 12;
@@ -180,6 +182,7 @@ fn clear_bubble() {
     };
     if cleared {
         post(&u.overlay, WM_SHOWN, 0);
+        island::refresh();
     }
 }
 
@@ -194,6 +197,7 @@ pub fn show(what: &Json) {
             if let Some(text) = bubble::reply_text(line) {
                 u.shown.lock().unwrap().bubble.show(&text, monotonic());
                 post(&u.overlay, WM_SHOWN, 0);
+                island::refresh();
             }
         }
         return;
@@ -211,6 +215,7 @@ pub fn show(what: &Json) {
             if what.len() == 1 {
                 drop(s);
                 post(&u.overlay, WM_SHOWN, 0);
+                island::refresh();
                 return;
             }
         } else if what.is_empty() {
@@ -251,6 +256,7 @@ pub fn show(what: &Json) {
         s.ring_until = now + RING_STAYS;
     }
     post(&u.overlay, WM_SHOWN, 0);
+    island::refresh();
 }
 
 fn caption(text: &str) {
@@ -280,6 +286,7 @@ thread_local! {
     static CANVAS: RefCell<Option<Dib>> = const { RefCell::new(None) };
     static OVERLAY_CADENCE: Cell<u32> = const { Cell::new(OVERLAY_IDLE_MS) };
     static HOTKEYS: RefCell<Option<HotkeyManager>> = const { RefCell::new(None) };
+    static EDITING_HOTKEY: Cell<bool> = const { Cell::new(false) };
 }
 
 fn set_overlay_cadence(hwnd: HWND, fast: bool) {
@@ -294,20 +301,13 @@ fn set_overlay_cadence(hwnd: HWND, fast: bool) {
     });
 }
 
-/// The overlay drawn anew as things stand; on the agent's thread.
-fn render(hwnd: HWND) {
+fn island_snapshot(now: f64) -> island::IslandSnapshot {
     let u = ui();
-    let now = monotonic();
-    let (w, h) = pixels();
-    let s = scale();
-    let (line, ring_at, cap, bubble_frame, fast_timer) = {
+    let (line, caption, reply, reply_needs_fast_timer) = {
         let mut sh = u.shown.lock().unwrap();
         if sh.line_until.map_or(false, |t| now >= t) {
             sh.line.clear();
             sh.line_until = None;
-        }
-        if now >= sh.ring_until {
-            sh.ring = None;
         }
         if now >= sh.caption_until {
             sh.caption.clear();
@@ -317,7 +317,63 @@ fn render(hwnd: HWND) {
         }
         let bf = sh.bubble.sample(now);
         let fast = sh.bubble.needs_fast_timer(now);
-        (sh.line.clone(), sh.ring, sh.caption.clone(), bf, fast)
+        (sh.line.clone(), sh.caption.clone(), bf, fast)
+    };
+    let (connected, listening, always, acting, loudness) = match u.agent.get() {
+        Some(agent) => {
+            let s = agent.menu_state();
+            let loud = if s.hears() && s.connected {
+                agent.loudness.now()
+            } else {
+                0.0
+            };
+            (s.connected, s.listening, s.always, s.acting(), loud)
+        }
+        None => (false, false, false, false, 0.0),
+    };
+    island::IslandSnapshot {
+        connected,
+        listening,
+        always,
+        acting,
+        loudness,
+        line,
+        caption,
+        reply,
+        reply_needs_fast_timer,
+    }
+}
+
+/// The overlay drawn anew as things stand; on the agent's thread.
+fn render(hwnd: HWND) {
+    let u = ui();
+    let now = monotonic();
+    let (w, h) = pixels();
+    let s = scale();
+    let island_active = island::shown();
+    let (line, ring_at, cap, bubble_frame, fast_timer) = {
+        let mut sh = u.shown.lock().unwrap();
+        if now >= sh.ring_until {
+            sh.ring = None;
+        }
+        if island_active {
+            // Dynamic Island owns status line, dictation caption, and reply bubble; overlay keeps only the click ring.
+            (String::new(), sh.ring, String::new(), None, false)
+        } else {
+            if sh.line_until.map_or(false, |t| now >= t) {
+                sh.line.clear();
+                sh.line_until = None;
+            }
+            if now >= sh.caption_until {
+                sh.caption.clear();
+            }
+            if panel::shown() {
+                sh.bubble.clear();
+            }
+            let bf = sh.bubble.sample(now);
+            let fast = sh.bubble.needs_fast_timer(now);
+            (sh.line.clone(), sh.ring, sh.caption.clone(), bf, fast)
+        }
     };
     set_overlay_cadence(hwnd, fast_timer);
 
@@ -675,6 +731,13 @@ fn set_panel_shown(on: bool) {
     }
     panel::show(on);
     set(|s| s.panel = on);
+    island::refresh();
+}
+
+fn set_island_shown(on: bool) {
+    island::show(on);
+    set(|s| s.island = Some(on));
+    post(&ui().overlay, WM_SHOWN, 0);
 }
 
 fn emergency_stop() {
@@ -707,34 +770,63 @@ fn hotkey_action_title(action: HotkeyAction) -> String {
     }
 }
 
-fn edit_hotkey(action: HotkeyAction) {
-    let current = ui().settings.lock().unwrap().hotkeys.get(action).to_string();
-    let title = hotkey_action_title(action);
-    let q = Question {
-        heading: lang::tr("Global hotkey for {name}", &[("name", &title)]),
-        note: lang::tr(
-            "Enter a combo such as Ctrl+Alt+Space (Ctrl, Alt, or Win required; F12 and bare Esc are not allowed)",
-            &[],
-        ),
-        value: current,
-        secret: false,
-        choices: Vec::new(),
-    };
-    let Some(typed) = ask(&q) else { return };
-    let spec = match HotkeySpec::parse(&typed) {
-        Ok(s) => s,
-        Err(e) => {
-            caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &e.to_string())]));
-            return;
+fn restore_hotkeys(cfg: &HotkeyConfig) {
+    let failures = HOTKEYS.with(|hk| {
+        let mut hk = hk.borrow_mut();
+        match hk.as_mut() {
+            Some(mgr) => {
+                mgr.unregister_all();
+                mgr.register_all(cfg)
+            }
+            None => Vec::new(),
         }
-    };
+    });
+    for f in failures {
+        crate::place::log(&format!(
+            "restore hotkey {} ({}) failed: {}",
+            f.action.key_name(),
+            f.spec,
+            f.reason
+        ));
+    }
+}
+
+fn apply_hotkey_change(action: HotkeyAction, spec: HotkeySpec, old_cfg: &HotkeyConfig) {
+    if let Some(other) = old_cfg.conflict_for(action, spec) {
+        let other_title = hotkey_action_title(other);
+        let reason = lang::tr("already assigned to {name}", &[("name", &other_title)]);
+        restore_hotkeys(old_cfg);
+        caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &reason)]));
+        return;
+    }
+
     let res = HOTKEYS.with(|hk| {
         let mut hk = hk.borrow_mut();
         match hk.as_mut() {
-            Some(mgr) => mgr.rebind(action, spec),
+            Some(mgr) => {
+                if let Err(reason) = mgr.rebind(action, spec) {
+                    return Err(reason);
+                }
+                for other in HotkeyAction::ALL {
+                    if other == action {
+                        continue;
+                    }
+                    if let Ok(other_spec) = old_cfg.parsed(other) {
+                        if let Err(reason) = mgr.rebind(other, other_spec) {
+                            crate::place::log(&format!(
+                                "restore sibling hotkey {} ({}) failed: {reason}",
+                                other.key_name(),
+                                other_spec
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
             None => Err("hotkey manager not ready".into()),
         }
     });
+
     match res {
         Ok(()) => {
             set(|s| s.hotkeys.set(action, &spec));
@@ -742,8 +834,43 @@ fn edit_hotkey(action: HotkeyAction) {
         }
         Err(reason) => {
             crate::place::log(&format!("rebind hotkey {} to {} failed: {reason}", action.key_name(), spec));
+            restore_hotkeys(old_cfg);
             caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &reason)]));
         }
+    }
+}
+
+fn edit_hotkey(action: HotkeyAction) {
+    if EDITING_HOTKEY.with(|flag| flag.replace(true)) {
+        return;
+    }
+    struct ResetEditing;
+    impl Drop for ResetEditing {
+        fn drop(&mut self) {
+            EDITING_HOTKEY.with(|flag| flag.set(false));
+        }
+    }
+    let _guard = ResetEditing;
+
+    let old_cfg = ui().settings.lock().unwrap().hotkeys.clone();
+    let current = old_cfg.parsed(action).unwrap_or_else(|_| action.default_spec());
+    let default = action.default_spec();
+    let title = hotkey_action_title(action);
+    let heading = lang::tr("Global hotkey for {name}", &[("name", &title)]);
+    let note = lang::tr("Press the shortcut you want to use (e.g. F8, Alt+Q, Ctrl+Alt+Space)", &[]);
+
+    // Pause all global hotkeys before capturing so pressing any currently bound shortcut is
+    // recorded inside the dialog instead of triggering listen/stop/panel.
+    HOTKEYS.with(|hk| {
+        if let Some(mgr) = hk.borrow_mut().as_mut() {
+            mgr.unregister_all();
+        }
+    });
+
+    match capture_hotkey(&heading, &note, &current, &default) {
+        CaptureOutcome::Picked(spec) => apply_hotkey_change(action, spec, &old_cfg),
+        CaptureOutcome::Reset => apply_hotkey_change(action, default, &old_cfg),
+        CaptureOutcome::Cancelled => restore_hotkeys(&old_cfg),
     }
 }
 
@@ -751,7 +878,10 @@ fn reset_hotkeys() {
     let defaults = HotkeyConfig::default();
     let failures = HOTKEYS.with(|hk| {
         let mut hk = hk.borrow_mut();
-        hk.as_mut().map_or_else(Vec::new, |mgr| mgr.register_all(&defaults))
+        hk.as_mut().map_or_else(Vec::new, |mgr| {
+            mgr.unregister_all();
+            mgr.register_all(&defaults)
+        })
     });
     set(|s| s.hotkeys = defaults);
     if failures.is_empty() {
@@ -771,6 +901,10 @@ fn reset_hotkeys() {
 }
 
 fn menu(hwnd: HWND) {
+    menu_at(hwnd, None);
+}
+
+fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
     let Some(agent) = ui().agent.get() else { return };
     let s = agent.menu_state();
     let (guard_mode, hk_cfg) = {
@@ -801,6 +935,11 @@ fn menu(hwnd: HWND) {
             MF_STRING,
             ID_PANEL,
             &lang::tr(if panel::shown() { "Hide the conversation" } else { "Show the conversation" }, &[]),
+        );
+        add(
+            MF_STRING,
+            ID_ISLAND,
+            &lang::tr(if island::shown() { "Hide top island" } else { "Show top island" }, &[]),
         );
 
         // Mouse guard submenu
@@ -873,8 +1012,14 @@ fn menu(hwnd: HWND) {
             add(MF_SEPARATOR, 0, "");
         }
         add(MF_STRING, ID_QUIT, &lang::tr("Quit Kalino", &[]));
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
+        let p = match anchor {
+            Some((x, y)) => POINT { x, y },
+            None => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                pt
+            }
+        };
         let _ = SetForegroundWindow(hwnd);
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
@@ -894,6 +1039,7 @@ fn menu(hwnd: HWND) {
             }
             ID_RESET_TRIGGER => set_keys(vec![RIGHT_CTRL]),
             ID_PANEL => set_panel_shown(!panel::shown()),
+            ID_ISLAND => set_island_shown(!island::shown()),
             ID_GUARD_RELAXED => set_mouse_guard(MouseGuard::Relaxed),
             ID_GUARD_CLICK_ONLY => set_mouse_guard(MouseGuard::ClickOnly),
             ID_GUARD_STRICT => set_mouse_guard(MouseGuard::Strict),
@@ -996,7 +1142,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_CLEANUP => {
             cleanup_on_ui_thread();
         }
-        WM_REFRESH | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => tray(hwnd, false),    // the taskbar's colour and size too
+        WM_REFRESH | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+            tray(hwnd, false); // the taskbar's colour and size too
+            island::refresh();
+        }
         WM_TIMER if w.0 == MOVE => moved(hwnd, false),
         WM_VOICE => moved(hwnd, true),
         WM_TAPPED => tapped(w.0 == 1),
@@ -1086,6 +1235,9 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 fn seen_mouse(event: u32, pt: POINT) {
     let u = ui();
     let Some(agent) = u.agent.get() else { return };
+    if island::contains_point(pt.x, pt.y) {
+        return; // clicking or dragging the Dynamic Island itself never counts as external user takeover
+    }
     if panel::contains(pt.x, pt.y) {
         panel::hand_back();                         // the panel takes the user's clicks and scrolls again
         return;                                     // and moving on it is not the user's hand on the agent's work
@@ -1183,6 +1335,7 @@ fn cleanup_on_ui_thread() {
     CANVAS.with(|c| {
         *c.borrow_mut() = None; // drops Dib, releasing HDC and HBITMAP
     });
+    island::destroy();
     panel::destroy();
 }
 
@@ -1318,13 +1471,14 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         if level >= pose::SPEAKING {
             post(&ui().tray, WM_VOICE, 0);
         }
+        island::on_voice(level);
     }));
     *agent.on_change.lock().unwrap() = Some(Arc::new(move || unsafe {
         let _ = PostMessageW(Some(HWND(tw as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
     }));
-    let (shows, place) = {
+    let (shows, place, shows_island, island_pos) = {
         let s = u.settings.lock().unwrap();
-        (s.panel, s.place)
+        (s.panel, s.place, s.shows_island(), s.island_pos)
     };
     panel::create(
         place,
@@ -1334,6 +1488,17 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         },
     );
     panel::show(shows);
+    island::create(
+        island_pos,
+        island::Asks {
+            snapshot: island_snapshot,
+            mic_tap: tapped,
+            stop: emergency_stop,
+            menu_at: |x, y| menu_at(HWND(ui().tray.load(Ordering::Relaxed) as *mut _), Some((x, y))),
+            placed: |pos| set(|s| s.island_pos = pos),
+        },
+    );
+    island::show(shows_island);
     tray(tray_window, true);
     crate::place::log(&format!("the screen is {w} by {h} pixels at {:.2} pixels a unit", scale()));
     unsafe {

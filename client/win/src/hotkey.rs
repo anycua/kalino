@@ -13,6 +13,7 @@ pub const MOD_NOREPEAT: u32 = 0x4000;
 pub const VK_BACK: u32 = 0x08;
 pub const VK_TAB: u32 = 0x09;
 pub const VK_RETURN: u32 = 0x0D;
+pub const VK_PAUSE: u32 = 0x13;
 pub const VK_ESCAPE: u32 = 0x1B;
 pub const VK_SPACE: u32 = 0x20;
 pub const VK_PRIOR: u32 = 0x21;
@@ -27,8 +28,21 @@ pub const VK_INSERT: u32 = 0x2D;
 pub const VK_DELETE: u32 = 0x2E;
 pub const VK_F1: u32 = 0x70;
 pub const VK_F4: u32 = 0x73;
+pub const VK_F11: u32 = 0x7A;
 pub const VK_F12: u32 = 0x7B;
+pub const VK_F13: u32 = 0x7C;
 pub const VK_F24: u32 = 0x87;
+pub const VK_OEM_1: u32 = 0xBA;
+pub const VK_OEM_PLUS: u32 = 0xBB;
+pub const VK_OEM_COMMA: u32 = 0xBC;
+pub const VK_OEM_MINUS: u32 = 0xBD;
+pub const VK_OEM_PERIOD: u32 = 0xBE;
+pub const VK_OEM_2: u32 = 0xBF;
+pub const VK_OEM_3: u32 = 0xC0;
+pub const VK_OEM_4: u32 = 0xDB;
+pub const VK_OEM_5: u32 = 0xDC;
+pub const VK_OEM_6: u32 = 0xDD;
+pub const VK_OEM_7: u32 = 0xDE;
 
 pub const DEFAULT_LISTEN: &str = "Ctrl+Alt+Space";
 pub const DEFAULT_STOP: &str = "Ctrl+Alt+Esc";
@@ -88,7 +102,9 @@ impl fmt::Display for HotkeyError {
             HotkeyError::MultipleKeys => write!(f, "hotkey can only include one non-modifier key"),
             HotkeyError::BareEscape => write!(f, "bare Esc cannot be registered as a global hotkey"),
             HotkeyError::ReservedKey(name) => write!(f, "{name} is reserved by Windows"),
-            HotkeyError::NeedsModifier => write!(f, "hotkey must include Ctrl, Alt, or Win"),
+            HotkeyError::NeedsModifier => {
+                write!(f, "hotkey must include Ctrl, Alt, or Win (unless using F1-F11, Pause, or Insert)")
+            }
         }
     }
 }
@@ -108,6 +124,24 @@ impl HotkeySpec {
         Ok(Self { mods: clean_mods, vk })
     }
 
+    /// Builds and validates a `HotkeySpec` directly from a Win32 `WM_KEYDOWN` / `WM_SYSKEYDOWN` event.
+    pub fn from_key_event(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> Result<Self, HotkeyError> {
+        let mut mods = 0u32;
+        if ctrl {
+            mods |= MOD_CONTROL;
+        }
+        if alt {
+            mods |= MOD_ALT;
+        }
+        if shift {
+            mods |= MOD_SHIFT;
+        }
+        if win {
+            mods |= MOD_WIN;
+        }
+        Self::new(mods, vk)
+    }
+
     pub fn validate(mods: u32, vk: u32) -> Result<(), HotkeyError> {
         if vk == 0 || is_modifier_vk(vk) {
             return Err(HotkeyError::ModifierOnly);
@@ -115,12 +149,24 @@ impl HotkeySpec {
         if vk == VK_F12 {
             return Err(HotkeyError::ReservedKey("F12".into()));
         }
-        if mods == 0 && vk == VK_ESCAPE {
+        let m = mods & KNOWN_MODS;
+        if m == 0 && vk == VK_ESCAPE {
             return Err(HotkeyError::BareEscape);
         }
-        let m = mods & KNOWN_MODS;
+        if format_vk(vk).is_none() {
+            return Err(HotkeyError::UnknownToken(format!("0x{vk:02X}")));
+        }
         if m & PRIMARY_MODS == 0 {
-            return Err(HotkeyError::NeedsModifier);
+            let allowed_without_primary = if m == 0 {
+                is_standalone_key(vk)
+            } else if m == MOD_SHIFT {
+                is_shift_standalone_key(vk)
+            } else {
+                false
+            };
+            if !allowed_without_primary {
+                return Err(HotkeyError::NeedsModifier);
+            }
         }
         if m == (MOD_CONTROL | MOD_ALT) && vk == VK_DELETE {
             return Err(HotkeyError::ReservedKey("Ctrl+Alt+Delete".into()));
@@ -133,9 +179,6 @@ impl HotkeySpec {
         }
         if m == MOD_WIN && vk == 'L' as u32 {
             return Err(HotkeyError::ReservedKey("Win+L".into()));
-        }
-        if format_vk(vk).is_none() {
-            return Err(HotkeyError::UnknownToken(format!("0x{vk:02X}")));
         }
         Ok(())
     }
@@ -272,6 +315,13 @@ impl HotkeyConfig {
             .unwrap_or_else(|| action.default_str().into())
     }
 
+    /// Returns another action already bound to `spec`, if any.
+    pub fn conflict_for(&self, action: HotkeyAction, spec: HotkeySpec) -> Option<HotkeyAction> {
+        HotkeyAction::ALL
+            .into_iter()
+            .find(|&other| other != action && self.parsed(other).ok() == Some(spec))
+    }
+
     pub fn conflicts(&self) -> Vec<(HotkeyAction, HotkeyAction)> {
         let mut out = Vec::new();
         let specs: Vec<(HotkeyAction, Option<HotkeySpec>)> = HotkeyAction::ALL
@@ -317,8 +367,38 @@ fn parse_modifier(tok: &str) -> Option<u32> {
     }
 }
 
-fn is_modifier_vk(vk: u32) -> bool {
+pub fn is_modifier_vk(vk: u32) -> bool {
     matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+/// Formats currently held modifier booleans in canonical order (`Ctrl+Alt+Shift+Win`).
+pub fn format_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    parts.join("+")
+}
+
+fn is_function_key(vk: u32) -> bool {
+    matches!(vk, VK_F1..=VK_F11 | VK_F13..=VK_F24)
+}
+
+fn is_standalone_key(vk: u32) -> bool {
+    is_function_key(vk) || matches!(vk, VK_PAUSE | VK_INSERT)
+}
+
+fn is_shift_standalone_key(vk: u32) -> bool {
+    is_function_key(vk)
 }
 
 fn modifier_flag_of_vk(vk: u32) -> u32 {
@@ -335,6 +415,7 @@ fn parse_vk(tok: &str) -> Option<u32> {
     let lower = tok.to_ascii_lowercase();
     match lower.as_str() {
         "esc" | "escape" => return Some(VK_ESCAPE),
+        "pause" | "pausebreak" | "break" => return Some(VK_PAUSE),
         "space" | "spacebar" => return Some(VK_SPACE),
         "enter" | "return" => return Some(VK_RETURN),
         "tab" => return Some(VK_TAB),
@@ -385,6 +466,7 @@ fn parse_vk(tok: &str) -> Option<u32> {
 fn format_vk(vk: u32) -> Option<String> {
     let s = match vk {
         VK_ESCAPE => "Esc",
+        VK_PAUSE => "Pause",
         VK_SPACE => "Space",
         VK_RETURN => "Enter",
         VK_TAB => "Tab",
