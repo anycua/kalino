@@ -8,20 +8,66 @@ pub struct SpringPreset {
     pub damping: f64,
 }
 
-/// Critical damping for unit mass: c = 2 sqrt(k).
+impl SpringPreset {
+    /// Damping ratio `zeta = c / (2 * sqrt(k))`.
+    /// `zeta < 1.0` is underdamped (jelly overshoot), `zeta == 1.0` is critically damped (monotonic).
+    pub fn damping_ratio(&self) -> f64 {
+        if self.stiffness <= 0.0 {
+            return 1.0;
+        }
+        self.damping / (2.0 * self.stiffness.sqrt())
+    }
+}
+
+/// Critical damping for unit mass: c = 2 sqrt(k) (zero-overshoot preset for opacity & legacy contracts).
 pub const SPRING_EXPAND: SpringPreset = SpringPreset {
     stiffness: 320.0,
     damping: 35.77708763999664,
 };
-/// Slightly softer collapse.
+/// Slightly softer critically-damped collapse.
 pub const SPRING_COLLAPSE: SpringPreset = SpringPreset {
     stiffness: 260.0,
     damping: 32.2490309931942,
 };
-/// Faster approval expansion without bouncing the confirmation target.
+/// Faster critically-damped approval expansion without overshoot.
 pub const SPRING_APPROVAL: SpringPreset = SpringPreset {
     stiffness: 420.0,
     damping: 40.98780306383839,
+};
+
+/// Underdamped Q-bouncy jelly presets (`zeta ~= 0.72..=0.76`, ~3–4% graceful overshoot).
+pub const SPRING_JELLY_EXPAND: SpringPreset = SpringPreset {
+    stiffness: 340.0,
+    damping: 27.5, // zeta ~= 0.7457 (~3.0% overshoot)
+};
+pub const SPRING_JELLY_COLLAPSE: SpringPreset = SpringPreset {
+    stiffness: 300.0,
+    damping: 25.8, // zeta ~= 0.7448 (~3.0% overshoot)
+};
+pub const SPRING_JELLY_APPROVAL: SpringPreset = SpringPreset {
+    stiffness: 440.0,
+    damping: 31.0, // zeta ~= 0.7389 (~3.2% overshoot)
+};
+/// Snappy jelly spring for drag-stretch recovery, press squash-and-stretch, and wall impact bounce.
+pub const SPRING_JELLY_DEFORM: SpringPreset = SpringPreset {
+    stiffness: 380.0,
+    damping: 28.2, // zeta ~= 0.7233 (~3.8% overshoot)
+};
+/// Smooth 2D position spring for magnetic edge snapping, flick gliding, and double-click fly-home.
+pub const SPRING_JELLY_POSITION: SpringPreset = SpringPreset {
+    stiffness: 320.0,
+    damping: 26.5, // zeta ~= 0.7407 (~3.1% overshoot)
+};
+/// Higher-damped vertical position preset when gliding into the top screen edge (`y = top + 10dp`)
+/// so large upward flights never clip flat against `y = 0`.
+pub const SPRING_JELLY_POSITION_TOP: SpringPreset = SpringPreset {
+    stiffness: 320.0,
+    damping: 30.7688153818115, // zeta ~= 0.86 (~0.5% subtle overshoot)
+};
+/// Gentle voice-breathing spring (soft, calm response with minimal bounce).
+pub const SPRING_VOICE_BREATH: SpringPreset = SpringPreset {
+    stiffness: 180.0,
+    damping: 22.0, // zeta ~= 0.8199
 };
 
 const POS_EPS: f64 = 0.20;
@@ -60,18 +106,32 @@ impl Spring1D {
         self.velocity = 0.0;
     }
 
+    /// Adds an instantaneous velocity impulse (e.g., press bounce, wall impact, or flick momentum).
+    pub fn impulse(&mut self, delta_velocity: f64) {
+        self.velocity += delta_velocity;
+    }
+
     pub fn is_settled(&self) -> bool {
-        (self.value - self.target).abs() <= POS_EPS && self.velocity.abs() <= VEL_EPS
+        self.is_settled_within(POS_EPS, VEL_EPS)
+    }
+
+    pub fn is_settled_within(&self, pos_eps: f64, vel_eps: f64) -> bool {
+        (self.value - self.target).abs() <= pos_eps && self.velocity.abs() <= vel_eps
     }
 
     /// Advances the spring by `dt` seconds. Returns `true` if still animating.
     /// When `less_motion` is true, jumps directly to `target` and returns `false`.
     pub fn step(&mut self, dt: f64, less_motion: bool) -> bool {
+        self.step_with_eps(dt, less_motion, POS_EPS, VEL_EPS)
+    }
+
+    /// Advances the spring using custom settle tolerances.
+    pub fn step_with_eps(&mut self, dt: f64, less_motion: bool, pos_eps: f64, vel_eps: f64) -> bool {
         if less_motion {
             self.snap(self.target);
             return false;
         }
-        if self.is_settled() {
+        if self.is_settled_within(pos_eps, vel_eps) {
             self.value = self.target;
             self.velocity = 0.0;
             return false;
@@ -87,13 +147,31 @@ impl Spring1D {
             self.velocity += force * h;
             self.value += self.velocity * h;
         }
-        if self.is_settled() {
+        if self.is_settled_within(pos_eps, vel_eps) {
             self.value = self.target;
             self.velocity = 0.0;
             false
         } else {
             true
         }
+    }
+
+    /// Advances the spring while clamping its instantaneous position within `[min_val, max_val]`
+    /// so underdamped overshoot never escapes safe visual bounds.
+    pub fn step_clamped(&mut self, dt: f64, less_motion: bool, min_val: f64, max_val: f64) -> bool {
+        let moving = self.step(dt, less_motion);
+        if self.value < min_val {
+            self.value = min_val;
+            if self.velocity < 0.0 {
+                self.velocity = 0.0;
+            }
+        } else if self.value > max_val {
+            self.value = max_val;
+            if self.velocity > 0.0 {
+                self.velocity = 0.0;
+            }
+        }
+        moving && !self.is_settled()
     }
 }
 
@@ -130,14 +208,43 @@ impl Spring2D {
         self.h.set_target(target.1, preset);
     }
 
+    /// Sets a new target size with independent per-axis spring presets (e.g. travel-adaptive damping).
+    pub fn set_target_per_axis(
+        &mut self,
+        target: (f64, f64),
+        preset_w: SpringPreset,
+        preset_h: SpringPreset,
+    ) {
+        self.w.set_target(target.0, preset_w);
+        self.h.set_target(target.1, preset_h);
+    }
+
     pub fn snap(&mut self, size: (f64, f64)) {
         self.w.snap(size.0);
         self.h.snap(size.1);
     }
 
+    pub fn impulse(&mut self, dv_w: f64, dv_h: f64) {
+        self.w.impulse(dv_w);
+        self.h.impulse(dv_h);
+    }
+
     pub fn step(&mut self, dt: f64, less_motion: bool) -> bool {
         let mw = self.w.step(dt, less_motion);
         let mh = self.h.step(dt, less_motion);
+        mw || mh
+    }
+
+    /// Advances both axes while clamping overshoot inside `[(min_w..=max_w), (min_h..=max_h)]`.
+    pub fn step_clamped(
+        &mut self,
+        dt: f64,
+        less_motion: bool,
+        w_bounds: (f64, f64),
+        h_bounds: (f64, f64),
+    ) -> bool {
+        let mw = self.w.step_clamped(dt, less_motion, w_bounds.0, w_bounds.1);
+        let mh = self.h.step_clamped(dt, less_motion, h_bounds.0, h_bounds.1);
         mw || mh
     }
 

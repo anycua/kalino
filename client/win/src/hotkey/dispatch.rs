@@ -45,6 +45,28 @@ impl Bindings {
     }
 }
 
+/// Physical modifier virtual keys checked during lock-screen / UAC / elevation self-healing.
+pub const PHYSICAL_MODIFIER_VKS: [u32; 8] = [
+    0xA2, // VK_LCONTROL
+    0xA3, // VK_RCONTROL
+    0xA4, // VK_LMENU
+    0xA5, // VK_RMENU
+    0xA0, // VK_LSHIFT
+    0xA1, // VK_RSHIFT
+    0x5B, // VK_LWIN
+    0x5C, // VK_RWIN
+];
+
+/// Returns `true` when consuming `action` on key-down should inject a harmless unassigned key
+/// (`VK = 0xFF` marked with `MARK`) so releasing `Win` or `Alt` never pops the Start menu or
+/// activates the foreground app's menu bar.
+pub fn needs_menu_suppress(action: HotkeyAction, pressed: bool, bindings: Bindings) -> bool {
+    pressed
+        && bindings
+            .get(action)
+            .is_some_and(|spec| (spec.mods & (MOD_WIN | MOD_ALT)) != 0 || spec.vk == VK_RMENU)
+}
+
 pub struct KeyEdges {
     owner: [Owner; 256],
     solo: Option<u32>,
@@ -56,6 +78,32 @@ impl KeyEdges {
             owner: [Owner::Free; 256],
             solo: None,
         }
+    }
+
+    /// Reconciles all non-free key slots (including all physical modifiers and any bound keys
+    /// whose `WM_KEYUP` was lost across lock screen, UAC, or elevated windows) against live
+    /// physical key state. Returns any bound actions whose stale slots were healed.
+    pub fn reconcile_physical(
+        &mut self,
+        ignore_vk: u32,
+        is_physically_down: impl Fn(u32) -> bool,
+    ) -> Vec<HotkeyAction> {
+        let mut healed = Vec::new();
+        for vk in 1..256usize {
+            if vk as u32 == ignore_vk || matches!(self.owner[vk], Owner::Free) {
+                continue;
+            }
+            if !is_physically_down(vk as u32) {
+                let prev = std::mem::replace(&mut self.owner[vk], Owner::Free);
+                if self.solo == Some(vk as u32) {
+                    self.solo = None;
+                }
+                if let Owner::Bound(action) = prev {
+                    healed.push(action);
+                }
+            }
+        }
+        healed
     }
 
     pub fn modifiers(&self) -> u32 {

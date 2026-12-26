@@ -19,7 +19,10 @@ use crate::bubble::{self, BubbleState};
 use crate::canvas::{fill, lay, stroke, tint_alpha};
 use crate::chat::Letters;
 use crate::hand::{CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
-use crate::hotkey::{HotkeyAction, HotkeyConfig, KeyEdges, Route, TalkEffect, TalkPress, MOD_CONTROL};
+use crate::hotkey::{
+    needs_menu_suppress, HotkeyAction, HotkeyConfig, KeyEdges, Route, TalkEffect, TalkPress,
+    MOD_CONTROL,
+};
 use crate::island::approval::ApprovalCard;
 use crate::island::hub::{HubAction, HubSnapshot};
 use crate::island::tokens::{ACCENT_APPROVE, ACCENT_THINK};
@@ -45,6 +48,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -60,6 +67,7 @@ const WM_ISLAND_CMD: u32 = WM_APP + 9;  // marshalled actions from the dedicated
 const WM_SHORTCUT: u32 = WM_APP + 10;
 const WM_LEGACY_KEY: u32 = WM_APP + 11;
 const WM_HUB_ESCAPE: u32 = WM_APP + 12;
+const WM_CANCEL_TALK: u32 = WM_APP + 13;
 
 const MOVE: usize = 1;                  // the tray window's timer: the mark may look different
 const OVERLAY_TIMER: usize = 1;
@@ -1498,6 +1506,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_LEGACY_KEY => seen_key((w.0 >> 1) as u16, w.0 & 1 != 0),
         WM_HUB_ESCAPE => { if !quick::is_focused() { island::close_hub_if_open(); } }
+        WM_CANCEL_TALK => {
+            TALK.with(|s| s.borrow_mut().cancel());
+            ui().confirming_always.store(false, Ordering::Release);
+            island::refresh();
+        }
         WM_ISLAND_CMD => drain_island_commands(),
         WM_CLEANUP => {
             cleanup_on_ui_thread();
@@ -1510,6 +1523,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_VOICE => moved(hwnd, true),
         WM_TAPPED => tapped(w.0 == 1),
         WM_ESCAPE => {
+            TALK.with(|s| s.borrow_mut().cancel());
+            ui().confirming_always.store(false, Ordering::Release);
             ui().input.release_all();
             if ui().agent.get().map_or(false, |a| a.ear.listening()) {
                 listen(false);
@@ -1573,6 +1588,39 @@ fn stop_keyboard(u: &Ui) {
     }
 }
 
+/// Safely resets any stale `TalkPress` state on foreground switch if the physical listen key is no longer held.
+pub fn on_foreground_change() {
+    let Some(u) = UI.get() else { return };
+    let stale = super::hotkey::bindings()
+        .get(HotkeyAction::Listen)
+        .is_some_and(|spec| unsafe { GetAsyncKeyState(spec.vk as i32) >= 0 });
+    if stale {
+        post(&u.tray, WM_CANCEL_TALK, 0);
+    }
+}
+
+/// Injects a harmless unassigned virtual key (`0xFF`, marked with `MARK`) so releasing `Win` or `Alt`
+/// after consuming a hotkey like `Copilot` (`Win+Shift+F23`) or `Alt+,` never pops the Start menu
+/// or activates the foreground application's menu bar.
+fn suppress_modifier_menu() {
+    let make = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0xFF),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: MARK,
+            },
+        },
+    };
+    let inputs = [make(KEYBD_EVENT_FLAGS(0)), make(KEYEVENTF_KEYUP)];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     thread_local! { static EDGES: RefCell<KeyEdges> = const { RefCell::new(KeyEdges::new()) }; }
     if code == HC_ACTION as i32 {
@@ -1581,13 +1629,28 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let vk = super::hotkey::physical_key(k.vkCode, k.scanCode, k.flags.contains(LLKHF_EXTENDED));
             let target = super::hotkey::capture_target();
-            let (route, mods) = EDGES.with(|edges| {
+            let active_bindings = super::hotkey::bindings();
+            let (route, mods, healed_listen, mods_changed) = EDGES.with(|edges| {
                 let mut edges = edges.borrow_mut();
-                let r = edges.route(vk, down, !target.is_invalid(), super::hotkey::bindings());
-                (r, edges.modifiers())
+                let prev_mods = edges.modifiers();
+                let mut healed_listen = false;
+                // Reconcile against live physical key state on real hardware key-downs so missed
+                // KEYUPs across lock screen / UAC / elevated windows never leave stuck modifiers.
+                if down && k.time != 0 {
+                    let healed = edges.reconcile_physical(vk, |v| unsafe {
+                        GetAsyncKeyState(v as i32) < 0
+                    });
+                    healed_listen = healed.contains(&HotkeyAction::Listen);
+                }
+                let r = edges.route(vk, down, !target.is_invalid(), active_bindings);
+                let next_mods = edges.modifiers();
+                (r, next_mods, healed_listen, prev_mods != next_mods)
             });
-            if matches!(vk, 0x11 | 0xa2 | 0xa3) {
+            if mods_changed || matches!(vk, 0x11 | 0xa2 | 0xa3) {
                 island::update_ctrl(mods & MOD_CONTROL != 0);
+            }
+            if healed_listen {
+                post(&ui().tray, WM_CANCEL_TALK, 0);
             }
             match route {
                 Route::Record(spec) => {
@@ -1596,6 +1659,9 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     return LRESULT(1);
                 }
                 Route::Action(action, pressed) => {
+                    if needs_menu_suppress(action, pressed, active_bindings) {
+                        suppress_modifier_menu();
+                    }
                     let hwnd = HWND(ui().tray.load(Ordering::Relaxed) as *mut _);
                     let _ = unsafe { PostMessageW(Some(hwnd), WM_SHORTCUT,
                         WPARAM((action as usize) << 1 | pressed as usize), LPARAM(k.time as isize)) };

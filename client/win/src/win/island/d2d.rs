@@ -8,11 +8,11 @@ use crate::canvas::Rgb;
 use crate::hotkey::HotkeyAction;
 use crate::island::hub::{guard_description, hotkey_label, talk_hint, HubHit, HubLayout, HubPage, ReasoningLevel, SettingsLayout};
 use crate::island::tokens::{
-    capsule_radius, RgbaF, ACCENT_APPROVE, ACCENT_DANGER, ACCENT_LISTEN, ACCENT_THINK,
-    BG_ALPHA_OFFLINE, BG_ALPHA_ONLINE, BG_OBSIDIAN, BLACK, BOTTOM_SHADE_ALPHA, CARD_BG_ALPHA,
-    CARD_HOVER_ALPHA, CARD_SELECTED_ALPHA, DOT_OFFLINE, FONT_ICONS, FONT_ICONS_FALLBACK,
-    FONT_LATIN, HAIRLINE_ALPHA, SHADOW_LAYERS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    TOP_GLOW_ALPHA, WHITE,
+    capsule_radius, RgbaF, ACCENT_APPROVE, ACCENT_DANGER, ACCENT_LISTEN, ACCENT_SHIMMER,
+    ACCENT_THINK, BG_ALPHA_OFFLINE, BG_ALPHA_ONLINE, BG_OBSIDIAN, BLACK, BOTTOM_SHADE_ALPHA,
+    CARD_BG_ALPHA, CARD_HOVER_ALPHA, CARD_SELECTED_ALPHA, DOT_OFFLINE, FONT_ICONS,
+    FONT_ICONS_FALLBACK, FONT_LATIN, HAIRLINE_ALPHA, SHADOW_LAYERS, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, TOP_GLOW_ALPHA, WHITE,
 };
 use crate::island::{
     button_rects, pulse, stop_button_rects, text_right_edge, truncate_head, truncate_tail,
@@ -61,6 +61,8 @@ pub struct D2dSurface {
     factory: ID2D1Factory,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    shell_grad: ID2D1LinearGradientBrush,
+    shimmer_grad: ID2D1LinearGradientBrush,
     round_stroke: ID2D1StrokeStyle,
     fmt_body: IDWriteTextFormat,
     fmt_body_bold: IDWriteTextFormat,
@@ -159,7 +161,17 @@ fn make_format(
     }
 }
 
-fn create_rt(factory: &ID2D1Factory) -> Result<(ID2D1DCRenderTarget, ID2D1SolidColorBrush), String> {
+fn create_rt(
+    factory: &ID2D1Factory,
+) -> Result<
+    (
+        ID2D1DCRenderTarget,
+        ID2D1SolidColorBrush,
+        ID2D1LinearGradientBrush,
+        ID2D1LinearGradientBrush,
+    ),
+    String,
+> {
     let props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -181,7 +193,66 @@ fn create_rt(factory: &ID2D1Factory) -> Result<(ID2D1DCRenderTarget, ID2D1SolidC
         let brush = rt
             .CreateSolidColorBrush(&color(WHITE, 1.0), None)
             .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
-        Ok((rt, brush))
+
+        let shell_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: color(WHITE, TOP_GLOW_ALPHA),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.24,
+                color: color(WHITE, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.72,
+                color: color(BLACK, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: color(BLACK, BOTTOM_SHADE_ALPHA),
+            },
+        ];
+        let shell_coll = rt
+            .CreateGradientStopCollection(&shell_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(shell) failed: {e}"))?;
+        let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2::new(0.0, 0.0),
+            endPoint: Vector2::new(0.0, 1.0),
+        };
+        let shell_grad = rt
+            .CreateLinearGradientBrush(&grad_props, None, &shell_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(shell) failed: {e}"))?;
+
+        let shimmer_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: color(ACCENT_SHIMMER, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.30,
+                color: color(ACCENT_SHIMMER, 0.48),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.50,
+                color: color(ACCENT_SHIMMER, 1.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.72,
+                color: color(ACCENT_THINK, 0.48),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: color(ACCENT_THINK, 0.0),
+            },
+        ];
+        let shimmer_coll = rt
+            .CreateGradientStopCollection(&shimmer_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(shimmer) failed: {e}"))?;
+        let shimmer_grad = rt
+            .CreateLinearGradientBrush(&grad_props, None, &shimmer_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(shimmer) failed: {e}"))?;
+
+        Ok((rt, brush, shell_grad, shimmer_grad))
     }
 }
 
@@ -192,7 +263,7 @@ impl D2dSurface {
                 .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
-            let (rt, brush) = create_rt(&factory)?;
+            let (rt, brush, shell_grad, shimmer_grad) = create_rt(&factory)?;
 
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
@@ -231,6 +302,8 @@ impl D2dSurface {
                 factory,
                 rt,
                 brush,
+                shell_grad,
+                shimmer_grad,
                 round_stroke,
                 fmt_body,
                 fmt_body_bold,
@@ -246,9 +319,11 @@ impl D2dSurface {
     }
 
     fn recreate_target(&mut self) -> Result<(), String> {
-        let (rt, brush) = create_rt(&self.factory)?;
+        let (rt, brush, shell_grad, shimmer_grad) = create_rt(&self.factory)?;
         self.rt = rt;
         self.brush = brush;
+        self.shell_grad = shell_grad;
+        self.shimmer_grad = shimmer_grad;
         Ok(())
     }
 
@@ -336,40 +411,13 @@ impl D2dSurface {
         let base_a = if online { BG_ALPHA_ONLINE } else { BG_ALPHA_OFFLINE } * master;
         self.fill_rr(cap, rad, BG_OBSIDIAN, base_a);
 
-        // 3. Subtle bottom darkening gradient + top ambient glow inside the capsule
+        // 3. Subtle bottom darkening gradient + top ambient glow inside the capsule (cached brush)
         unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: color(WHITE, TOP_GLOW_ALPHA * master),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.24,
-                    color: color(WHITE, 0.0),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.72,
-                    color: color(BLACK, 0.0),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: color(BLACK, BOTTOM_SHADE_ALPHA * master),
-                },
-            ];
-            if let Ok(coll) =
-                self.rt
-                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2::new(cap.x as f32, cap.y as f32),
-                    endPoint: Vector2::new(cap.x as f32, (cap.y + cap.h) as f32),
-                };
-                if let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
-                    let grad_brush: ID2D1LinearGradientBrush = grad;
-                    self.rt
-                        .FillRoundedRectangle(&rrect(cap.x, cap.y, cap.w, cap.h, rad), &grad_brush);
-                }
-            }
+            self.shell_grad.SetStartPoint(Vector2::new(cap.x as f32, cap.y as f32));
+            self.shell_grad.SetEndPoint(Vector2::new(cap.x as f32, (cap.y + cap.h) as f32));
+            self.shell_grad.SetOpacity(master.clamp(0.0, 1.0) as f32);
+            self.rt
+                .FillRoundedRectangle(&rrect(cap.x, cap.y, cap.w, cap.h, rad), &self.shell_grad);
 
             // Ultra-subtle neutral rim highlight (pure white 7% — never a colored outline)
             self.set_color(WHITE, HAIRLINE_ALPHA * master);
@@ -379,6 +427,40 @@ impl D2dSurface {
                 0.85,
                 None,
             );
+        }
+    }
+
+    /// Draws a restrained indigo-violet liquid shimmer band sweeping gently inside the obsidian
+    /// capsule during `Thinking` mode (low peak opacity 0.090, calm ~3.8s cadence, cached brush).
+    fn paint_thinking_shimmer(&self, cap: RectF, phase: f64, master: f64) {
+        const CYCLE_SECS: f64 = 3.8;
+        const SWEEP_SECS: f64 = 2.4;
+        let t = phase.rem_euclid(CYCLE_SECS);
+        if t > SWEEP_SECS || cap.w <= 8.0 || cap.h <= 4.0 {
+            return;
+        }
+        let u = (t / SWEEP_SECS).clamp(0.0, 1.0);
+        // Smoothstep ease-in-out for a calm, organic sweep without harsh edges.
+        let eased = u * u * (3.0 - 2.0 * u);
+        // Gentle fade at the very start/end of the sweep.
+        let env = (u * std::f64::consts::PI).sin().powf(0.45);
+        let peak = 0.090 * env * master;
+        if peak <= 0.002 {
+            return;
+        }
+
+        let band_w = (cap.w * 0.44).clamp(110.0, 190.0);
+        let cx = (cap.x - band_w * 0.55) + eased * (cap.w + band_w * 1.10);
+        let rad = capsule_radius(cap.h);
+
+        unsafe {
+            self.shimmer_grad
+                .SetStartPoint(Vector2::new((cx - band_w * 0.5) as f32, cap.y as f32));
+            self.shimmer_grad
+                .SetEndPoint(Vector2::new((cx + band_w * 0.5) as f32, (cap.y + cap.h * 0.42) as f32));
+            self.shimmer_grad.SetOpacity(peak.clamp(0.0, 1.0) as f32);
+            self.rt
+                .FillRoundedRectangle(&rrect(cap.x, cap.y, cap.w, cap.h, rad), &self.shimmer_grad);
         }
     }
 
@@ -535,24 +617,35 @@ impl D2dSurface {
 
     fn paint_mode(&self, cap: RectF, ctx: &RenderContext<'_>) {
         let master = ctx.master_alpha;
-        let p = pulse(ctx.phase);
+        let p = if ctx.reduced_motion { 0.5 } else { pulse(ctx.phase) };
         let text_a = master * ctx.text_fade_in.clamp(0.15, 1.0);
+        // Anchor compact-bar icons & text to HEADER_HEIGHT while shrinking down from a tall card
+        // so the header row stays aligned with the top-right buttons instead of splitting vertically.
+        let bar_h = if cap.h > 48.0 { HEADER_HEIGHT } else { cap.h };
+        let bar_cy = cap.y + bar_h * 0.5;
 
         match ctx.mode {
             IslandMode::Dormant { connected, always } => {
-                let col = if *connected && *always {
-                    ACCENT_LISTEN
+                let cx = cap.x + cap.w * 0.5;
+                let cy = cap.y + cap.h * 0.5;
+                // Keep halo radius <= 3.3dp so it never clips flat against the 8dp dormant bar height,
+                // and use calm steady luminance (no frozen-phase flicker when idle).
+                if *connected && *always {
+                    self.fill_circle(cx, cy, 3.3, ACCENT_LISTEN, 0.22 * master);
+                    self.fill_circle(cx, cy, 2.2, ACCENT_LISTEN, 0.94 * master);
                 } else if *connected {
-                    TEXT_SECONDARY
+                    self.fill_circle(cx, cy, 2.3, TEXT_SECONDARY, 0.86 * master);
                 } else {
-                    DOT_OFFLINE
-                };
-                self.fill_circle(cap.x + cap.w * 0.5, cap.y + cap.h * 0.5, 2.4, col, 0.92 * master);
+                    self.fill_circle(cx, cy, 2.2, DOT_OFFLINE, 0.85 * master);
+                }
             }
             IslandMode::Idle { connected } => {
-                let cy = cap.y + cap.h * 0.5;
-                let col = if *connected { TEXT_SECONDARY } else { DOT_OFFLINE };
-                self.fill_circle(cap.x + 15.0, cy, 3.5, col, 0.92 * master);
+                if *connected {
+                    self.fill_circle(cap.x + 15.0, bar_cy, 5.8, TEXT_SECONDARY, 0.12 * master);
+                    self.fill_circle(cap.x + 15.0, bar_cy, 3.5, TEXT_SECONDARY, 0.90 * master);
+                } else {
+                    self.fill_circle(cap.x + 15.0, bar_cy, 3.5, DOT_OFFLINE, 0.90 * master);
+                }
                 self.paint_compact_buttons(cap, ctx);
                 let avail = (text_right_edge(cap.w, cap.h, false) - 26.0).max(20.0);
                 let label = if ctx.hover_hint {
@@ -569,7 +662,7 @@ impl D2dSurface {
                         x: cap.x + 26.0,
                         y: cap.y,
                         w: avail,
-                        h: cap.h,
+                        h: bar_h,
                     },
                     if *connected { TEXT_PRIMARY } else { TEXT_MUTED },
                     text_a,
@@ -577,12 +670,11 @@ impl D2dSurface {
                 );
             }
             IslandMode::AlwaysListening { connected } => {
-                let cy = cap.y + cap.h * 0.5;
                 if *connected {
-                    self.fill_circle(cap.x + 15.0, cy, 6.2 + 1.5 * p, ACCENT_LISTEN, (0.14 + 0.12 * p) * master);
-                    self.fill_circle(cap.x + 15.0, cy, 3.6, ACCENT_LISTEN, 0.96 * master);
+                    self.fill_circle(cap.x + 15.0, bar_cy, 6.6, ACCENT_LISTEN, 0.18 * master);
+                    self.fill_circle(cap.x + 15.0, bar_cy, 3.6, ACCENT_LISTEN, 0.96 * master);
                 } else {
-                    self.fill_circle(cap.x + 15.0, cy, 3.5, DOT_OFFLINE, 0.90 * master);
+                    self.fill_circle(cap.x + 15.0, bar_cy, 3.5, DOT_OFFLINE, 0.90 * master);
                 }
                 self.paint_compact_buttons(cap, ctx);
                 let avail = (text_right_edge(cap.w, cap.h, false) - 27.0).max(20.0);
@@ -600,7 +692,7 @@ impl D2dSurface {
                         x: cap.x + 27.0,
                         y: cap.y,
                         w: avail,
-                        h: cap.h,
+                        h: bar_h,
                     },
                     if *connected { TEXT_PRIMARY } else { TEXT_MUTED },
                     text_a,
@@ -613,7 +705,6 @@ impl D2dSurface {
                 elapsed_secs,
                 ..
             } => {
-                let cy = cap.y + cap.h * 0.5;
                 let bar_col = if *connected { ACCENT_THINK } else { ACCENT_APPROVE };
                 // Rolling 9-bar real loudness waveform
                 let bar_w = 2.6;
@@ -625,7 +716,7 @@ impl D2dSurface {
                     self.fill_rr(
                         RectF {
                             x: bx,
-                            y: cy - bh * 0.5,
+                            y: bar_cy - bh * 0.5,
                             w: bar_w,
                             h: bh,
                         },
@@ -650,7 +741,7 @@ impl D2dSurface {
                             x: text_x,
                             y: cap.y,
                             w: (avail - 42.0).max(20.0),
-                            h: cap.h,
+                            h: bar_h,
                         },
                         TEXT_PRIMARY,
                         text_a,
@@ -663,7 +754,7 @@ impl D2dSurface {
                             x: right_edge - 40.0,
                             y: cap.y,
                             w: 40.0,
-                            h: cap.h,
+                            h: bar_h,
                         },
                         TEXT_SECONDARY,
                         0.85 * master,
@@ -685,7 +776,7 @@ impl D2dSurface {
                                 x: text_x,
                                 y: cap.y,
                                 w: stable_w,
-                                h: cap.h,
+                                h: bar_h,
                             },
                             TEXT_PRIMARY,
                             master,
@@ -698,7 +789,7 @@ impl D2dSurface {
                                 x: text_x + stable_w,
                                 y: cap.y,
                                 w: (avail - stable_w).max(12.0),
-                                h: cap.h,
+                                h: bar_h,
                             },
                             TEXT_SECONDARY,
                             0.88 * master,
@@ -713,7 +804,7 @@ impl D2dSurface {
                                 x: text_x,
                                 y: cap.y,
                                 w: avail,
-                                h: cap.h,
+                                h: bar_h,
                             },
                             TEXT_PRIMARY,
                             master,
@@ -723,8 +814,10 @@ impl D2dSurface {
                 }
             }
             IslandMode::Thinking { text, meta } => {
-                let cy = cap.y + cap.h * 0.5;
-                self.paint_spinner_arc(cap.x + 20.0, cy, 8.0, ctx.phase, master);
+                if !ctx.reduced_motion {
+                    self.paint_thinking_shimmer(cap, ctx.phase, master);
+                }
+                self.paint_spinner_arc(cap.x + 20.0, bar_cy, 8.0, if ctx.reduced_motion { 0.4 } else { ctx.phase }, master);
                 self.paint_stop_button(cap, ctx);
 
                 let (stop_vis, _) = stop_button_rects(cap.w, cap.h);
@@ -735,20 +828,20 @@ impl D2dSurface {
                     let step_label = lang::tr("Step {n}", &[("n", &meta.step.to_string())]);
                     let bw = 48.0;
                     right_cursor -= bw;
-                    self.paint_pill_badge(right_cursor, cy - 10.0, bw, 20.0, &step_label, TEXT_SECONDARY, 0.11, master);
+                    self.paint_pill_badge(right_cursor, bar_cy - 10.0, bw, 20.0, &step_label, TEXT_SECONDARY, 0.11, master);
                     right_cursor -= 5.0;
                 }
                 if meta.fast {
                     let bw = 58.0;
                     right_cursor -= bw;
-                    self.paint_pill_badge(right_cursor, cy - 10.0, bw, 20.0, "⚡ Fast", ACCENT_APPROVE, 0.16, master);
+                    self.paint_pill_badge(right_cursor, bar_cy - 10.0, bw, 20.0, "⚡ Fast", ACCENT_APPROVE, 0.16, master);
                     right_cursor -= 5.0;
                 }
                 if !meta.effort.is_empty() {
                     let lvl = ReasoningLevel::parse(&meta.effort).short_label();
                     let bw = 46.0;
                     right_cursor -= bw;
-                    self.paint_pill_badge(right_cursor, cy - 10.0, bw, 20.0, &lvl, ACCENT_THINK, 0.16, master);
+                    self.paint_pill_badge(right_cursor, bar_cy - 10.0, bw, 20.0, &lvl, ACCENT_THINK, 0.16, master);
                     right_cursor -= 6.0;
                 }
 
@@ -766,7 +859,7 @@ impl D2dSurface {
                         x: text_x,
                         y: cap.y,
                         w: avail,
-                        h: cap.h,
+                        h: bar_h,
                     },
                     TEXT_PRIMARY,
                     text_a,
@@ -774,10 +867,9 @@ impl D2dSurface {
                 );
             }
             IslandMode::Working { text, acting, step } => {
-                let cy = cap.y + cap.h * 0.5;
                 let col = if *acting { ACCENT_THINK } else { ACCENT_APPROVE };
-                self.fill_circle(cap.x + 18.0, cy, 7.0 + 2.0 * p, col, (0.16 + 0.14 * p) * master);
-                self.fill_circle(cap.x + 18.0, cy, 4.0, col, 0.96 * master);
+                self.fill_circle(cap.x + 18.0, bar_cy, 7.0 + 2.0 * p, col, (0.16 + 0.14 * p) * master);
+                self.fill_circle(cap.x + 18.0, bar_cy, 4.0, col, 0.96 * master);
 
                 let mut right_cursor = if *acting {
                     self.paint_stop_button(cap, ctx);
@@ -792,7 +884,7 @@ impl D2dSurface {
                     let step_label = lang::tr("Step {n}", &[("n", &step.to_string())]);
                     let bw = 48.0;
                     right_cursor -= bw;
-                    self.paint_pill_badge(right_cursor, cy - 10.0, bw, 20.0, &step_label, TEXT_SECONDARY, 0.11, master);
+                    self.paint_pill_badge(right_cursor, bar_cy - 10.0, bw, 20.0, &step_label, TEXT_SECONDARY, 0.11, master);
                     right_cursor -= 6.0;
                 }
 
@@ -811,7 +903,7 @@ impl D2dSurface {
                         x: text_x,
                         y: cap.y,
                         w: avail,
-                        h: cap.h,
+                        h: bar_h,
                     },
                     TEXT_PRIMARY,
                     text_a,

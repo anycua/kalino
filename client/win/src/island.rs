@@ -4,6 +4,7 @@
 
 pub mod approval;
 pub mod hub;
+pub mod physics;
 pub mod spring;
 pub mod tokens;
 

@@ -30,6 +30,8 @@ pub struct RenderContext<'a> {
     pub hover_hint: bool,
     /// Header text crossfade layers `(outgoing, incoming)` when compact text changes.
     pub text_fade_in: f64,
+    /// True when Windows reduced-motion preference is active (disables shimmer sweep & decorative motion).
+    pub reduced_motion: bool,
 }
 
 /// Abstract rendering surface for the Dynamic Island; D2D primary with seamless GDI fallback.

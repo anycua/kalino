@@ -21,14 +21,21 @@ use crate::bubble::BubbleFrame;
 use crate::hand::{Outcome, Taps};
 use crate::island::approval::{ApprovalCard, ApprovalOutcome, ApprovalTracker};
 use crate::island::hub::{action_for_hit, HubAction, HubHit, HubSnapshot, HubPage, SettingsLayout};
+use crate::island::physics::{
+    allows_press_squash, compute_snap, drag_origin_from_cursor_px, jelly_presets_for_travel,
+    needs_continuous_render, normalize_persist_origin, project_flick, resolve_docked_origin,
+    BodyDownEffect, BodyUpEffect, ClickCoordinator, DockAnchor, JellyDeform, PersistPos,
+    PositionSpring, VelocityTracker, VoiceBreath, DOUBLE_CLICK_WINDOW_MS,
+};
 use crate::model_menu::Act;
 use crate::island::spring::{CaptionLayers, Spring2D, TextCrossfade, WaveformBuffer};
 use crate::island::tokens::{
-    CTRL_PASS_ALPHA, MIN_FRAME_INTERVAL, STAGE_HEIGHT, STAGE_WIDTH,
+    CTRL_PASS_ALPHA, MIN_FRAME_INTERVAL, SAFE_MAX_CAPSULE_HEIGHT, SAFE_MAX_CAPSULE_WIDTH,
+    SAFE_MIN_CAPSULE_HEIGHT, SAFE_MIN_CAPSULE_WIDTH, STAGE_HEIGHT, STAGE_WIDTH,
 };
 use crate::island::{
-    clamp_origin, derive_mode, hit_test_mode, mode_target_size, spring_preset_for, DormantPolicy,
-    IslandMode, ModeInputs, RectF, StageGeometry, ThinkingMeta, UpgradedHit, WorkArea, IDLE_SIZE,
+    default_origin, derive_mode, hit_test_mode, mode_target_size, DormantPolicy, IslandMode,
+    ModeInputs, RectF, StageGeometry, ThinkingMeta, UpgradedHit, WorkArea, IDLE_SIZE,
     SPEAKING_THRESHOLD,
 };
 use crate::wire::monotonic;
@@ -47,7 +54,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     VK_CONTROL, VK_LBUTTON, VK_ESCAPE, VK_RBUTTON,
@@ -62,9 +68,10 @@ const WM_ISLAND_DESTROY: u32 = WM_APP + 34;
 const WM_ISLAND_STYLE: u32 = WM_APP + 35;
 const WM_ISLAND_CANCEL: u32 = WM_APP + 36;
 const INPUT_TIMER: usize = 2;
+const HUB_CLICK_TIMER: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WAKE_TIMER: usize = 1;
-const DRAG_THRESHOLD_PX: i32 = 4;
+const DRAG_THRESHOLD_DP: f64 = 4.0;
 const CF_UNICODETEXT_ID: u32 = 13;
 
 /// Read-only runtime snapshot pulled from `ui.rs` on the island thread.
@@ -394,6 +401,14 @@ struct ThreadState {
     surface: Box<dyn IslandSurface>,
     dib: Option<Dib>,
     spring: Spring2D,
+    jelly: JellyDeform,
+    voice_breath: VoiceBreath,
+    vel_tracker: VelocityTracker,
+    pos_spring: PositionSpring,
+    dock: DockAnchor,
+    glide_dest_saved: Option<[f64; 2]>,
+    glide_dest_dock: DockAnchor,
+    base_origin_primary: (f64, f64),
     stage: StageGeometry,
     prev_cap_local: Option<RectF>,
     mode: IslandMode,
@@ -416,10 +431,12 @@ struct ThreadState {
     tracking_leave: bool,
     drag_active: bool,
     drag_moved: bool,
+    grabbed_mid_glide: bool,
     drag_start_cursor: (i32, i32),
-    drag_start_origin: (f64, f64),
+    drag_cursor_px: (i32, i32),
+    drag_grab_ratio: (f64, f64),
+    click_coord: ClickCoordinator,
     mic_taps: Taps,
-    body_taps: Taps,
     phase: f64,
     last_tick: f64,
     last_present: f64,
@@ -449,18 +466,8 @@ fn less_motion() -> bool {
     read.is_ok() && !moves.as_bool()
 }
 
-fn work_area_for(custom_pos: Option<[f64; 2]>, s: f64) -> WorkArea {
+fn work_area_for_monitor(monitor: HMONITOR, s: f64) -> WorkArea {
     unsafe {
-        let monitor = match custom_pos {
-            Some([x, y]) => MonitorFromPoint(
-                POINT {
-                    x: (x * s).round() as i32,
-                    y: (y * s).round() as i32,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            ),
-            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
-        };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -473,6 +480,170 @@ fn work_area_for(custom_pos: Option<[f64; 2]>, s: f64) -> WorkArea {
             width: ((r.right - r.left) as f64 / s).max(IDLE_SIZE.0),
             height: ((r.bottom - r.top) as f64 / s).max(IDLE_SIZE.1),
         }
+    }
+}
+
+/// Locates the monitor containing the capsule's centre point (expressed in primary-monitor DIPs),
+/// and reports whether it is the primary monitor.
+fn monitor_for_capsule_center(
+    pos_primary: Option<[f64; 2]>,
+    size_primary: (f64, f64),
+    primary: f64,
+) -> (HMONITOR, bool) {
+    unsafe {
+        let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let Some([x, y]) = pos_primary else {
+            return (primary_mon, true);
+        };
+        let cx = k(x + size_primary.0 * 0.5, primary);
+        let cy = k(y + size_primary.1 * 0.5, primary);
+        let mon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
+        (mon, mon == primary_mon)
+    }
+}
+
+/// Unified helper to enter the 120fps animation loop without a stale `last_tick` causing
+/// a 50ms first-frame jump (~6 skipped 120fps frames) when waking from idle.
+fn kick_anim(st: &mut ThreadState, now: f64) {
+    if !st.animating {
+        st.last_tick = now;
+        st.animating = true;
+    }
+    st.dirty = true;
+}
+
+/// Returns the bounding rectangle of the entire multi-monitor virtual desktop in physical pixels.
+fn virtual_desktop_px() -> WorkArea {
+    unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN) as f64;
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN) as f64;
+        let width = (GetSystemMetrics(SM_CXVIRTUALSCREEN) as f64).max(1.0);
+        let height = (GetSystemMetrics(SM_CYVIRTUALSCREEN) as f64).max(1.0);
+        WorkArea { left, top, width, height }
+    }
+}
+
+/// Cancels any deferred 220ms custom-position single-click Hub-open timer.
+fn cancel_deferred_hub_click(h: HWND, st: &mut ThreadState) {
+    st.click_coord.cancel();
+    unsafe {
+        let _ = KillTimer(Some(h), HUB_CLICK_TIMER);
+    }
+}
+
+/// Extracts any unpersisted glide destination so hiding or destroying the island mid-glide never loses it.
+fn flush_pending_persist(st: &mut ThreadState) -> Option<Option<[f64; 2]>> {
+    st.pos_spring.take_pending_persist().map(|p| match p {
+        PersistPos::TopCenter => None,
+        PersistPos::Custom(xy) => Some(xy),
+    })
+}
+
+/// Launches a smooth 2D fly-back to the primary monitor's top-center from the undeformed `base_origin_primary`.
+fn start_fly_home(h: HWND, st: &mut ThreadState, now: f64, reduced: bool) {
+    cancel_deferred_hub_click(h, st);
+    st.hub_open = false;
+    let primary = scale();
+    let primary_mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let primary_wa = work_area_for_monitor(primary_mon, primary);
+    let cur_size = st.spring.value();
+    let top_center = default_origin(cur_size.0, cur_size.1, primary_wa);
+    st.dock = DockAnchor::TOP_CENTER;
+    st.glide_dest_saved = None;
+    st.glide_dest_dock = DockAnchor::TOP_CENTER;
+    st.pos_spring
+        .fly_to_top_center(st.base_origin_primary, top_center, reduced);
+    kick_anim(st, now);
+}
+
+/// Computes omnidirectional magnetic snapping from the undeformed `base_origin_primary` and `vel_primary`,
+/// normalizes docked persistence against `IDLE_SIZE` on the destination monitor, and starts the 2D glide.
+fn start_snap_from_current(st: &mut ThreadState, vel_primary: (f64, f64), now: f64, reduced: bool) {
+    let primary = scale();
+    let cur_primary = st.base_origin_primary;
+    let (bw, bh) = st.spring.value();
+    let cap_primary = (bw * st.scale / primary, bh * st.scale / primary);
+    let projected_primary = project_flick(cur_primary, vel_primary);
+    let (mon, is_primary) = monitor_for_capsule_center(
+        Some([projected_primary.0, projected_primary.1]),
+        cap_primary,
+        primary,
+    );
+    let mon_s = monitor_scale(mon);
+    let wa_mon = work_area_for_monitor(mon, mon_s);
+    let origin_mon = (
+        cur_primary.0 * primary / mon_s,
+        cur_primary.1 * primary / mon_s,
+    );
+    let vel_mon = (
+        vel_primary.0 * primary / mon_s,
+        vel_primary.1 * primary / mon_s,
+    );
+    let size_mon = (bw * st.scale / mon_s, bh * st.scale / mon_s);
+    let snap = compute_snap(origin_mon, vel_mon, size_mon, wa_mon);
+    let dock = snap.dock_anchor();
+    st.dock = dock;
+
+    let target_primary = (
+        snap.target.0 * mon_s / primary,
+        snap.target.1 * mon_s / primary,
+    );
+    // Normalize persisted origin against IDLE_SIZE on the destination monitor so restarts across
+    // mixed DPIs or while expanded into Hub still infer the exact same DockAnchor.
+    let persist_mon = normalize_persist_origin(snap.target, dock, wa_mon);
+    let persist_primary = [
+        persist_mon.0 * mon_s / primary,
+        persist_mon.1 * mon_s / primary,
+    ];
+    let (persist, dest_saved) = if is_primary && snap.is_top_center {
+        (PersistPos::TopCenter, None)
+    } else {
+        (PersistPos::Custom(persist_primary), Some(persist_primary))
+    };
+    st.glide_dest_saved = dest_saved;
+    st.glide_dest_dock = dock;
+
+    let impact_x = snap.snapped_x.map(|edge| {
+        let spd = if snap.hit_wall_x {
+            vel_mon.0.abs().max(900.0)
+        } else {
+            vel_mon.0.abs()
+        };
+        (edge, spd)
+    });
+    let impact_y = snap.snapped_y.map(|edge| {
+        let spd = if snap.hit_wall_y {
+            vel_mon.1.abs().max(900.0)
+        } else {
+            vel_mon.1.abs()
+        };
+        (edge, spd)
+    });
+    st.pos_spring.start_glide(
+        cur_primary,
+        target_primary,
+        vel_primary,
+        impact_x,
+        impact_y,
+        Some(persist),
+        reduced,
+    );
+    kick_anim(st, now);
+}
+
+fn work_area_for(custom_pos: Option<[f64; 2]>, s: f64) -> WorkArea {
+    unsafe {
+        let monitor = match custom_pos {
+            Some([x, y]) => MonitorFromPoint(
+                POINT {
+                    x: (x * s).round() as i32,
+                    y: (y * s).round() as i32,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            ),
+            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        };
+        work_area_for_monitor(monitor, s)
     }
 }
 
@@ -547,9 +718,10 @@ fn copy_to_clipboard(owner: HWND, text: &str) -> bool {
 unsafe extern "system" fn foreground_changed(
     _: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32,
 ) {
-    if event == EVENT_SYSTEM_FOREGROUND
-        || (object == OBJID_WINDOW.0 && child == 0 && window == unsafe { GetForegroundWindow() })
-    {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        super::ui::on_foreground_change();
+        refresh();
+    } else if object == OBJID_WINDOW.0 && child == 0 && window == unsafe { GetForegroundWindow() } {
         refresh();
     }
 }
@@ -566,10 +738,19 @@ impl Drop for ComApartment {
 fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
     let _com = ComApartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
 
-    let s = scale();
+    let primary = scale();
     let custom_pos = *shared().custom_pos.lock().unwrap();
-    let wa = work_area_for(custom_pos, s);
-    let stage = StageGeometry::compute(custom_pos, IDLE_SIZE, wa);
+    let (init_mon, _) = monitor_for_capsule_center(custom_pos, IDLE_SIZE, primary);
+    let s = monitor_scale(init_mon);
+    let wa = work_area_for_monitor(init_mon, s);
+    let local_pos = custom_pos.map(|[x, y]| [x * primary / s, y * primary / s]);
+    let initial_dock = DockAnchor::infer(local_pos, IDLE_SIZE, wa);
+    let init_origin_local = resolve_docked_origin(local_pos, initial_dock, IDLE_SIZE, wa);
+    let stage = StageGeometry::compute(
+        if local_pos.is_none() { None } else { Some([init_origin_local.0, init_origin_local.1]) },
+        IDLE_SIZE,
+        wa,
+    );
     let (px_x, px_y) = (k(stage.stage_origin_dp.0, s), k(stage.stage_origin_dp.1, s));
     let (px_w, px_h) = (k(STAGE_WIDTH, s).max(1), k(STAGE_HEIGHT, s).max(1));
 
@@ -617,6 +798,7 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
     };
 
     let now = monotonic();
+    let init_base_primary = (init_origin_local.0 * s / primary, init_origin_local.1 * s / primary);
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(ThreadState {
             hwnd,
@@ -625,6 +807,14 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
             surface,
             dib: Dib::new(px_w, px_h).ok(),
             spring: Spring2D::new(IDLE_SIZE),
+            jelly: JellyDeform::default(),
+            voice_breath: VoiceBreath::default(),
+            vel_tracker: VelocityTracker::default(),
+            pos_spring: PositionSpring::default(),
+            dock: initial_dock,
+            glide_dest_saved: custom_pos,
+            glide_dest_dock: initial_dock,
+            base_origin_primary: init_base_primary,
             stage,
             prev_cap_local: None,
             mode: IslandMode::Idle { connected: false },
@@ -650,10 +840,12 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
             tracking_leave: false,
             drag_active: false,
             drag_moved: false,
+            grabbed_mid_glide: false,
             drag_start_cursor: (0, 0),
-            drag_start_origin: (0.0, 0.0),
+            drag_cursor_px: (0, 0),
+            drag_grab_ratio: (0.5, 0.5),
+            click_coord: ClickCoordinator::default(),
             mic_taps: Taps::default(),
-            body_taps: Taps::default(),
             phase: 0.0,
             last_tick: now,
             last_present: 0.0,
@@ -800,29 +992,54 @@ fn render_frame() {
     let Some(asks) = shared().asks.get() else { return };
     let now = monotonic();
     let Some(h) = hwnd() else { return };
-    let hub_open = STATE.with(|c| c.borrow().as_ref().is_some_and(|st| st.hub_open));
+    let (hub_open, dragging_moved, drag_cursor_px, active_glide_pos) = STATE.with(|c| {
+        c.borrow().as_ref().map_or((false, false, (0, 0), None), |st| {
+            (
+                st.hub_open,
+                st.drag_active && st.drag_moved,
+                st.drag_cursor_px,
+                st.pos_spring.is_active().then(|| {
+                    let p = st.pos_spring.value();
+                    [p.0, p.1]
+                }),
+            )
+        })
+    });
     let snap = (asks.snapshot)(now, hub_open);
     let reduced = less_motion();
-    // Persisted coordinates are primary-monitor DIPs. Convert only once to the destination DPI.
+    // Persisted coordinates are primary-monitor DIPs.
+    // - While dragging: select the monitor directly under the pointer cursor (no seam wall).
+    // - While idle/expanded: always use the stable IDLE_SIZE reference so expanding Hub near a
+    //   right/bottom edge never spills its centre into an adjacent display.
+    // - Always derive DPI from monitor_scale(monitor) so overhanging transparent stage pixels never misreport DPI.
     let primary = scale();
     let saved = *shared().custom_pos.lock().unwrap();
-    let [x,y] = saved.unwrap_or([0.0, 0.0]);
-    let monitor = unsafe { MonitorFromPoint(POINT { x: k(x, primary), y: k(y, primary) }, MONITOR_DEFAULTTONEAREST) };
-    let dpi = unsafe { GetDpiForWindow(h) };
-    let s = if dpi != 0 && unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) } == monitor {
-        dpi as f64 / 96.0
-    } else { monitor_scale(monitor) };
-    let position = |scale: f64| saved.map(|[x,y]| [x * primary / scale, y * primary / scale]);
-    let mut wa = work_area_for(position(s), s);
+    let monitor = if dragging_moved {
+        unsafe {
+            MonitorFromPoint(
+                POINT { x: drag_cursor_px.0, y: drag_cursor_px.1 },
+                MONITOR_DEFAULTTONEAREST,
+            )
+        }
+    } else {
+        let lookup_pos = active_glide_pos.or(saved);
+        monitor_for_capsule_center(lookup_pos, IDLE_SIZE, primary).0
+    };
+    let s = monitor_scale(monitor);
+    let mut wa = work_area_for_monitor(monitor, s);
     // Small, highly scaled displays can have less than one hub of usable DIPs.
     // Keep drawing, hit testing and the persisted monitor anchor on the same scale.
     let s = if hub_open {
         let (w, h) = mode_target_size(&IslandMode::Hub);
         let fit = (wa.width / (w + 12.0)).min(wa.height / (h + 16.0)).min(1.0);
-        if fit < 1.0 { wa = work_area_for(position(s * fit), s * fit); }
+        if fit < 1.0 {
+            wa = work_area_for_monitor(monitor, s * fit);
+        }
         s * fit
-    } else { s };
-    let custom_pos = position(s);
+    } else {
+        s
+    };
+    let to_local_pos = |pos_primary: [f64; 2]| [pos_primary[0] * primary / s, pos_primary[1] * primary / s];
     let fs_active = is_fullscreen_app_active(monitor);
     let ctrl_held = if super::ui::hook_active() { shared().ctrl_pass.load(Ordering::Acquire) }
         else { unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 } };
@@ -831,6 +1048,7 @@ fn render_frame() {
     let mut approval_fire = None;
     let mut release_capture = false;
     let mut reply_pause = None;
+    let mut persist_now: Option<Option<[f64; 2]>> = None;
 
     STATE.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -964,14 +1182,68 @@ fn render_frame() {
             return;
         }
 
-        // Update spring target if target changed (preserving velocity on interruption!)
+        // Update travel-adaptive Q-bouncy size spring (overshoot capped <= 4dp, preserving velocity on interruption).
         let target = mode_target_size(&mode);
         if (target.0 - st.spring.target().0).abs() > 0.1 || (target.1 - st.spring.target().1).abs() > 0.1 {
-            let preset = spring_preset_for(st.spring.value(), &mode);
-            st.spring.set_target(target, preset);
+            let (pw, ph) = jelly_presets_for_travel(st.spring.value(), &mode);
+            st.spring.set_target_per_axis(target, pw, ph);
         }
-        let spring_moving = st.spring.step(dt, reduced);
-        let cur_size = st.spring.value();
+        let spring_moving = st.spring.step_clamped(
+            dt,
+            reduced,
+            (SAFE_MIN_CAPSULE_WIDTH, SAFE_MAX_CAPSULE_WIDTH),
+            (SAFE_MIN_CAPSULE_HEIGHT, SAFE_MAX_CAPSULE_HEIGHT),
+        );
+        let cur_base_size = st.spring.value();
+
+        // Decay drag stretch back to zero if the user pauses pointer movement mid-drag.
+        if st.drag_active && st.drag_moved && st.vel_tracker.idle_since_last(now) > 0.045 {
+            st.jelly.release_drag(reduced);
+        }
+
+        // Advance 2D relative-offset position spring tracking the live docked destination for `cur_base_size`
+        // so concurrent size morphs (e.g. closing Hub into AlwaysListening) land with 0dp jump.
+        let mut pos_moving = false;
+        let mut live_pos_primary = saved;
+        if st.pos_spring.is_active() {
+            let live_target_primary = if st.glide_dest_saved.is_none() && st.glide_dest_dock.is_top_center() {
+                let primary_mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+                let primary_wa = work_area_for_monitor(primary_mon, primary);
+                default_origin(cur_base_size.0, cur_base_size.1, primary_wa)
+            } else {
+                let (dest_mon, _) = monitor_for_capsule_center(st.glide_dest_saved, IDLE_SIZE, primary);
+                let dest_s = monitor_scale(dest_mon);
+                let dest_wa = work_area_for_monitor(dest_mon, dest_s);
+                let dest_local = st.glide_dest_saved.map(|[x, y]| [x * primary / dest_s, y * primary / dest_s]);
+                let dest_mon_dp = resolve_docked_origin(dest_local, st.glide_dest_dock, cur_base_size, dest_wa);
+                (dest_mon_dp.0 * dest_s / primary, dest_mon_dp.1 * dest_s / primary)
+            };
+            let step = st.pos_spring.step_tracking(dt, reduced, live_target_primary, &mut st.jelly);
+            pos_moving = step.moving;
+            if let Some(persist) = step.settled_persist {
+                let next_saved = match persist {
+                    PersistPos::TopCenter => None,
+                    PersistPos::Custom(xy) => Some(xy),
+                };
+                live_pos_primary = next_saved;
+                persist_now = Some(next_saved);
+            } else {
+                live_pos_primary = Some([step.pos.0, step.pos.1]);
+            }
+        }
+
+        // Advance subtle voice-energy width breathing (Listening mode only) and jelly deformation springs.
+        let voice_moving = st.voice_breath.step(
+            matches!(mode, IslandMode::Listening { .. }),
+            snap.loudness,
+            st.phase,
+            dt,
+            reduced,
+        );
+        let deform_moving = st.jelly.step(dt, reduced);
+
+        // Final rendered size after squash/stretch + voice breathing, clamped inside safe shadow bounds.
+        let render_size = st.jelly.apply_to_size(cur_base_size, st.voice_breath.width_delta());
 
         // Update text crossfade when compact header text changes
         let header_key = match &mode {
@@ -1002,8 +1274,57 @@ fn render_frame() {
             _ => (String::new(), String::new()),
         };
 
-        // Compute fixed stage & exact capsule visual rectangle
-        let stage = StageGeometry::compute(custom_pos, cur_size, wa);
+        // Compute anchor origin: bypass DockAnchor ONLY during active movement (drag_moved or pos_moving),
+        // never on a stationary press! During live drags allow spanning monitor seams seamlessly.
+        let local_pos = live_pos_primary.map(to_local_pos);
+        let actively_dragging = st.drag_active && st.drag_moved;
+        let base_origin = if actively_dragging {
+            match local_pos {
+                Some([x, y]) => (x, y),
+                None => default_origin(cur_base_size.0, cur_base_size.1, wa),
+            }
+        } else if pos_moving {
+            match local_pos {
+                Some([x, y]) => (x, y),
+                None => default_origin(cur_base_size.0, cur_base_size.1, wa),
+            }
+        } else {
+            resolve_docked_origin(local_pos, st.dock, cur_base_size, wa)
+        };
+        // Persist the exact undeformed base origin in primary DIPs so press/release/fly-home never jump by stretch delta.
+        st.base_origin_primary = (base_origin.0 * s / primary, base_origin.1 * s / primary);
+
+        let centered_origin = (
+            base_origin.0 - (render_size.0 - cur_base_size.0) * 0.5,
+            base_origin.1 - (render_size.1 - cur_base_size.1) * 0.5,
+        );
+        let stage = if actively_dragging || pos_moving {
+            // Do not clamp to a single monitor's rcWork while crossing between monitors during drag/glide.
+            let stage_w = STAGE_WIDTH;
+            let stage_h = STAGE_HEIGHT;
+            let cap_local_x = (stage_w - render_size.0) * 0.5;
+            let cap_local_y = crate::island::tokens::STAGE_PAD_TOP;
+            StageGeometry {
+                stage_origin_dp: (centered_origin.0 - cap_local_x, centered_origin.1 - cap_local_y),
+                stage_size_dp: (stage_w, stage_h),
+                capsule_local: RectF {
+                    x: cap_local_x,
+                    y: cap_local_y,
+                    w: render_size.0,
+                    h: render_size.1,
+                },
+                capsule_screen: RectF {
+                    x: centered_origin.0,
+                    y: centered_origin.1,
+                    w: render_size.0,
+                    h: render_size.1,
+                },
+            }
+        } else if local_pos.is_none() && (render_size.1 - cur_base_size.1).abs() < 0.05 {
+            StageGeometry::compute(None, render_size, wa)
+        } else {
+            StageGeometry::compute(Some([centered_origin.0, centered_origin.1]), render_size, wa)
+        };
         st.stage = stage;
         let stage_w_px = k(STAGE_WIDTH, s).max(1);
         let stage_h_px = k(STAGE_HEIGHT, s).max(1);
@@ -1051,6 +1372,7 @@ fn render_frame() {
                 master_alpha: 1.0,
                 hover_hint,
                 text_fade_in: fade_in_a,
+                reduced_motion: reduced,
             };
             if let Err(err) = st.surface.paint(dib, &ctx) {
                 crate::place::log(&format!("island paint error: {err}, switching to GDI"));
@@ -1091,36 +1413,39 @@ fn render_frame() {
             return;
         }
 
-        // Decide whether continuous 120fps DwmFlush loop is needed, or block with zero CPU!
-        let continuous = spring_moving
-            || fade_moving
-            || matches!(
-                st.mode,
-                IslandMode::Listening { .. }
-                    | IslandMode::Thinking { .. }
-                    | IslandMode::Working { acting: true, .. }
-            )
-            || st.approval.is_holding()
-            || snap.reply_needs_fast_timer
-            || matches!(
-                st.mode,
-                IslandMode::Replying {
-                    final_progress: Some(_),
-                    ..
-                }
-            );
+        // Decide whether continuous 120fps DwmFlush loop is needed, or block with ~0% idle CPU.
+        // Also keeps ticking during steady drags while stretch target is non-zero so pausing mid-drag
+        // decays cleanly after 45ms, and disables 120fps spin for Thinking/Listening/Working under reduced motion.
+        let drag_stretch_pending = st.drag_active
+            && st.drag_moved
+            && (st.jelly.has_target_stretch() || !st.jelly.is_settled());
+        let continuous = needs_continuous_render(
+            &st.mode,
+            reduced,
+            spring_moving,
+            deform_moving,
+            voice_moving,
+            pos_moving,
+            fade_moving,
+            drag_stretch_pending,
+            st.approval.is_holding(),
+            snap.reply_needs_fast_timer,
+        );
         st.animating = continuous;
 
         if continuous {
             schedule_wake_timer(st.hwnd, None);
         } else {
-            // Compute exact next one-shot wake timer (arm guard expiry, dormant countdown, reply final 1s, copied badge).
+            // Compute exact next one-shot wake timer (arm guard expiry, dormant countdown, reply final 1s, copied badge, reduced-motion listening clock).
             let mut next_wake: Option<f64> = None;
             let mut push_wake = |sec: f64| {
                 if sec > 0.0 {
                     next_wake = Some(next_wake.map_or(sec, |cur| cur.min(sec)));
                 }
             };
+            if reduced && matches!(st.mode, IslandMode::Listening { ref text, .. } if text.is_empty()) {
+                push_wake(1.0);
+            }
             if let Some(until) = snap.line_until {
                 push_wake(until - now);
             }
@@ -1144,6 +1469,10 @@ fn render_frame() {
 
     if release_capture {
         release_if_owned(h);
+    }
+    if let Some(pos) = persist_now {
+        *shared().custom_pos.lock().unwrap() = pos;
+        (asks.placed)(pos);
     }
     if let Some(pause) = reply_pause {
         (asks.reply_hover)(pause);
@@ -1197,10 +1526,16 @@ fn is_injected_agent_input() -> bool {
 
 fn cancel_press(st: &mut ThreadState) -> bool {
     let had_press = st.drag_active || st.pressed != UpgradedHit::None || st.approval.is_holding();
+    let reduced = less_motion();
     st.drag_active = false;
     st.drag_moved = false;
+    st.grabbed_mid_glide = false;
     st.pressed = UpgradedHit::None;
     st.approval.cancel_press();
+    st.vel_tracker.reset();
+    cancel_deferred_hub_click(st.hwnd, st);
+    st.jelly.press_release(false, reduced);
+    st.jelly.release_drag(reduced);
     shared().dragging.store(false, Ordering::Release);
     had_press
 }
@@ -1224,8 +1559,8 @@ fn hold_valid(st: &ThreadState) -> bool {
         }
     }
     let (x, y) = stage_client_to_capsule_dp(st, p.x, p.y);
-    let (w, h) = st.spring.value();
-    hit_test_mode(x, y, w, h, &st.mode, &st.hub_snap) == UpgradedHit::ApproveConfirm
+    let cap = st.stage.capsule_local;
+    hit_test_mode(x, y, cap.w, cap.h, &st.mode, &st.hub_snap) == UpgradedHit::ApproveConfirm
 }
 
 // Use enqueue time for the arming boundary, dispatch time for the start of a hold.
@@ -1304,12 +1639,21 @@ mod tests {
                 let dib = Dib::new(k(STAGE_WIDTH, s), k(STAGE_HEIGHT, s)).unwrap();
                 let mut prev = None;
                 let hub = mode_target_size(&IslandMode::Hub);
-                for (mode, size, page) in [
-                    (IslandMode::Hub, hub, HubPage::Main),
-                    (IslandMode::Hub, hub, HubPage::More),
-                    (IslandMode::Hub, hub, HubPage::Models),
-                    (IslandMode::Idle { connected: true }, IDLE_SIZE, HubPage::Main),
-                    (IslandMode::Dormant { connected: true, always: true }, (72.0, 8.0), HubPage::Main)
+                for (mode, size, page, phase) in [
+                    (IslandMode::Hub, hub, HubPage::Main, 0.0),
+                    (IslandMode::Hub, hub, HubPage::More, 0.0),
+                    (IslandMode::Hub, hub, HubPage::Models, 0.0),
+                    (
+                        IslandMode::Thinking {
+                            text: "Thinking".into(),
+                            meta: ThinkingMeta { effort: "medium".into(), fast: true, step: 2 },
+                        },
+                        (380.0, 44.0),
+                        HubPage::Main,
+                        0.9,
+                    ),
+                    (IslandMode::Idle { connected: true }, IDLE_SIZE, HubPage::Main, 0.5),
+                    (IslandMode::Dormant { connected: true, always: true }, (72.0, 8.0), HubPage::Main, 0.5),
                 ] {
                     let mut snap = HubSnapshot::default();
                     snap.nav.page = page;
@@ -1317,10 +1661,10 @@ mod tests {
                     let stage = StageGeometry::compute(None, size, wa);
                     let dirty = prev.map(|p| dirty_rect_for_capsule(Some(p), stage.capsule_local, s, dib.w, dib.h));
                     let ctx = RenderContext {
-                        dirty, mode: &mode, hub_snap: &snap, stage, scale: s, phase: 0.0,
+                        dirty, mode: &mode, hub_snap: &snap, stage, scale: s, phase,
                         wave_bars: [0.0; crate::island::spring::WAVE_BARS], caption_stable: "", caption_live: "",
                         hovered: UpgradedHit::None, pressed: UpgradedHit::None, master_alpha: 1.0,
-                        hover_hint: false, text_fade_in: 1.0,
+                        hover_hint: false, text_fade_in: 1.0, reduced_motion: false,
                     };
                     backend.paint(&dib, &ctx).unwrap();
                     let _ = unsafe { GdiFlush() };
@@ -1400,6 +1744,31 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             LRESULT(0)
         }
+        WM_TIMER if w.0 == HUB_CLICK_TIMER => {
+            let _ = unsafe { KillTimer(Some(h), HUB_CLICK_TIMER) };
+            let now = monotonic();
+            STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    if st.click_coord.on_timer(now)
+                        && !st.drag_active
+                        && !st.pos_spring.is_active()
+                        && !st.approval.is_active()
+                        && matches!(
+                            st.mode,
+                            IslandMode::Dormant { .. }
+                                | IslandMode::Idle { .. }
+                                | IslandMode::AlwaysListening { .. }
+                        )
+                    {
+                        st.dormant.wake(now);
+                        st.hub_snap.nav = Default::default();
+                        st.hub_open = true;
+                        kick_anim(st, now);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_ISLAND_REFRESH | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
@@ -1410,6 +1779,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_ISLAND_SHOW => {
             let on = enabled();
+            let mut pending_save = None;
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     if on {
@@ -1419,8 +1789,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         shared().actually_shown.store(false, Ordering::SeqCst);
                         shared().hub_open.store(false, Ordering::Release);
                         shared().voice_pending.store(false, Ordering::Release);
+                        pending_save = flush_pending_persist(st);
                         cancel_press(st);
                         st.approval.clear();
+                        st.pos_spring.cancel();
+                        st.jelly.snap_zero();
+                        st.vel_tracker.reset();
                         st.pointer_inside_capsule = false;
                         st.reply_expanded = false;
                         st.input_timer = false;
@@ -1432,6 +1806,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     }
                 }
             });
+            if let Some(pos) = pending_save {
+                *shared().custom_pos.lock().unwrap() = pos;
+                if let Some(asks) = shared().asks.get() {
+                    (asks.placed)(pos);
+                }
+            }
             if !on {
                 release_if_owned(h);
                 let _ = unsafe { ShowWindow(h, SW_HIDE) };
@@ -1454,6 +1834,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             shared().hub_open.store(false, Ordering::Release);
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
+                    cancel_deferred_hub_click(h, st);
                     if st.hub_open {
                         st.hub_open = false;
                         st.dirty = true;
@@ -1464,12 +1845,22 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_ISLAND_DESTROY => {
             schedule_wake_timer(h, None);
+            let _ = unsafe { KillTimer(Some(h), HUB_CLICK_TIMER) };
+            let mut pending_save = None;
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
+                    pending_save = flush_pending_persist(st);
+                    st.pos_spring.cancel();
                     st.exiting = true;
                     st.animating = false;
                 }
             });
+            if let Some(pos) = pending_save {
+                *shared().custom_pos.lock().unwrap() = pos;
+                if let Some(asks) = shared().asks.get() {
+                    (asks.placed)(pos);
+                }
+            }
             let _ = unsafe { DestroyWindow(h) };
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -1509,28 +1900,49 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     if unsafe { GetCursorPos(&mut cur) }.is_ok() {
                         let dx = cur.x - st.drag_start_cursor.0;
                         let dy = cur.y - st.drag_start_cursor.1;
-                        if !st.drag_moved
-                            && (dx.abs() >= DRAG_THRESHOLD_PX || dy.abs() >= DRAG_THRESHOLD_PX)
-                        {
+                        let thresh = (DRAG_THRESHOLD_DP * st.scale).round().max(2.0) as i32;
+                        let reduced = less_motion();
+                        if !st.drag_moved && (dx.abs() >= thresh || dy.abs() >= thresh) {
                             st.drag_moved = true;
+                            st.grabbed_mid_glide = false;
+                            st.dock = DockAnchor::default();
+                            cancel_deferred_hub_click(h, st);
+                            st.jelly.press_release(false, reduced);
                         }
                         if st.drag_moved {
-                            let s = scale();
-                            let raw_x = st.drag_start_origin.0 + dx as f64 / s;
-                            let raw_y = st.drag_start_origin.1 + dy as f64 / s;
-                            let wa = work_area_for(Some([raw_x, raw_y]), s);
+                            let primary = scale();
+                            let now = monotonic();
+                            st.drag_cursor_px = (cur.x, cur.y);
+                            // Pick the monitor under the live pointer cursor and apply relative grab ratio
+                            // so crossing 150% -> 100% DPI boundaries never oscillates or hits a seam wall.
+                            let mon = unsafe { MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST) };
+                            let mon_s = monitor_scale(mon);
                             let (cw, ch) = st.spring.value();
-                            let cap_size = (cw * st.scale / s, ch * st.scale / s);
-                            let clamped = clamp_origin(raw_x, raw_y, cap_size.0, cap_size.1, wa);
-                            drag_pos_update = Some([clamped.0, clamped.1]);
-                            st.dirty = true;
+                            let vdesk = virtual_desktop_px();
+                            let (raw_px, clamped_px) = drag_origin_from_cursor_px(
+                                (cur.x as f64, cur.y as f64),
+                                st.drag_grab_ratio,
+                                (cw, ch),
+                                mon_s,
+                                vdesk,
+                            );
+                            // Feed unclamped pointer intent to velocity tracker so edge flicks stay crisp.
+                            let (vx_p, vy_p) =
+                                st.vel_tracker.push(raw_px.0 / primary, raw_px.1 / primary, now);
+                            st.jelly.set_drag_velocity(
+                                vx_p * primary / mon_s,
+                                vy_p * primary / mon_s,
+                                reduced,
+                            );
+                            drag_pos_update = Some([clamped_px.0 / primary, clamped_px.1 / primary]);
+                            kick_anim(st, now);
                         }
                     }
                     return;
                 }
 
                 let (cx, cy) = stage_client_to_capsule_dp(st, px, py);
-                let cap_size = st.spring.value();
+                let cap_size = (st.stage.capsule_local.w, st.stage.capsule_local.h);
                 let hit = hit_test_mode(cx, cy, cap_size.0, cap_size.1, &st.mode, &st.hub_snap);
                 let inside = hit != UpgradedHit::None;
                 let prev_inside = st.pointer_inside_capsule;
@@ -1638,41 +2050,80 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             let _ = unsafe { GetCursorPos(&mut cur) };
             let now = monotonic();
             let down_at = input_time(now, unsafe { GetTickCount() }, unsafe { GetMessageTime() } as u32);
+            let has_saved_custom = shared().custom_pos.lock().unwrap().is_some();
             let mut started_drag = false;
+            let mut mid_glide_grab_pos: Option<[f64; 2]> = None;
 
             STATE.with(|c| {
                 let mut guard = c.borrow_mut();
                 let Some(st) = guard.as_mut() else { return };
                 let (cx, cy) = stage_client_to_capsule_dp(st, px, py);
-                let sz = st.spring.value();
-                let hit = hit_test_mode(cx, cy, sz.0, sz.1, &st.mode, &st.hub_snap);
+                let cap = st.stage.capsule_local;
+                let hit = hit_test_mode(cx, cy, cap.w, cap.h, &st.mode, &st.hub_snap);
+                let reduced = less_motion();
+                let compact_squash = allows_press_squash(&st.mode);
                 st.hovered = hit;
                 match hit {
                     UpgradedHit::Body => {
+                        let at_top_center = !has_saved_custom && !st.pos_spring.is_active();
+                        // Second click within 220ms on a custom-positioned body: intercept on DOWN
+                        // and fly straight to top center without ever flashing Hub or misclicking Quit!
+                        if st.click_coord.on_body_down(now, at_top_center) == BodyDownEffect::FlyHome {
+                            start_fly_home(h, st, now, reduced);
+                            return;
+                        }
+                        let was_gliding = st.pos_spring.is_active();
+                        if was_gliding {
+                            let cur_pos = st.base_origin_primary;
+                            st.pos_spring.cancel();
+                            st.dock = DockAnchor::default();
+                            st.grabbed_mid_glide = true;
+                            mid_glide_grab_pos = Some([cur_pos.0, cur_pos.1]);
+                        } else {
+                            st.grabbed_mid_glide = false;
+                        }
                         st.drag_active = true;
                         st.drag_moved = false;
                         st.drag_start_cursor = (cur.x, cur.y);
-                        let ratio = st.scale / scale();
-                        st.drag_start_origin = (st.stage.capsule_screen.x * ratio, st.stage.capsule_screen.y * ratio);
+                        st.drag_cursor_px = (cur.x, cur.y);
+                        st.drag_grab_ratio = (
+                            (cx / cap.w.max(1.0)).clamp(0.0, 1.0),
+                            (cy / cap.h.max(1.0)).clamp(0.0, 1.0),
+                        );
+                        st.vel_tracker.reset();
+                        st.vel_tracker.push(st.base_origin_primary.0, st.base_origin_primary.1, now);
+                        if compact_squash {
+                            st.jelly.press_down(reduced);
+                            kick_anim(st, now);
+                        }
                         st.pressed = UpgradedHit::None;
                         started_drag = true;
                     }
                     UpgradedHit::ApproveConfirm => {
                         if !st.approval.is_armed(down_at) { return; }
+                        cancel_deferred_hub_click(h, st);
                         st.pressed = hit;
                         let _ = st.approval.on_confirm_down(now);
                         if st.approval.is_holding() {
-                            st.animating = true;
+                            kick_anim(st, now);
                         }
                     }
                     UpgradedHit::ApproveDeny if !st.approval.is_armed(down_at) => return,
                     other if other != UpgradedHit::None => {
+                        cancel_deferred_hub_click(h, st);
                         st.pressed = other;
+                        if compact_squash {
+                            st.jelly.press_down(reduced);
+                            kick_anim(st, now);
+                        }
                     }
                     _ => {}
                 }
                 st.dirty = true;
             });
+            if let Some(pos) = mid_glide_grab_pos {
+                *shared().custom_pos.lock().unwrap() = Some(pos);
+            }
             if started_drag {
                 shared().dragging.store(true, Ordering::SeqCst);
             }
@@ -1690,13 +2141,13 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             shared().dragging.store(false, Ordering::SeqCst);
             let (px, py) = lparam_point(l);
             let now = monotonic();
+            let has_saved_custom = shared().custom_pos.lock().unwrap().is_some();
 
             enum PostAction {
                 None,
                 Mic(bool),
                 Stop,
                 Menu(i32, i32),
-                SavePos(Option<[f64; 2]>),
                 Approval(ApprovalCard, bool),
                 Copy(String),
                 Hub(HubAction),
@@ -1709,36 +2160,69 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 let Some(st) = guard.as_mut() else {
                     return PostAction::None;
                 };
+                let reduced = less_motion();
+                let compact_squash = allows_press_squash(&st.mode);
                 let (cx, cy) = stage_client_to_capsule_dp(st, px, py);
-                let sz = st.spring.value();
-                let release_hit = hit_test_mode(cx, cy, sz.0, sz.1, &st.mode, &st.hub_snap);
+                let cap = st.stage.capsule_local;
+                let release_hit = hit_test_mode(cx, cy, cap.w, cap.h, &st.mode, &st.hub_snap);
 
                 if st.drag_active {
                     let moved = st.drag_moved;
+                    let grabbed_mid_glide = st.grabbed_mid_glide;
                     st.drag_active = false;
                     st.drag_moved = false;
+                    st.grabbed_mid_glide = false;
                     st.dirty = true;
+
                     if moved {
-                        return PostAction::SavePos(*shared().custom_pos.lock().unwrap());
+                        st.jelly.release_drag(reduced);
+                        let vel_primary = st.vel_tracker.release_velocity(now);
+                        st.vel_tracker.reset();
+                        start_snap_from_current(st, vel_primary, now, reduced);
+                        return PostAction::None;
                     }
-                    // Double-click resets custom position; single click on standby toggles Control Hub!
-                    if st.body_taps.tap(now) == Outcome::Twice && shared().custom_pos.lock().unwrap().is_some() {
-                        return PostAction::SavePos(None);
+
+                    st.vel_tracker.reset();
+                    if compact_squash {
+                        st.jelly.press_release(true, reduced);
+                        kick_anim(st, now);
                     }
-                    if matches!(
+
+                    // Caught mid-glide without dragging: settle cleanly with a short snap + persist.
+                    if grabbed_mid_glide {
+                        start_snap_from_current(st, (0.0, 0.0), now, reduced);
+                        return PostAction::None;
+                    }
+
+                    let at_top_center = !has_saved_custom && !st.pos_spring.is_active();
+                    let can_open_hub = matches!(
                         st.mode,
                         IslandMode::Dormant { .. }
                             | IslandMode::Idle { .. }
                             | IslandMode::AlwaysListening { .. }
-                    ) {
-                        st.dormant.wake(now);
-                        st.hub_snap.nav = Default::default();
-                        st.hub_open = true;
+                    );
+                    match st.click_coord.on_body_tap_up(now, at_top_center, can_open_hub) {
+                        BodyUpEffect::OpenHubNow => {
+                            st.dormant.wake(now);
+                            st.hub_snap.nav = Default::default();
+                            st.hub_open = true;
+                            kick_anim(st, now);
+                        }
+                        BodyUpEffect::DeferHubOpen => {
+                            unsafe {
+                                let _ = SetTimer(Some(h), HUB_CLICK_TIMER, DOUBLE_CLICK_WINDOW_MS, None);
+                            }
+                        }
+                        BodyUpEffect::None => {}
                     }
                     return PostAction::None;
                 }
 
                 let pressed = std::mem::replace(&mut st.pressed, UpgradedHit::None);
+                if compact_squash {
+                    st.jelly.press_release(pressed == release_hit, reduced);
+                    kick_anim(st, now);
+                }
                 st.dirty = true;
 
                 if pressed == UpgradedHit::ApproveConfirm {
@@ -1766,6 +2250,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         if !st.hub_open {
                             st.hub_snap.nav = Default::default();
                             st.hub_open = true;
+                            kick_anim(st, now);
                             PostAction::None
                         } else {
                             let (ax, ay) = menu_anchor_for(st);
@@ -1803,7 +2288,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                                 None => PostAction::None,
                             };
                         }
-                        if hub_hit == HubHit::ResetPosition { return PostAction::SavePos(None); }
+                        if hub_hit == HubHit::ResetPosition {
+                            start_fly_home(h, st, now, reduced);
+                            return PostAction::None;
+                        }
                         if matches!(
                             hub_hit,
                             HubHit::QuickInput | HubHit::Hotkey(_) | HubHit::Quit | HubHit::ToggleIsland
@@ -1834,10 +2322,6 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     PostAction::Mic(twice) => (asks.mic_tap)(twice),
                     PostAction::Stop => (asks.stop)(),
                     PostAction::Menu(ax, ay) => (asks.menu_at)(ax, ay),
-                    PostAction::SavePos(pos) => {
-                        *shared().custom_pos.lock().unwrap() = pos;
-                        (asks.placed)(pos);
-                    }
                     PostAction::Approval(id, yes) => (asks.answer_approval)(id, yes),
                     PostAction::Hub(act) => (asks.hub_action)(act),
                     PostAction::Model(choice) => (asks.model)(choice),

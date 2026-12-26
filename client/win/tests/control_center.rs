@@ -289,3 +289,57 @@ fn more_and_nested_model_navigation_scroll_clip_and_return() {
     snap.navigate(HubHit::Back);
     assert_eq!(snap.nav.page, HubPage::Main);
 }
+
+#[test]
+fn stuck_modifiers_self_heal_via_physical_state_and_win_alt_hotkeys_request_menu_suppress() {
+    let mut bindings = Bindings::default();
+    let copilot = HotkeySpec::parse("Copilot").unwrap(); // Win+Shift+F23
+    let alt_comma = HotkeySpec::parse("Alt+,").unwrap();
+    let ctrl_alt_l = HotkeySpec::parse("Ctrl+Alt+L").unwrap();
+    let f9 = HotkeySpec::parse("F9").unwrap();
+    let rctrl = HotkeySpec::parse("Right Ctrl").unwrap();
+    bindings.bind(HotkeyAction::Listen, alt_comma).unwrap();
+    bindings.bind(HotkeyAction::Quick, copilot).unwrap();
+    bindings.bind(HotkeyAction::AlwaysListen, ctrl_alt_l).unwrap();
+    bindings.bind(HotkeyAction::Stop, f9).unwrap();
+    bindings.bind(HotkeyAction::Panel, rctrl).unwrap();
+
+    // 1. Win/Alt combinations request menu suppression on press (not release); pure Ctrl/F-keys do not
+    assert!(needs_menu_suppress(HotkeyAction::Quick, true, bindings));
+    assert!(!needs_menu_suppress(HotkeyAction::Quick, false, bindings));
+    assert!(needs_menu_suppress(HotkeyAction::Listen, true, bindings));
+    assert!(needs_menu_suppress(HotkeyAction::AlwaysListen, true, bindings));
+    assert!(!needs_menu_suppress(HotkeyAction::Stop, true, bindings));
+    assert!(!needs_menu_suppress(HotkeyAction::Panel, true, bindings));
+
+    // 2. Missed KEYUP across lock screen / UAC leaves LCtrl (0xA2) and Listen (Alt+,) stuck
+    let mut edges = KeyEdges::new();
+    assert_eq!(edges.route(0xA2, true, false, bindings), Route::Pass);
+    assert_ne!(edges.modifiers() & MOD_CONTROL, 0);
+    assert_eq!(edges.route(0xA4, true, false, bindings), Route::Pass);
+    // Clear LCtrl only logically? Keep both LCtrl and LAlt stuck, also bind Listen via LAlt+,
+    let mut edges2 = KeyEdges::new();
+    assert_eq!(edges2.route(0xA4, true, false, bindings), Route::Pass);
+    assert_eq!(
+        edges2.route(VK_OEM_COMMA, true, false, bindings),
+        Route::Action(HotkeyAction::Listen, true)
+    );
+    // Simulate lock screen / UAC swallowing all KEYUPs: physical state says nothing is down
+    let healed_mods = edges.reconcile_physical(0x41, |_| false);
+    assert!(healed_mods.is_empty());
+    assert_eq!(
+        edges.modifiers(),
+        0,
+        "stale LCtrl/LAlt modifiers must self-heal to 0 when physical keys are up"
+    );
+
+    let healed_listen = edges2.reconcile_physical(0x41, |_| false);
+    assert_eq!(healed_listen, vec![HotkeyAction::Listen]);
+    assert_eq!(edges2.modifiers(), 0);
+    // Subsequent Alt+, hotkey works cleanly after self-healing
+    assert_eq!(edges2.route(0xA4, true, false, bindings), Route::Pass);
+    assert_eq!(
+        edges2.route(VK_OEM_COMMA, true, false, bindings),
+        Route::Action(HotkeyAction::Listen, true)
+    );
+}

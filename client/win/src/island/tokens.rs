@@ -49,6 +49,7 @@ pub const HAIRLINE_ALPHA: f64 = 0.08;
 /// Semantic accents (one focus, one accent per state).
 pub const ACCENT_LISTEN: Rgb = (0x3D, 0xDC, 0x97); // #3DDC97
 pub const ACCENT_THINK: Rgb = (0x5A, 0xA2, 0xFF);  // #5AA2FF
+pub const ACCENT_SHIMMER: Rgb = (0x7E, 0x74, 0xFF); // Subtle indigo-violet internal sweep for Thinking
 pub const ACCENT_APPROVE: Rgb = (0xFF, 0xB5, 0x47); // #FFB547
 pub const ACCENT_DANGER: Rgb = (0xFF, 0x5A, 0x52);  // #FF5A52
 
@@ -85,6 +86,13 @@ pub const STAGE_WIDTH: f64 = 540.0;
 pub const STAGE_HEIGHT: f64 = 620.0;
 /// Top padding inside the fixed stage so shadows and subtle upward spring bounce never clip.
 pub const STAGE_PAD_TOP: f64 = 12.0;
+
+/// Safe capsule size bounds inside the fixed stage so all 7 shadow layers never clip at edges.
+/// Horizontal margin keeps >= 22dp on both sides (`540 - 44 = 496`), vertical keeps >= 30dp below (`620 - 12 - 30 = 578`).
+pub const SAFE_MIN_CAPSULE_WIDTH: f64 = 48.0;
+pub const SAFE_MAX_CAPSULE_WIDTH: f64 = STAGE_WIDTH - 44.0;
+pub const SAFE_MIN_CAPSULE_HEIGHT: f64 = 6.0;
+pub const SAFE_MAX_CAPSULE_HEIGHT: f64 = STAGE_HEIGHT - STAGE_PAD_TOP - 30.0;
 
 /// Dormant minimal bar size after `DORMANT_IDLE_SECS` seconds of idle standby.
 pub const DORMANT_SIZE: (f64, f64) = (72.0, 8.0);
