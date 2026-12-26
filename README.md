@@ -160,16 +160,17 @@ Measured on the same Windows 11 machine (**Intel Core i9-13900HX · NVIDIA RTX 5
 
 ### Option A — Ready-to-Run Windows 11 Release *(Recommended)*
 
-1. Download **`SkyVox-v1.0.0-windows-x64.zip`** (and optionally `SkyVox-v1.0.0-SHA256SUMS.txt`) from the [**Latest Release**](https://github.com/zjc1772665101-source/SkyVox/releases/latest).
-2. Extract to any folder (e.g. `D:\APP\SkyVox`). Optionally verify integrity in PowerShell:
+1. Go to the [**Latest Release**](https://github.com/zjc1772665101-source/SkyVox/releases/latest) and choose either package:
+   - **Installer *(Recommended)***: Download **`SkyVox-v1.0.0-Setup.exe`** and double-click to install (no admin rights required; creates desktop &amp; Start Menu shortcuts with the SkyVox icon, optional launch at startup, and zero-console tray launch).
+   - **Portable ZIP**: Download **`SkyVox-v1.0.0-windows-x64.zip`**, extract to any folder (e.g. `D:\APP\SkyVox`), and double-click **`Launch-SkyVox.vbs`** for silent tray launch with **zero console window** (or run `.\skyvox.exe start` in PowerShell).
+2. *(Optional)* Verify file integrity against **`SkyVox-v1.0.0-SHA256SUMS.txt`**:
    ```powershell
-   Get-FileHash .\SkyVox-v1.0.0-windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\SkyVox-v1.0.0-Setup.exe -Algorithm SHA256
    ```
-3. Double-click **`Launch-SkyVox.vbs`** to launch silently into the system tray with **zero console window** (or run `.\skyvox.exe start` in PowerShell).
-4. Run `.\skyvox.exe login` (or open **Dynamic Island → More settings → Models and providers**) to sign in to ChatGPT or configure Claude / DeepSeek / Gemini / OpenAI / a local server.
-5. Open **More settings** anytime to switch between `X-ASR Stream` / `X-ASR Offline` / `Qwen3 GPU` / `Custom API`, or click **Check for updates** for a **SHA-256 verified** one-click upgrade.
+3. Run `.\skyvox.exe login` (or open **Dynamic Island → More settings → Models and providers**) to sign in to ChatGPT or configure Claude / DeepSeek / Gemini / OpenAI / a local server.
+4. Open **More settings** anytime to switch between `X-ASR Stream` / `X-ASR Offline` / `Qwen3 GPU` / `Custom API`, or click **Check for updates** for a **SHA-256 verified** one-click upgrade.
 
-> **Try it immediately:** Play any video in Edge or Chrome over your speakers and say **"pause the video"**.
+> **Try it immediately:** Play any video in Edge or Chrome over your speakers and say **"pause the video"**. *(Note: Silent tray scripts use PowerShell 7 `pwsh.exe`; if not installed yet, run `winget install Microsoft.PowerShell` or launch `skyvox.exe start` directly.)*
 
 ### Option B — Build from Source
 

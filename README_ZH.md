@@ -160,16 +160,17 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
 
 ### 方式 A：开箱即用 Release 下载（推荐）
 
-1. 前往 [**Releases 最新版本**](https://github.com/zjc1772665101-source/SkyVox/releases/latest) 下载 **`SkyVox-v1.0.0-windows-x64.zip`**（可选同时下载 `SkyVox-v1.0.0-SHA256SUMS.txt`）。
-2. 解压至任意目录（例如 `D:\APP\SkyVox`）。如需核验安装包完整性，可在 PowerShell 中执行：
+1. 前往 [**Releases 最新版本**](https://github.com/zjc1772665101-source/SkyVox/releases/latest)，按需任选以下安装包：
+   - **一键安装程序（推荐）**：下载 **`SkyVox-v1.0.0-Setup.exe`** 双击安装（免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动）。
+   - **绿色便携包**：下载 **`SkyVox-v1.0.0-windows-x64.zip`**，解压至任意目录（例如 `D:\APP\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（或在 PowerShell 中运行 `.\skyvox.exe start`）。
+2. *(可选)* 对照 **`SkyVox-v1.0.0-SHA256SUMS.txt`** 核验安装包哈希：
    ```powershell
-   Get-FileHash .\SkyVox-v1.0.0-windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\SkyVox-v1.0.0-Setup.exe -Algorithm SHA256
    ```
-3. 双击 **`Launch-SkyVox.vbs`** 零黑框静默启动到系统托盘（或在 PowerShell 中运行 `.\skyvox.exe start`）。
-4. 运行 `.\skyvox.exe login`（或在 **顶部灵动岛 → 更多设置 → 模型与服务商** 中）登录 ChatGPT 套餐，或配置 Claude / DeepSeek / Gemini / OpenAI / 本地大模型服务。
-5. 随时在 **更多设置** 中一键切换 `X-ASR 流式` / `X-ASR 离线` / `Qwen3 GPU` / `自定义 API`，或点击 **检查更新** 体验内置的 **SHA-256 强校验一键升级**。
+3. 运行 `.\skyvox.exe login`（或在 **顶部灵动岛 → 更多设置 → 模型与服务商** 中）登录 ChatGPT 套餐，或配置 Claude / DeepSeek / Gemini / OpenAI / 本地大模型服务。
+4. 随时在 **更多设置** 中一键切换 `X-ASR 流式` / `X-ASR 离线` / `Qwen3 GPU` / `自定义 API`，或点击 **检查更新** 体验内置的 **SHA-256 强校验一键升级**。
 
-> **立即体验：** 在 Edge 或 Chrome 里外放任意视频，直接说一句 **“暂停视频”**。
+> **立即体验：** 在 Edge 或 Chrome 里外放任意视频，直接说一句 **“暂停视频”**。*（注：无黑框托盘脚本依赖 PowerShell 7 `pwsh.exe`；若本机未安装，可执行 `winget install Microsoft.PowerShell` 或直接运行 `skyvox.exe start`。）*
 
 ### 方式 B：从源码编译
 
