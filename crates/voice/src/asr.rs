@@ -266,6 +266,42 @@ impl Qwen3Asr {
         self.tok.ids(text)
     }
 
+    /// Pre-compiles GPU (DirectML/CUDA) kernels on a tiny silent chunk so the user's first utterance avoids a ~1.8s
+    /// cold shader JIT spike. No-op when both conv and encoder run on CPU.
+    pub fn warmup_gpu(&self) {
+        if self.conv.actual_backend() == "cpu" && self.encoder.actual_backend() == "cpu" {
+            return;
+        }
+        let began = Instant::now();
+        let Ok(t) = Tensor::from_array((vec![1usize, BLOCK, BINS], vec![0f32; BLOCK * BINS])) else {
+            return;
+        };
+        let Ok(parts) = self.conv.run(vec![("input_features".into(), t.into())], None, |out| {
+            let (shape, data) = floats(out, "conv_output")?;
+            Ok(data[..conv_tokens(BLOCK) * shape[2]].to_vec())
+        }) else {
+            return;
+        };
+        let n = parts.len() / self.wide;
+        if n == 0 {
+            return;
+        }
+        let Ok(tokens) = Tensor::from_array((vec![1usize, n, self.wide], parts)) else {
+            return;
+        };
+        let Ok(mask) = Tensor::from_array((vec![1usize, n], vec![true; n])) else {
+            return;
+        };
+        let inputs: Inputs = vec![
+            ("input_features".into(), tokens.into()),
+            ("feature_attention_mask".into(), mask.into()),
+        ];
+        let _ = self.encoder.run(inputs, None, |_| Ok(()));
+        if self.metrics {
+            eprintln!("ASR warmup_ms={:.2}", began.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
     pub fn text(&self, ids: &[u32]) -> String {
         self.tok.text(ids)
     }

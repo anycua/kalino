@@ -84,9 +84,12 @@ fn take(model: &Arc<Qwen3Asr>, context: &str, pcm: &[u8], release: f64, partials
               "worst_cost": (worst * 1e4).round() / 1e4}))
 }
 
-fn bench(file: &str, threads: usize, partials_too: bool, config: &hear::LocalAsr) -> Result<(), String> {
+fn bench(file: &str, threads: usize, partials_too: bool, warmup: bool, config: &hear::LocalAsr) -> Result<(), String> {
     let t0 = Instant::now();
     let model = Arc::new(config.load(threads)?);
+    if warmup {
+        model.warmup_gpu();
+    }
     println!("{}", json!({"load_s": t0.elapsed().as_secs_f64()}));
     let takes: Value = serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -160,7 +163,7 @@ fn run() -> Result<(), String> {
         &option("--gpu-id", "0")?, &option("--model-dir", "")?, given("--metrics"))?;
     match args.first().map(String::as_str) {
         _ if level.is_err() => level,
-        Some("bench") => bench(args.get(1).map_or("", String::as_str), threads, !given("--finals"), &config),
+        Some("bench") => bench(args.get(1).map_or("", String::as_str), threads, !given("--finals"), given("--warmup"), &config),
         Some("fetch") => {
             if let Some(dir) = config.model_dir.as_ref().filter(|_| !given("--turns-only")) {
                 kalino_voice::asr::ModelFiles::discover(dir)?;

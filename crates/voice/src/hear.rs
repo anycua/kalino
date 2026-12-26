@@ -76,6 +76,8 @@ pub fn serve_with(host: &str, port: u16, threads: usize, turns_only: bool, confi
         None
     } else {
         let model = Arc::new(config.load(threads)?);
+        let warmup = model.clone();
+        std::thread::spawn(move || warmup.warmup_gpu());
         if config == &LocalAsr::default() {
             println!("{}", serving(host, port, threads));
         } else {
