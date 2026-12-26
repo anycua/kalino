@@ -5,13 +5,18 @@
 
 use super::paint::{font, font_weight};
 use super::screen::scale;
-use crate::hotkey::{format_modifiers, is_modifier_vk, HotkeyError, HotkeySpec, VK_ESCAPE};
+use super::hotkey::{physical_key, set_capture_target, WM_RECORDED};
+use crate::hotkey::{format_modifiers, is_modifier_vk, HotkeyError, HotkeySpec, VK_ESCAPE,
+    MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_WIN, VK_RCONTROL, VK_RMENU};
 use crate::lang;
 use crate::model_menu::Question;
 use std::cell::RefCell;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::UI::Controls::{SetWindowTheme, DRAWITEMSTRUCT, ODS_SELECTED, ODS_FOCUS};
+use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -27,6 +32,90 @@ const CAPTURE_STATUS: i32 = 21;
 /// Win32 static control styles (`winuser.h`).
 const SS_CENTER: u32 = 0x0001;
 const SS_CENTERIMAGE: u32 = 0x0200;
+
+const SURFACE: COLORREF = rgb(0x14, 0x16, 0x1b);
+const EDGE: COLORREF = rgb(0x22, 0x26, 0x30);
+const INK: COLORREF = rgb(0xf3, 0xf6, 0xff);
+
+fn dark_frame(hwnd: HWND) {
+    unsafe {
+        for (attr, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
+            (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32),
+            (DWMWA_BORDER_COLOR, EDGE.0),
+            (DWMWA_CAPTION_COLOR, SURFACE.0),
+            (DWMWA_TEXT_COLOR, INK.0),
+        ] {
+            let _ = DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
+        }
+    }
+}
+
+unsafe fn dark_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => {
+            let dc = HDC(w.0 as *mut _);
+            let mut bounds = RECT::default();
+            let _ = GetClientRect(hwnd, &mut bounds);
+            SetDCBrushColor(dc, SURFACE);
+            FillRect(dc, &bounds, HBRUSH(GetStockObject(DC_BRUSH).0));
+            if let Ok(field) = GetDlgItem(Some(hwnd), FIELD) {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(field, &mut r);
+                let mut origin = POINT { x: r.left, y: r.top };
+                let _ = ScreenToClient(hwnd, &mut origin);
+                let inset = (scale() * 5.0).round() as i32;
+                let saved = SaveDC(dc);
+                SelectObject(dc, GetStockObject(DC_BRUSH));
+                SelectObject(dc, GetStockObject(DC_PEN));
+                SetDCBrushColor(dc, EDGE);
+                SetDCPenColor(dc, rgb(62, 73, 94));
+                let _ = RoundRect(dc, origin.x - inset, origin.y - inset,
+                    origin.x + r.right - r.left + inset, origin.y + r.bottom - r.top + inset, inset*3, inset*3);
+                let _ = RestoreDC(dc, saved);
+            }
+            LRESULT(1)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let dc = HDC(w.0 as *mut _);
+            let bg = if msg == WM_CTLCOLORSTATIC { SURFACE } else { EDGE };
+            SetTextColor(dc, INK);
+            SetBkColor(dc, bg);
+            SetDCBrushColor(dc, bg);
+            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
+        }
+        WM_DRAWITEM if l.0 != 0 => {
+            let item = &*(l.0 as *const DRAWITEMSTRUCT);
+            let dc = item.hDC;
+            let mut r = item.rcItem;
+            let save = SaveDC(dc);
+            let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+            let primary = item.CtlID == IDOK_ as u32;
+            let color = match (primary, pressed) {
+                (true, false) => rgb(50, 102, 202), (true, true) => rgb(39, 79, 166),
+                (false, false) => EDGE, (false, true) => rgb(55, 63, 82),
+            };
+            SetDCBrushColor(dc, SURFACE);
+            FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCBrushColor(dc, color);
+            SetDCPenColor(dc, if item.itemState.0 & ODS_FOCUS.0 != 0 { COLOR_BORDER_PROMPT } else { color });
+            let d = (r.bottom-r.top)/2;
+            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+            let mut buf = [0u16; 128];
+            let len = GetWindowTextW(item.hwndItem, &mut buf).max(0) as usize;
+            let f = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
+            SelectObject(dc, HGDIOBJ(f.0 as *mut _));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, INK);
+            DrawTextW(dc, &mut buf[..len], &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            let _ = RestoreDC(dc, save);
+            LRESULT(1)
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
 
 thread_local! {
     static ANSWER: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
@@ -58,7 +147,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        _ => unsafe { dark_proc(hwnd, msg, w, l) },
     }
 }
 
@@ -67,17 +156,18 @@ pub fn ask(q: &Question) -> Option<String> {
     let k = |v: f64| (v * scale()).round() as i32;
     let (width, pad) = (k(440.0), k(16.0));
     let note_h = if q.note.is_empty() { 0 } else { k(36.0) };
-    let height = k(150.0) + note_h;
+    let height = k(174.0) + note_h;
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: instance, lpszClassName: w!("KalinoAsk"),
-                             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
                              hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&wc);
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, w!("KalinoAsk"), &HSTRING::from("Kalino"),
                                        WS_POPUP | WS_CAPTION | WS_SYSMENU, (sw - width) / 2, (sh - height) / 2, width,
                                        height, None, None, Some(instance), None) else { return None };
+        dark_frame(hwnd);
+        if q.secret { let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); }
         let f = font(k(14.0));
         let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, r: (i32, i32, i32, i32), id: i32| {
             let c = CreateWindowExW(WINDOW_EX_STYLE(0), class, &HSTRING::from(text), WS_CHILD | WS_VISIBLE | style,
@@ -91,11 +181,11 @@ pub fn ask(q: &Question) -> Option<String> {
         if !q.note.is_empty() {
             child(w!("STATIC"), &q.note, WINDOW_STYLE(0), (pad, pad + k(24.0), inner, note_h), 0);
         }
-        let y = pad + k(28.0) + note_h;
+        let y = pad + k(36.0) + note_h;
         let field = if q.choices.is_empty() {
-            let style = WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
+            let style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
                 | if q.secret { WINDOW_STYLE(ES_PASSWORD as u32) } else { WINDOW_STYLE(0) };
-            child(w!("EDIT"), &q.value, style, (pad, y, inner, k(26.0)), FIELD)
+            child(w!("EDIT"), &q.value, style, (pad, y, inner, k(20.0)), FIELD)
         } else {
             let c = child(w!("COMBOBOX"), "", WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
                           (pad, y, inner, k(200.0)), FIELD);
@@ -108,9 +198,11 @@ pub fn ask(q: &Question) -> Option<String> {
             }
             c
         };
-        let (bw, bh, by) = (k(90.0), k(28.0), y + k(40.0));
-        child(w!("BUTTON"), &lang::tr("Cancel", &[]), WS_TABSTOP, (width - pad - bw - k(6.0), by, bw, bh), IDCANCEL_);
-        child(w!("BUTTON"), &lang::tr("OK", &[]), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+        let _ = SetWindowTheme(field, w!("DarkMode_Explorer"), None);
+        let (bw, bh, by) = (k(90.0), k(30.0), y + k(40.0));
+        let btn = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
+        child(w!("BUTTON"), &lang::tr("Cancel", &[]), btn, (width - pad - bw - k(6.0), by, bw, bh), IDCANCEL_);
+        child(w!("BUTTON"), &lang::tr("OK", &[]), btn,
               (width - pad - bw * 2 - k(14.0), by, bw, bh), IDOK_);
         ANSWER.with(|a| *a.borrow_mut() = None);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -118,6 +210,11 @@ pub fn ask(q: &Question) -> Option<String> {
         let _ = SetFocus(Some(field));
         let mut msg = MSG::default();
         while ANSWER.with(|a| a.borrow().is_none()) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_KEYDOWN && msg.hwnd == field && msg.wParam.0 == 13
+                && (q.choices.is_empty() || SendMessageW(field, CB_GETDROPPEDSTATE, None, None).0 == 0) {
+                SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(IDOK_ as usize)), None);
+                continue;
+            }
             if IsDialogMessageW(hwnd, &msg).as_bool() {
                 continue;
             }
@@ -165,20 +262,20 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-const COLOR_BORDER_PROMPT: COLORREF = rgb(0x00, 0x78, 0xD4);
-const COLOR_BG_PROMPT: COLORREF = rgb(0xF0, 0xF7, 0xFF);
-const COLOR_FG_PROMPT: COLORREF = rgb(0x0A, 0x2E, 0x52);
-const COLOR_STATUS_PROMPT: COLORREF = rgb(0x33, 0x55, 0x77);
+const COLOR_BORDER_PROMPT: COLORREF = rgb(93, 156, 255);
+const COLOR_BG_PROMPT: COLORREF = rgb(26, 39, 61);
+const COLOR_FG_PROMPT: COLORREF = rgb(207, 226, 255);
+const COLOR_STATUS_PROMPT: COLORREF = rgb(166, 193, 234);
 
-const COLOR_BORDER_READY: COLORREF = rgb(0x10, 0x7C, 0x10);
-const COLOR_BG_READY: COLORREF = rgb(0xEC, 0xF9, 0xEC);
-const COLOR_FG_READY: COLORREF = rgb(0x0B, 0x5A, 0x0B);
-const COLOR_STATUS_READY: COLORREF = rgb(0x10, 0x7C, 0x10);
+const COLOR_BORDER_READY: COLORREF = rgb(61, 220, 151);
+const COLOR_BG_READY: COLORREF = rgb(20, 49, 43);
+const COLOR_FG_READY: COLORREF = rgb(190, 255, 224);
+const COLOR_STATUS_READY: COLORREF = COLOR_BORDER_READY;
 
-const COLOR_BORDER_ERROR: COLORREF = rgb(0xC4, 0x2B, 0x1C);
-const COLOR_BG_ERROR: COLORREF = rgb(0xFD, 0xF2, 0xF2);
-const COLOR_FG_ERROR: COLORREF = rgb(0x1F, 0x1F, 0x1F);
-const COLOR_STATUS_ERROR: COLORREF = rgb(0xC4, 0x2B, 0x1C);
+const COLOR_BORDER_ERROR: COLORREF = rgb(255, 125, 133);
+const COLOR_BG_ERROR: COLORREF = rgb(58, 30, 38);
+const COLOR_FG_ERROR: COLORREF = rgb(255, 219, 223);
+const COLOR_STATUS_ERROR: COLORREF = COLOR_BORDER_ERROR;
 
 fn finish_capture(hwnd: HWND, result: CaptureOutcome) {
     CAPTURE.with(|c| {
@@ -206,7 +303,7 @@ fn describe_capture_error(err: &HotkeyError) -> String {
             lang::tr("{key} is reserved by Windows and cannot be bound", &[("key", name)])
         }
         HotkeyError::NeedsModifier => {
-            lang::tr("That key requires Ctrl, Alt, or Win (or use F1-F11, Pause, Insert)", &[])
+            lang::tr("Use Ctrl, Alt or Win with this key", &[])
         }
         HotkeyError::UnknownToken(_) => lang::tr("This key is not supported as a global hotkey", &[]),
         other => other.to_string(),
@@ -222,21 +319,16 @@ unsafe fn read_modifiers(lparam: isize) -> (bool, bool, bool, bool) {
     (ctrl, alt, shift, win)
 }
 
-fn handle_captured_key(hwnd: HWND, vk: u32, lparam: isize) {
-    let (ctrl, alt, shift, win) = unsafe { read_modifiers(lparam) };
+fn handle_captured_key(hwnd: HWND, vk: u32, (ctrl, alt, shift, win): (bool, bool, bool, bool)) {
     // Bare Esc cancels and closes the dialog immediately.
     if vk == VK_ESCAPE && !ctrl && !alt && !shift && !win {
         finish_capture(hwnd, CaptureOutcome::Cancelled);
         return;
     }
-    let is_repeat = (((lparam as usize) >> 30) & 1) != 0;
-    if is_modifier_vk(vk) {
-        if is_repeat {
-            return;
-        }
+    if is_modifier_vk(vk) && (ctrl || alt || shift || win) {
         let mods = format_modifiers(ctrl, alt, shift, win);
-        let hint = if mods.is_empty() {
-            lang::tr("Press a main key along with the modifier", &[])
+        let hint = if matches!(vk, VK_RCONTROL | VK_RMENU) {
+            lang::tr("Release to record this key, or keep holding and press another key", &[])
         } else {
             lang::tr("Keep holding {mods} and press a main key", &[("mods", &mods)])
         };
@@ -294,6 +386,20 @@ fn handle_captured_key(hwnd: HWND, vk: u32, lparam: isize) {
 
 unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_ACTIVATE => {
+            set_capture_target(if w.0 & 0xffff != 0 { hwnd } else { HWND::default() });
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+        WM_DESTROY => {
+            set_capture_target(HWND::default());
+            LRESULT(0)
+        }
+        WM_RECORDED => {
+            let m = l.0 as u32;
+            handle_captured_key(hwnd, w.0 as u32,
+                (m & MOD_CONTROL != 0, m & MOD_ALT != 0, m & MOD_SHIFT != 0, m & MOD_WIN != 0));
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (w.0 & 0xFFFF) as i32;
             match id {
@@ -383,16 +489,17 @@ unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                 unsafe {
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, fg);
-                    return LRESULT(GetSysColorBrush(COLOR_BTNFACE).0 as isize);
+                    SetDCBrushColor(hdc, SURFACE);
+                    return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
                 }
             }
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            unsafe { dark_proc(hwnd, msg, w, l) }
         }
         WM_CLOSE => {
             finish_capture(hwnd, CaptureOutcome::Cancelled);
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        _ => unsafe { dark_proc(hwnd, msg, w, l) },
     }
 }
 
@@ -433,7 +540,6 @@ pub fn capture_hotkey(
             lpfnWndProc: Some(capture_proc),
             hInstance: instance,
             lpszClassName: w!("KalinoCaptureHotkey"),
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
@@ -494,6 +600,9 @@ pub fn capture_hotkey(
             return CaptureOutcome::Cancelled;
         };
 
+        dark_frame(hwnd);
+        // windows-rs 0.101 takes a null HIMC (the native NULL association).
+        ImmAssociateContext(hwnd, HIMC::default());
         let f_heading = font_weight(k(15.0), 650);
         let f_body = font(k(13.0));
         let f_key = font_weight(k(20.0), 700);
@@ -563,7 +672,7 @@ pub fn capture_hotkey(
         child(
             w!("BUTTON"),
             &lang::tr("Default", &[]),
-            WINDOW_STYLE(0),
+            WINDOW_STYLE(BS_OWNERDRAW as u32),
             (pad, btn_top, reset_w, btn_h),
             IDRESET_,
             f_body,
@@ -571,7 +680,7 @@ pub fn capture_hotkey(
         child(
             w!("BUTTON"),
             &lang::tr("Save", &[]),
-            WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            WINDOW_STYLE(BS_OWNERDRAW as u32),
             (client_w - pad - btn_w * 2 - btn_gap, btn_top, btn_w, btn_h),
             IDOK_,
             f_body,
@@ -579,7 +688,7 @@ pub fn capture_hotkey(
         child(
             w!("BUTTON"),
             &lang::tr("Cancel", &[]),
-            WINDOW_STYLE(0),
+            WINDOW_STYLE(BS_OWNERDRAW as u32),
             (client_w - pad - btn_w, btn_top, btn_w, btn_h),
             IDCANCEL_,
             f_body,
@@ -600,7 +709,9 @@ pub fn capture_hotkey(
                         if GetMessageExtraInfo().0 as usize == super::input::MARK || msg.lParam.0 & (1 << 30) != 0 {
                             continue;
                         }
-                        handle_captured_key(hwnd, msg.wParam.0 as u32, msg.lParam.0);
+                        let vk = physical_key(msg.wParam.0 as u32, (msg.lParam.0 >> 16) as u32,
+                            msg.lParam.0 & (1 << 24) != 0);
+                        handle_captured_key(hwnd, vk, read_modifiers(msg.lParam.0));
                         continue;
                     }
                     WM_KEYUP | WM_SYSKEYUP | WM_SYSCHAR | WM_CHAR => {
@@ -614,6 +725,7 @@ pub fn capture_hotkey(
             DispatchMessageW(&msg);
         }
 
+        set_capture_target(HWND::default());
         let outcome = CAPTURE
             .with(|c| c.borrow_mut().take())
             .and_then(|st| st.outcome)

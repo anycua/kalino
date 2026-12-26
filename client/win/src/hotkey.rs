@@ -4,11 +4,17 @@
 use crate::keys::Modifier;
 use std::fmt;
 
+mod dispatch;
+pub use dispatch::*;
+
 pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
-pub const MOD_NOREPEAT: u32 = 0x4000;
+pub const VK_RCONTROL: u32 = 0xA3;
+pub const VK_RMENU: u32 = 0xA5;
+pub const VK_APPS: u32 = 0x5D;
+pub const VK_F23: u32 = 0x86;
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_TAB: u32 = 0x09;
@@ -45,6 +51,7 @@ pub const VK_OEM_6: u32 = 0xDD;
 pub const VK_OEM_7: u32 = 0xDE;
 
 pub const DEFAULT_LISTEN: &str = "Ctrl+Alt+Space";
+pub const DEFAULT_ALWAYS_LISTEN: &str = "Ctrl+Alt+L";
 pub const DEFAULT_STOP: &str = "Ctrl+Alt+Esc";
 pub const DEFAULT_PANEL: &str = "Ctrl+Alt+K";
 pub const DEFAULT_QUICK: &str = "Ctrl+Alt+Enter";
@@ -52,25 +59,30 @@ pub const DEFAULT_QUICK: &str = "Ctrl+Alt+Enter";
 const PRIMARY_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_WIN;
 const KNOWN_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
     Listen,
     Stop,
     Panel,
     Quick,
+    AlwaysListen,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 4] = [
+    // Keep legacy bindings first if an older configuration already used Ctrl+Alt+L.
+    pub const ALL: [HotkeyAction; 5] = [
         HotkeyAction::Listen,
         HotkeyAction::Stop,
         HotkeyAction::Panel,
         HotkeyAction::Quick,
+        HotkeyAction::AlwaysListen,
     ];
 
     pub fn key_name(self) -> &'static str {
         match self {
             HotkeyAction::Listen => "listen",
+            HotkeyAction::AlwaysListen => "always_listen",
             HotkeyAction::Stop => "stop",
             HotkeyAction::Panel => "panel",
             HotkeyAction::Quick => "quick",
@@ -80,6 +92,7 @@ impl HotkeyAction {
     pub fn default_str(self) -> &'static str {
         match self {
             HotkeyAction::Listen => DEFAULT_LISTEN,
+            HotkeyAction::AlwaysListen => DEFAULT_ALWAYS_LISTEN,
             HotkeyAction::Stop => DEFAULT_STOP,
             HotkeyAction::Panel => DEFAULT_PANEL,
             HotkeyAction::Quick => DEFAULT_QUICK,
@@ -112,7 +125,7 @@ impl fmt::Display for HotkeyError {
             HotkeyError::BareEscape => write!(f, "bare Esc cannot be registered as a global hotkey"),
             HotkeyError::ReservedKey(name) => write!(f, "{name} is reserved by Windows"),
             HotkeyError::NeedsModifier => {
-                write!(f, "hotkey must include Ctrl, Alt, or Win (unless using F1-F11, Pause, or Insert)")
+                write!(f, "use Ctrl, Alt, Win or a supported standalone shortcut")
             }
         }
     }
@@ -152,7 +165,7 @@ impl HotkeySpec {
     }
 
     pub fn validate(mods: u32, vk: u32) -> Result<(), HotkeyError> {
-        if vk == 0 || is_modifier_vk(vk) {
+        if vk == 0 || (is_modifier_vk(vk) && !(mods == 0 && matches!(vk, VK_RCONTROL | VK_RMENU))) {
             return Err(HotkeyError::ModifierOnly);
         }
         if vk == VK_F12 {
@@ -194,6 +207,12 @@ impl HotkeySpec {
 
     pub fn parse(input: &str) -> Result<Self, HotkeyError> {
         let trimmed = input.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "copilot" => return Self::new(MOD_WIN | MOD_SHIFT, VK_F23),
+            "right ctrl" | "right control" | "rctrl" => return Self::new(0, VK_RCONTROL),
+            "right alt" | "ralt" => return Self::new(0, VK_RMENU),
+            _ => {}
+        }
         if trimmed.is_empty() {
             return Err(HotkeyError::Empty);
         }
@@ -226,6 +245,9 @@ impl HotkeySpec {
     }
 
     pub fn format(&self) -> String {
+        if self.vk == VK_F23 && self.mods == MOD_WIN | MOD_SHIFT {
+            return "Copilot".into();
+        }
         let mut parts: Vec<String> = Vec::new();
         if self.mods & MOD_CONTROL != 0 {
             parts.push("Ctrl".into());
@@ -280,6 +302,7 @@ impl fmt::Display for HotkeySpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotkeyConfig {
     pub listen: String,
+    pub always_listen: String,
     pub stop: String,
     pub panel: String,
     pub quick: String,
@@ -289,6 +312,7 @@ impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
             listen: DEFAULT_LISTEN.into(),
+            always_listen: DEFAULT_ALWAYS_LISTEN.into(),
             stop: DEFAULT_STOP.into(),
             panel: DEFAULT_PANEL.into(),
             quick: DEFAULT_QUICK.into(),
@@ -300,6 +324,7 @@ impl HotkeyConfig {
     pub fn get(&self, action: HotkeyAction) -> &str {
         match action {
             HotkeyAction::Listen => &self.listen,
+            HotkeyAction::AlwaysListen => &self.always_listen,
             HotkeyAction::Stop => &self.stop,
             HotkeyAction::Panel => &self.panel,
             HotkeyAction::Quick => &self.quick,
@@ -310,6 +335,7 @@ impl HotkeyConfig {
         let formatted = spec.format();
         match action {
             HotkeyAction::Listen => self.listen = formatted,
+            HotkeyAction::AlwaysListen => self.always_listen = formatted,
             HotkeyAction::Stop => self.stop = formatted,
             HotkeyAction::Panel => self.panel = formatted,
             HotkeyAction::Quick => self.quick = formatted,
@@ -405,7 +431,7 @@ fn is_function_key(vk: u32) -> bool {
 }
 
 fn is_standalone_key(vk: u32) -> bool {
-    is_function_key(vk) || matches!(vk, VK_PAUSE | VK_INSERT)
+    is_function_key(vk) || matches!(vk, VK_PAUSE | VK_INSERT | VK_APPS | VK_RCONTROL | VK_RMENU)
 }
 
 fn is_shift_standalone_key(vk: u32) -> bool {
@@ -426,6 +452,7 @@ fn parse_vk(tok: &str) -> Option<u32> {
     let lower = tok.to_ascii_lowercase();
     match lower.as_str() {
         "esc" | "escape" => return Some(VK_ESCAPE),
+        "apps" | "menu" => return Some(VK_APPS),
         "pause" | "pausebreak" | "break" => return Some(VK_PAUSE),
         "space" | "spacebar" => return Some(VK_SPACE),
         "enter" | "return" => return Some(VK_RETURN),
@@ -477,6 +504,9 @@ fn parse_vk(tok: &str) -> Option<u32> {
 fn format_vk(vk: u32) -> Option<String> {
     let s = match vk {
         VK_ESCAPE => "Esc",
+        VK_RCONTROL => "Right Ctrl",
+        VK_RMENU => "Right Alt",
+        VK_APPS => "Apps",
         VK_PAUSE => "Pause",
         VK_SPACE => "Space",
         VK_RETURN => "Enter",

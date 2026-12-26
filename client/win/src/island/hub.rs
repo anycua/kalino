@@ -4,6 +4,8 @@
 use crate::hotkey::{HotkeyAction, HotkeyConfig};
 use crate::island::RectF;
 use crate::lang;
+use crate::model_menu::{Act, Entry};
+use std::sync::Arc;
 use crate::motion::MouseGuard;
 use crate::wire::Json;
 use serde_json::{json, Value};
@@ -54,8 +56,12 @@ impl ReasoningLevel {
 }
 
 /// Snapshot of runtime & provider state rendered inside the Expanded Hub.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub struct HubSnapshot {
+    pub nav: HubNav,
+    pub models: Arc<Vec<Entry>>,
+    pub island_shown: bool,
+    pub available: [bool; 5],
     pub connected: bool,
     pub model_name: String,
     pub provider_id: String,
@@ -73,6 +79,10 @@ pub struct HubSnapshot {
 impl Default for HubSnapshot {
     fn default() -> Self {
         Self {
+            nav: HubNav::default(),
+            models: Arc::default(),
+            island_shown: true,
+            available: [true; 5],
             connected: false,
             model_name: String::new(),
             provider_id: String::new(),
@@ -100,7 +110,27 @@ impl HubSnapshot {
         hotkeys: HotkeyConfig,
         panel_shown: bool,
     ) -> Self {
-        let st = Value::Object(providers.clone());
+        let mut snap = Self::from_cached(
+            providers, Arc::new(crate::model_menu::entries(providers)), connected,
+            always, listening, mouse_guard, hotkeys, panel_shown,
+        );
+        let mut seen = crate::hotkey::Bindings::default();
+        snap.available = HotkeyAction::ALL.map(|a| {
+            snap.hotkeys.parsed(a).is_ok_and(|spec| seen.bind(a, spec).is_ok())
+        });
+        snap
+    }
+
+    pub(crate) fn from_cached(
+        st: &Json,
+        models: Arc<Vec<Entry>>,
+        connected: bool,
+        always: bool,
+        listening: bool,
+        mouse_guard: MouseGuard,
+        hotkeys: HotkeyConfig,
+        panel_shown: bool,
+    ) -> Self {
         let model_name = st
             .get("name")
             .and_then(Value::as_str)
@@ -137,6 +167,10 @@ impl HubSnapshot {
             (provider_id == "chatgpt" && signed_in) || st.get("reasoning").is_some();
 
         Self {
+            nav: HubNav::default(),
+            models,
+            island_shown: true,
+            available: [true; 5],
             connected,
             model_name,
             provider_id,
@@ -163,11 +197,204 @@ impl HubSnapshot {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HubPage {
+    #[default]
+    Main,
+    More,
+    Models,
+}
+
+#[derive(Default, Clone)]
+pub struct HubNav {
+    pub page: HubPage,
+    pub scroll: f64,
+    path: Vec<(usize, String, f64)>,
+    more_scroll: f64,
+}
+
+pub fn guard_description(mode: MouseGuard) -> String {
+    match mode {
+        MouseGuard::Relaxed => lang::tr("Small bumps are ignored. Move farther or click to take over.", &[]),
+        MouseGuard::ClickOnly => lang::tr("Movement is ignored. Click or press a key to take over.", &[]),
+        MouseGuard::Strict => lang::tr("Any mouse movement pauses the agent and returns control.", &[]),
+    }
+}
+
+pub fn hotkey_label(action: HotkeyAction) -> String {
+    match action {
+        HotkeyAction::Listen => lang::tr("Talk", &[]),
+        HotkeyAction::AlwaysListen => lang::tr("Always listen", &[]),
+        HotkeyAction::Stop => lang::tr("Stop", &[]),
+        HotkeyAction::Panel => lang::tr("Chat panel", &[]),
+        HotkeyAction::Quick => lang::tr("Text input", &[]),
+    }
+}
+
+pub fn talk_hint() -> String {
+    lang::tr("Tap to toggle or hold to talk · Click a shortcut to record", &[])
+}
+
+impl HubSnapshot {
+    pub fn entries(&self) -> Option<&[Entry]> {
+        let mut entries = self.models.as_slice();
+        for (index, name, _) in &self.nav.path {
+            match entries.get(*index) {
+                Some(Entry::Sub { entries: child, title, .. }) if name == title => entries = child,
+                _ => return None,
+            }
+        }
+        Some(entries)
+    }
+
+    pub fn refresh_from(&mut self, mut fresh: Self) -> bool {
+        let changed = !Arc::ptr_eq(&self.models, &fresh.models);
+        fresh.nav = std::mem::take(&mut self.nav);
+        if changed && fresh.entries().is_none() {
+            fresh.nav.path.clear();
+            fresh.nav.scroll = 0.0;
+        }
+        *self = fresh;
+        changed
+    }
+
+    pub fn title(&self) -> String {
+        match self.nav.page {
+            HubPage::Main => lang::tr("Kalino Control Center", &[]),
+            HubPage::More => lang::tr("More settings", &[]),
+            HubPage::Models => self.nav.path.last().map(|p| p.1.clone())
+                .unwrap_or_else(|| lang::tr("Models and providers", &[])),
+        }
+    }
+
+    pub fn navigate(&mut self, hit: HubHit) -> Option<Act> {
+        use HubPage::*;
+        let mut offset = 0.0;
+        match (self.nav.page, hit) {
+            (Main, HubHit::MoreMenu) => self.nav.page = More,
+            (More, HubHit::Back) => self.nav.page = Main,
+            (More, HubHit::Models) => {
+                self.nav.more_scroll = self.nav.scroll;
+                self.nav.page = Models;
+            }
+            (Models, HubHit::Back) => {
+                if let Some((_, _, scroll)) = self.nav.path.pop() {
+                    offset = scroll;
+                } else {
+                    self.nav.page = More;
+                    offset = self.nav.more_scroll;
+                }
+            }
+            (Models, HubHit::Model(i)) => match self.entries()?.get(i)? {
+                Entry::Sub { title, .. } => self.nav.path.push((i, title.clone(), self.nav.scroll)),
+                Entry::Item { act, .. } => return act.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        }
+        self.nav.scroll = offset;
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingRow {
+    pub rect: RectF,
+    pub hit: Option<HubHit>,
+    pub title: String,
+    pub detail: String,
+    pub checked: bool,
+    pub warning: bool,
+}
+
+pub struct SettingsLayout {
+    pub back: RectF,
+    pub close: RectF,
+    pub viewport: RectF,
+    pub rows: Vec<SettingRow>,
+    pub max_scroll: f64,
+    pub offset: f64,
+}
+
+impl SettingsLayout {
+    pub fn compute(width: f64, height: f64, snap: &HubSnapshot) -> Self {
+        let back = RectF { x: 16.0, y: 9.0, w: 76.0, h: 28.0 };
+        let close = HubLayout::compute(width).close_btn;
+        let viewport = RectF { x: 16.0, y: 46.0, w: (width - 32.0).max(1.0), h: (height - 60.0).max(0.0) };
+        let mut rows = Vec::new();
+        let mut y = viewport.y;
+        let mut add = |hit, title: String, detail: String, checked, warning, h| {
+            let rect = RectF { x: viewport.x, y, w: viewport.w, h };
+            rows.push(SettingRow { rect, hit, title, detail, checked, warning });
+            y += h + 4.0;
+        };
+        use HubHit::*;
+        match snap.nav.page {
+            HubPage::More => {
+                add(Some(Models), lang::tr("Models and providers", &[]),
+                    format!("{}  ›", snap.display_model()), false, false, 38.0);
+                add(None, lang::tr("Global hotkeys", &[]), String::new(), false, false, 21.0);
+                for action in [HotkeyAction::Listen, HotkeyAction::AlwaysListen, HotkeyAction::Stop,
+                    HotkeyAction::Quick, HotkeyAction::Panel] {
+                    let ok = snap.available[action as usize];
+                    let state = if ok { lang::tr("Available", &[]) }
+                        else if snap.hotkeys.parsed(action).ok().and_then(|spec| snap.hotkeys.conflict_for(action, spec)).is_some() {
+                            lang::tr("Conflict", &[])
+                        } else { lang::tr("Unavailable", &[]) };
+                    add(Some(Hotkey(action)), hotkey_label(action),
+                        format!("{}    {}", snap.hotkeys.get(action), state), false, !ok, 29.0);
+                }
+                add(Some(ResetHotkeys), lang::tr("Reset global hotkeys to defaults", &[]),
+                    "↺".into(), false, false, 29.0);
+                add(None, lang::tr("Island and workspace", &[]), String::new(), false, false, 21.0);
+                add(Some(ToggleIsland), lang::tr("Show top island", &[]), String::new(), snap.island_shown, false, 30.0);
+                add(Some(TogglePanel), lang::tr("Show chat history", &[]), String::new(), snap.panel_shown, false, 30.0);
+                add(Some(ResetPosition), lang::tr("Move island to top center", &[]), "↑".into(), false, false, 30.0);
+            }
+            HubPage::Models => {
+                let entries = snap.entries().unwrap_or_default();
+                if entries.is_empty() {
+                    add(None, snap.display_model(), String::new(), false, false, 32.0);
+                }
+                for (i, entry) in entries.iter().enumerate() {
+                    match entry {
+                        Entry::Sub { title, checked, .. } =>
+                            add(Some(Model(i)), title.clone(), "›".into(), *checked, false, 36.0),
+                        Entry::Item { title, checked, act } =>
+                            add(act.as_ref().map(|_| Model(i)), title.clone(), String::new(), *checked, false, 34.0),
+                        Entry::Header(t) | Entry::Text { text: t, .. } =>
+                            add(None, t.clone(), String::new(), false, false, 26.0),
+                        Entry::Separator => add(None, String::new(), String::new(), false, false, 6.0),
+                    }
+                }
+            }
+            HubPage::Main => {}
+        }
+        let max_scroll = (y - 4.0 - viewport.y - viewport.h).max(0.0);
+        let offset = snap.nav.scroll.clamp(0.0, max_scroll);
+        for row in &mut rows { row.rect.y -= offset; }
+        Self { back, close, viewport, rows, max_scroll, offset }
+    }
+
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<HubHit> {
+        if self.back.contains(x, y) { return Some(HubHit::Back); }
+        if self.close.contains(x, y) { return Some(HubHit::Close); }
+        if !self.viewport.contains(x, y) { return None; }
+        self.rows.iter().find(|r| r.rect.contains(x, y)).and_then(|r| r.hit)
+    }
+}
+
 /// Interactive controls inside the Expanded Hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HubHit {
     Close,
     MoreMenu,
+    Back,
+    Models,
+    Model(usize),
+    ResetHotkeys,
+    ToggleIsland,
+    ResetPosition,
     Reasoning(ReasoningLevel),
     FastToggle,
     AlwaysToggle,
@@ -182,7 +409,10 @@ pub enum HubHit {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HubAction {
     Close,
-    OpenMoreMenu,
+    Navigate(HubHit),
+    ResetHotkeys,
+    ToggleIsland,
+    ResetPosition,
     PostInbox(Json),
     ToggleAlways,
     SetMouseGuard(MouseGuard),
@@ -222,7 +452,10 @@ pub fn fast_event(provider: &str, enable: bool) -> Json {
 pub fn action_for_hit(hit: HubHit, snap: &HubSnapshot) -> HubAction {
     match hit {
         HubHit::Close => HubAction::Close,
-        HubHit::MoreMenu => HubAction::OpenMoreMenu,
+        HubHit::MoreMenu | HubHit::Back | HubHit::Models | HubHit::Model(_) => HubAction::Navigate(hit),
+        HubHit::ResetHotkeys => HubAction::ResetHotkeys,
+        HubHit::ToggleIsland => HubAction::ToggleIsland,
+        HubHit::ResetPosition => HubAction::ResetPosition,
         HubHit::Reasoning(level) => HubAction::PostInbox(reasoning_event(&snap.provider_id, level)),
         HubHit::FastToggle => HubAction::PostInbox(fast_event(&snap.provider_id, !snap.fast)),
         HubHit::AlwaysToggle => HubAction::ToggleAlways,
@@ -246,6 +479,9 @@ pub struct HubLayout {
     pub fast_btn: RectF,
     pub control_card: RectF,
     pub always_toggle: RectF,
+    pub always_key: RectF,
+    pub guard_hint: RectF,
+    pub hotkey_hint: RectF,
     pub guard_segs: [(MouseGuard, RectF); 3],
     pub hotkey_rows: [(HotkeyAction, RectF); 4],
     pub quick_btn: RectF,
@@ -338,9 +574,10 @@ impl HubLayout {
         let always_toggle = RectF {
             x: pad + card_pad,
             y: ctrl_y + 10.0,
-            w: inner_w - card_pad * 2.0,
+            w: (inner_w - card_pad * 2.0 - 8.0) * 0.5,
             h: 32.0,
         };
+        let always_key = RectF { x: always_toggle.x + always_toggle.w + 8.0, ..always_toggle };
 
         let guard_y = ctrl_y + 70.0;
         let guard_w = (inner_w - card_pad * 2.0) / 3.0;
@@ -375,7 +612,9 @@ impl HubLayout {
         ];
 
         // 2x2 grid of hotkey recorder pills
-        let hk_y0 = guard_y + 48.0;
+        let guard_hint = RectF { x: pad + card_pad, y: guard_y + 32.0, w: guard_w * 3.0, h: 18.0 };
+        let hotkey_hint = RectF { y: guard_hint.y + 25.0, ..guard_hint };
+        let hk_y0 = hotkey_hint.y + 23.0;
         let hk_gap_x = 8.0;
         let hk_gap_y = 8.0;
         let hk_col_w = (inner_w - card_pad * 2.0 - hk_gap_x) * 0.5;
@@ -462,6 +701,9 @@ impl HubLayout {
             fast_btn,
             control_card,
             always_toggle,
+            always_key,
+            guard_hint,
+            hotkey_hint,
             guard_segs,
             hotkey_rows,
             quick_btn,
@@ -487,6 +729,9 @@ impl HubLayout {
         }
         if self.always_toggle.contains(x, y) {
             return Some(HubHit::AlwaysToggle);
+        }
+        if self.always_key.contains(x, y) {
+            return Some(HubHit::Hotkey(HotkeyAction::AlwaysListen));
         }
         for (mode, r) in self.guard_segs {
             if r.contains(x, y) {

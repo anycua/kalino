@@ -20,7 +20,7 @@ pub struct Settings {
     pub panel: Option<bool>,
     /// Where the user put the panel and how big they made it; None until they have.
     pub place: Option<Place>,
-    /// Global Win32 `RegisterHotKey` shortcuts (listen, stop, panel, quick).
+    /// Global shortcuts. The always_listen binding is independent of the root boolean.
     pub hotkeys: HotkeyConfig,
     /// Mouse guard sensitivity policy: `"relaxed"` (default), `"click_only"`, or `"strict"`.
     pub mouse_guard: MouseGuard,
@@ -43,6 +43,7 @@ impl Settings {
         let hk = &v["hotkeys"];
         let hotkeys = HotkeyConfig {
             listen: HotkeyConfig::normalized_or_default(HotkeyAction::Listen, hk["listen"].as_str()),
+            always_listen: HotkeyConfig::normalized_or_default(HotkeyAction::AlwaysListen, hk["always_listen"].as_str()),
             stop: HotkeyConfig::normalized_or_default(HotkeyAction::Stop, hk["stop"].as_str()),
             panel: HotkeyConfig::normalized_or_default(HotkeyAction::Panel, hk["panel"].as_str()),
             quick: HotkeyConfig::normalized_or_default(HotkeyAction::Quick, hk["quick"].as_str()),
@@ -88,6 +89,7 @@ impl Settings {
             "hotkeys".into(),
             json!({
                 "listen": self.hotkeys.listen,
+                "always_listen": self.hotkeys.always_listen,
                 "stop": self.hotkeys.stop,
                 "panel": self.hotkeys.panel,
                 "quick": self.hotkeys.quick,

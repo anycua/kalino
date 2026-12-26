@@ -4,7 +4,7 @@
 use super::surface::{IslandSurface, RenderContext};
 use crate::canvas::{circle, fill, tint_alpha};
 use crate::hotkey::HotkeyAction;
-use crate::island::hub::HubLayout;
+use crate::island::hub::{guard_description, hotkey_label, talk_hint, HubLayout, HubPage, SettingsLayout};
 use crate::island::tokens::{
     capsule_radius, ACCENT_APPROVE, ACCENT_DANGER, ACCENT_LISTEN, ACCENT_THINK, BG_ALPHA_OFFLINE, BG_ALPHA_ONLINE,
     BG_OBSIDIAN, BLACK, CARD_BG_ALPHA, DOT_OFFLINE, SHADOW_LAYERS, TEXT_PRIMARY, TEXT_SECONDARY, WHITE,
@@ -128,7 +128,7 @@ impl IslandSurface for GdiSurface {
             }
             IslandMode::Listening { text, .. } => {
                 let lbl = if text.is_empty() { lang::tr("Listening…", &[]) } else { text.clone() };
-                circle(px, w, h, (cap.x + 16.0) * s, (cap.y + cap.h * 0.5) * s, 4.0 * s, ACCENT_LISTEN, 0.95 * master);
+                circle(px, w, h, (cap.x + 16.0) * s, (cap.y + cap.h * 0.5) * s, 4.0 * s, ACCENT_THINK, 0.95 * master);
                 draw_label(px, &lbl, cap.x + 30.0, cap.y + 13.0, TEXT_PRIMARY, 0.95);
             }
             IslandMode::Thinking { text, .. } => {
@@ -222,6 +222,22 @@ impl IslandSurface for GdiSurface {
                     draw_label(px, line, cap.x + vp.x, cap.y + vp.y + i as f64 * 20.0, TEXT_PRIMARY, *alpha);
                 }
             }
+            IslandMode::Hub if ctx.hub_snap.nav.page != HubPage::Main => {
+                let snap = ctx.hub_snap;
+                let layout = SettingsLayout::compute(cap.w, cap.h, snap);
+                button(px, layout.back, &format!("← {}", lang::tr("Back", &[])), WHITE, CARD_BG_ALPHA);
+                button(px, layout.close, "×", WHITE, CARD_BG_ALPHA);
+                button(px, RectF { x: 100.0, w: (cap.w - 150.0).max(1.0), ..layout.back },
+                    &snap.title(), WHITE, 0.0);
+                for row in layout.rows {
+                    let r = row.rect;
+                    if r.y < layout.viewport.y || r.y + r.h > layout.viewport.y + layout.viewport.h { continue; }
+                    let check = if row.checked { "✓  " } else { "" };
+                    let label = format!("{check}{}    {}", row.title, row.detail);
+                    button(px, r, &label, if row.warning { ACCENT_DANGER } else if row.checked { ACCENT_LISTEN } else { WHITE },
+                        if row.hit.is_some() { CARD_BG_ALPHA } else { 0.0 });
+                }
+            }
             IslandMode::Hub => {
                 let layout = HubLayout::compute(cap.w);
                 draw_label(px, &lang::tr("Kalino Control Center", &[]), cap.x + 16.0, cap.y + 12.0, TEXT_PRIMARY, 0.95);
@@ -244,10 +260,11 @@ impl IslandSurface for GdiSurface {
                 button(
                     px,
                     layout.always_toggle,
-                    &lang::tr("Always listen (no key)", &[]),
+                    &hotkey_label(HotkeyAction::AlwaysListen),
                     ACCENT_LISTEN,
                     if snap.always { 0.4 } else { 0.1 },
                 );
+                button(px, layout.always_key, &snap.hotkeys.always_listen, WHITE, CARD_BG_ALPHA);
                 for (mode, r) in layout.guard_segs {
                     let label = match mode {
                         MouseGuard::Relaxed => lang::tr("Relaxed", &[]),
@@ -256,13 +273,10 @@ impl IslandSurface for GdiSurface {
                     };
                     button(px, r, &label, ACCENT_THINK, if mode == snap.mouse_guard { 0.4 } else { 0.1 });
                 }
+                button(px, layout.guard_hint, &guard_description(snap.mouse_guard), WHITE, 0.0);
+                button(px, layout.hotkey_hint, &talk_hint(), WHITE, 0.0);
                 for (action, r) in layout.hotkey_rows {
-                    let label = match action {
-                        HotkeyAction::Listen => lang::tr("Listen", &[]),
-                        HotkeyAction::Stop => lang::tr("Stop", &[]),
-                        HotkeyAction::Quick => lang::tr("Quick input", &[]),
-                        HotkeyAction::Panel => lang::tr("History", &[]),
-                    };
+                    let label = hotkey_label(action);
                     button(px, r, &format!("{} · {}", label, snap.hotkeys.get(action)), WHITE, CARD_BG_ALPHA);
                 }
                 button(px, layout.quick_btn, &lang::tr("Quick text input", &[]), ACCENT_THINK, 0.22);

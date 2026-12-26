@@ -1,7 +1,7 @@
 //! What the user sees and does on the agent's own thread, the one with the message loop: the overlay (a status
 //! line at the top, a ring where the agent is about to act, a subtitle at the bottom with the words heard, and a
-//! fade-out reply bubble when the conversation panel is hidden), the tray icon and its menu, Win32 RegisterHotKey
-//! global shortcuts, and the mouse hook (with --keys the low-level keyboard hook too). The user is heard all the
+//! fade-out reply bubble when the conversation panel is hidden), the tray icon and its menu, global shortcuts
+//! and the mouse hook. Only --keys enables legacy keyboard takeover. The user is heard all the
 //! time from the start, until they turn it off. The overlay lets every click through and is left out of the agent's
 //! own picture.
 
@@ -19,7 +19,7 @@ use crate::bubble::{self, BubbleState};
 use crate::canvas::{fill, lay, stroke, tint_alpha};
 use crate::chat::Letters;
 use crate::hand::{CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
-use crate::hotkey::{HotkeyAction, HotkeyConfig, HotkeySpec};
+use crate::hotkey::{HotkeyAction, HotkeyConfig, KeyEdges, Route, TalkEffect, TalkPress, MOD_CONTROL};
 use crate::island::approval::ApprovalCard;
 use crate::island::hub::{HubAction, HubSnapshot};
 use crate::island::tokens::{ACCENT_APPROVE, ACCENT_THINK};
@@ -57,6 +57,9 @@ const WM_SHOWN: u32 = WM_APP + 6;
 const WM_VOICE: u32 = WM_APP + 7;       // the user speaks
 const WM_CLEANUP: u32 = WM_APP + 8;     // run explicit UI-thread cleanup before process exit
 const WM_ISLAND_CMD: u32 = WM_APP + 9;  // marshalled actions from the dedicated island render thread
+const WM_SHORTCUT: u32 = WM_APP + 10;
+const WM_LEGACY_KEY: u32 = WM_APP + 11;
+const WM_HUB_ESCAPE: u32 = WM_APP + 12;
 
 const MOVE: usize = 1;                  // the tray window's timer: the mark may look different
 const OVERLAY_TIMER: usize = 1;
@@ -86,6 +89,7 @@ const ID_HK_STOP: usize = 21;
 const ID_HK_PANEL: usize = 22;
 const ID_HK_QUICK: usize = 23;
 const ID_HK_RESET: usize = 24;
+const ID_HK_ALWAYS: usize = 25;
 const FIRST_ACT: usize = 100;           // the menu ids of the model part's choices, from here up
 
 enum UiCommand {
@@ -95,6 +99,7 @@ enum UiCommand {
     Placed(Option<[f64; 2]>),
     AnswerApproval(ApprovalCard, bool),
     HubAction(HubAction),
+    Model(Act),
     ReplyHover(bool),
 }
 
@@ -126,9 +131,10 @@ pub struct Ui {
     commands: Mutex<VecDeque<UiCommand>>,
     trigger: Mutex<TriggerKey>,
     clicks: Mutex<Taps>,                // on the tray icon
-    hotkey_taps: Mutex<Taps>,           // on the global listen hotkey
+    confirming_always: AtomicBool,
+    keyboard_thread: AtomicU32,
     settings: Mutex<Settings>,
-    status: Mutex<Json>,                // what the core last said about its providers, for the menu
+    status: Mutex<(Json, Arc<Vec<Entry>>)>, // one immutable menu tree per provider update
     keys_watched: AtomicBool,
     tray: AtomicIsize,
     overlay: AtomicIsize,
@@ -174,9 +180,10 @@ pub fn init(
         commands: Mutex::new(VecDeque::new()),
         trigger: Mutex::new(trigger),
         clicks: Mutex::new(Taps::default()),
-        hotkey_taps: Mutex::new(Taps::default()),
+        confirming_always: AtomicBool::new(false),
+        keyboard_thread: AtomicU32::new(0),
         settings: Mutex::new(settings),
-        status: Mutex::new(Json::new()),
+        status: Mutex::new((Json::new(), Arc::new(model_menu::entries(&Json::new())))),
         keys_watched: AtomicBool::new(false),
         tray: AtomicIsize::new(0),
         overlay: AtomicIsize::new(0),
@@ -195,6 +202,10 @@ fn ui() -> &'static Ui {
 
 pub fn keys_watched() -> bool {
     UI.get().map_or(false, |u| u.keys_watched.load(Ordering::Relaxed))
+}
+
+pub fn hook_active() -> bool {
+    UI.get().is_some_and(|u| u.kb_hook.load(Ordering::Acquire) != 0)
 }
 
 fn post(to: &AtomicIsize, msg: u32, w: usize) {
@@ -261,7 +272,11 @@ pub fn show(what: &Json) {
     }
     if let Some(status) = what.get("providers").and_then(Value::as_object) {
         auxiliary = true;
-        *u.status.lock().unwrap() = status.clone(); // the core's providers: the menu & Control Hub
+        let mut last = u.status.lock().unwrap();
+        if last.0 != *status {
+            *last = (status.clone(), Arc::new(model_menu::entries(status)));
+        }
+        drop(last);
         island::refresh();
     }
     if auxiliary && !what.contains_key("ask") {
@@ -406,6 +421,7 @@ thread_local! {
     static OVERLAY_TIMER_MS: Cell<Option<u32>> = const { Cell::new(None) };
     static OVERLAY_WAS_EMPTY: Cell<bool> = const { Cell::new(true) };
     static HOTKEYS: RefCell<Option<HotkeyManager>> = const { RefCell::new(None) };
+    static TALK: RefCell<TalkPress> = RefCell::new(TalkPress::default());
     static EDITING_HOTKEY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -465,7 +481,8 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
             } else {
                 0.0
             };
-            (s.connected, s.listening, s.always, s.acting(), loud)
+            let confirm = s.always && u.confirming_always.load(Ordering::Relaxed);
+            (s.connected, s.listening || confirm, s.always, s.acting(), loud)
         }
         None => (false, false, false, false, 0.0),
     };
@@ -474,10 +491,14 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
             let st = u.settings.lock().unwrap();
             (st.mouse_guard, st.hotkeys.clone())
         };
-        let providers = u.status.lock().unwrap().clone();
-        HubSnapshot::from_providers(
-            &providers, connected, always, listening, mouse_guard, hotkeys, panel::shown(),
-        )
+        let providers = u.status.lock().unwrap();
+        let mut snap = HubSnapshot::from_cached(
+            &providers.0, providers.1.clone(), connected, always, listening, mouse_guard, hotkeys, panel::shown(),
+        );
+        snap.island_shown = island::enabled();
+        let active = super::hotkey::bindings();
+        snap.available = HotkeyAction::ALL.map(|a| hook_active() && active.get(a).is_some());
+        snap
     });
     island::IslandSnapshot {
         connected,
@@ -867,6 +888,7 @@ fn key_names() -> String {
 }
 
 fn listen_hotkey_label() -> Option<String> {
+    if !hook_active() { return None; }
     HOTKEYS.with(|hk| {
         hk.borrow()
             .as_ref()
@@ -895,7 +917,7 @@ fn hint() -> String {
                 &[("keys", &hk)],
             ),
             false => lang::tr(
-                "Press {keys} or click the tray icon to start speaking and again to stop, twice quickly to be heard all the time",
+                "Tap {keys} to toggle listening or hold to talk",
                 &[("keys", &hk)],
             ),
         };
@@ -949,6 +971,7 @@ fn chose_always(on: bool) {
 
 /// The trigger key tapped, global listen hotkey pressed, or tray icon clicked, once or twice quickly.
 fn tapped(twice: bool) {
+    cancel_talk();
     let Some(agent) = ui().agent.get() else { return };
     match agent.ear.tapped(twice) {
         Some(always) => chose_always(always),
@@ -978,6 +1001,7 @@ fn set_island_shown(on: bool) {
 }
 
 fn emergency_stop() {
+    cancel_talk();
     let u = ui();
     u.takeover.bump();
     u.input.release_all();
@@ -1019,35 +1043,28 @@ fn answer_approval(card: ApprovalCard, yes: bool) {
 fn handle_hub_action(action: HubAction) {
     let u = ui();
     match action {
-        HubAction::Close => {}
-        HubAction::OpenMoreMenu => {
-            menu(HWND(u.tray.load(Ordering::Relaxed) as *mut _));
-        }
+        HubAction::Close | HubAction::Navigate(_) | HubAction::ResetPosition => {}
+        HubAction::ToggleIsland => set_island_shown(!island::enabled()),
+        HubAction::ResetHotkeys => { reset_hotkeys(); island::refresh(); }
         HubAction::PostInbox(ev) => {
             // Optimistically mirror reasoning/speed into local provider status for instant Hub feedback.
             if let Some(set_obj) = ev.get("set").and_then(Value::as_object) {
-                let mut st = u.status.lock().unwrap();
+                let mut status = u.status.lock().unwrap();
+                let st = &mut status.0;
                 if let Some(r) = set_obj.get("reasoning").cloned() {
                     st.insert("reasoning".into(), r);
                 }
                 if let Some(sp) = set_obj.get("speed").cloned() {
                     st.insert("speed".into(), sp);
                 }
+                status.1 = Arc::new(model_menu::entries(st));
             }
             if let Some(agent) = u.agent.get() {
                 agent.inbox.post(ev);
             }
             island::refresh();
         }
-        HubAction::ToggleAlways => {
-            if let Some(agent) = u.agent.get() {
-                let always = !agent.ear.always();
-                agent.ear.set_always(always);
-                agent.ear.set_listening(false);
-                chose_always(always);
-                island::refresh();
-            }
-        }
+        HubAction::ToggleAlways => toggle_always(),
         HubAction::SetMouseGuard(mode) => {
             set_mouse_guard(mode);
             island::refresh();
@@ -1085,6 +1102,10 @@ fn drain_island_commands() {
             UiCommand::Placed(pos) => set(|s| s.island_pos = pos),
             UiCommand::AnswerApproval(id, yes) => answer_approval(id, yes),
             UiCommand::HubAction(act) => handle_hub_action(act),
+            UiCommand::Model(choice) => {
+                if let Some(agent) = ui().agent.get() { act(agent, &choice); }
+                island::refresh();
+            }
             UiCommand::ReplyHover(paused) => {
                 ui().shown.lock().unwrap().bubble.set_paused(paused, monotonic());
                 island::refresh();
@@ -1106,80 +1127,11 @@ fn set_mouse_guard(mode: MouseGuard) {
 
 fn hotkey_action_title(action: HotkeyAction) -> String {
     match action {
-        HotkeyAction::Listen => lang::tr("Toggle listening", &[]),
+        HotkeyAction::Listen => lang::tr("Talk", &[]),
+        HotkeyAction::AlwaysListen => lang::tr("Always listen", &[]),
         HotkeyAction::Stop => lang::tr("Emergency stop", &[]),
         HotkeyAction::Panel => lang::tr("Show or hide panel", &[]),
         HotkeyAction::Quick => lang::tr("Quick text input", &[]),
-    }
-}
-
-fn restore_hotkeys(cfg: &HotkeyConfig) {
-    let failures = HOTKEYS.with(|hk| {
-        let mut hk = hk.borrow_mut();
-        match hk.as_mut() {
-            Some(mgr) => {
-                mgr.unregister_all();
-                mgr.register_all(cfg)
-            }
-            None => Vec::new(),
-        }
-    });
-    for f in failures {
-        crate::place::log(&format!(
-            "restore hotkey {} ({}) failed: {}",
-            f.action.key_name(),
-            f.spec,
-            f.reason
-        ));
-    }
-}
-
-fn apply_hotkey_change(action: HotkeyAction, spec: HotkeySpec, old_cfg: &HotkeyConfig) {
-    if let Some(other) = old_cfg.conflict_for(action, spec) {
-        let other_title = hotkey_action_title(other);
-        let reason = lang::tr("already assigned to {name}", &[("name", &other_title)]);
-        restore_hotkeys(old_cfg);
-        caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &reason)]));
-        return;
-    }
-
-    let res = HOTKEYS.with(|hk| {
-        let mut hk = hk.borrow_mut();
-        match hk.as_mut() {
-            Some(mgr) => {
-                if let Err(reason) = mgr.rebind(action, spec) {
-                    return Err(reason);
-                }
-                for other in HotkeyAction::ALL {
-                    if other == action {
-                        continue;
-                    }
-                    if let Ok(other_spec) = old_cfg.parsed(other) {
-                        if let Err(reason) = mgr.rebind(other, other_spec) {
-                            crate::place::log(&format!(
-                                "restore sibling hotkey {} ({}) failed: {reason}",
-                                other.key_name(),
-                                other_spec
-                            ));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            None => Err("hotkey manager not ready".into()),
-        }
-    });
-
-    match res {
-        Ok(()) => {
-            set(|s| s.hotkeys.set(action, &spec));
-            caption(&lang::tr("Global hotkey updated: {keys}", &[("keys", &spec.format())]));
-        }
-        Err(reason) => {
-            crate::place::log(&format!("rebind hotkey {} to {} failed: {reason}", action.key_name(), spec));
-            restore_hotkeys(old_cfg);
-            caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &reason)]));
-        }
     }
 }
 
@@ -1200,21 +1152,28 @@ fn edit_hotkey(action: HotkeyAction) {
     let default = action.default_spec();
     let title = hotkey_action_title(action);
     let heading = lang::tr("Global hotkey for {name}", &[("name", &title)]);
-    let note = lang::tr("Press the shortcut you want to use (e.g. F8, Alt+Q, Ctrl+Alt+Space)", &[]);
+    let note = lang::tr("Press a shortcut, or tap Right Ctrl, Right Alt or Copilot", &[]);
 
-    // Pause all global hotkeys before capturing so pressing any currently bound shortcut is
-    // recorded inside the dialog instead of triggering listen/stop/panel.
+    let spec = match capture_hotkey(&heading, &note, &current, &default) {
+        CaptureOutcome::Picked(spec) => spec,
+        CaptureOutcome::Reset => default,
+        CaptureOutcome::Cancelled => return,
+    };
+    if let Some(other) = old_cfg.conflict_for(action, spec) {
+        let reason = lang::tr("already assigned to {name}", &[("name", &hotkey_action_title(other))]);
+        caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &reason)]));
+        return;
+    }
+    let mut updated = old_cfg;
+    updated.set(action, &spec);
     HOTKEYS.with(|hk| {
-        if let Some(mgr) = hk.borrow_mut().as_mut() {
-            mgr.unregister_all();
+        if let Some(mgr) = hk.borrow().as_ref() {
+            mgr.register_all(&updated);
         }
     });
-
-    match capture_hotkey(&heading, &note, &current, &default) {
-        CaptureOutcome::Picked(spec) => apply_hotkey_change(action, spec, &old_cfg),
-        CaptureOutcome::Reset => apply_hotkey_change(action, default, &old_cfg),
-        CaptureOutcome::Cancelled => restore_hotkeys(&old_cfg),
-    }
+    set(|s| s.hotkeys = updated);
+    caption(&lang::tr("Global hotkey updated: {keys}", &[("keys", &spec.format())]));
+    island::refresh();
 }
 
 fn reset_hotkeys() {
@@ -1222,7 +1181,6 @@ fn reset_hotkeys() {
     let failures = HOTKEYS.with(|hk| {
         let mut hk = hk.borrow_mut();
         hk.as_mut().map_or_else(Vec::new, |mgr| {
-            mgr.unregister_all();
             mgr.register_all(&defaults)
         })
     });
@@ -1259,9 +1217,9 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
             let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
         };
-        let status = ui().status.lock().unwrap().clone();
+        let models = ui().status.lock().unwrap().1.clone();
         let mut acts = Vec::new();
-        build(m, &model_menu::entries(&status), &mut acts);
+        build(m, &models, &mut acts);
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING | MF_GRAYED, 0, &hint());
         add(MF_STRING | MF_GRAYED, 0, &s.line());
@@ -1313,7 +1271,7 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
         // Global hotkeys submenu
         if let Ok(hk_sub) = CreatePopupMenu() {
             let item_label = |action: HotkeyAction, tmpl: &str| {
-                let active = HOTKEYS.with(|h| h.borrow().as_ref().and_then(|mgr| mgr.current(action)));
+                let active = super::hotkey::bindings().get(action).filter(|_| hook_active());
                 let keys_text = active.map(|x| x.format()).unwrap_or_else(|| hk_cfg.get(action).to_string());
                 let mut label = lang::tr(tmpl, &[("keys", &keys_text)]);
                 if active.is_none() {
@@ -1327,6 +1285,8 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
                 ID_HK_LISTEN,
                 &HSTRING::from(item_label(HotkeyAction::Listen, "Toggle listening: {keys}")),
             );
+            let _ = AppendMenuW(hk_sub, MF_STRING, ID_HK_ALWAYS,
+                &HSTRING::from(item_label(HotkeyAction::AlwaysListen, "Always listen: {keys}")));
             let _ = AppendMenuW(
                 hk_sub,
                 MF_STRING,
@@ -1376,13 +1336,8 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(m);
         match id {
-            ID_LISTEN => listen(!agent.ear.listening()),
-            ID_ALWAYS => {
-                let always = !agent.ear.always();
-                agent.ear.set_always(always);
-                agent.ear.set_listening(false);
-                chose_always(always);
-            }
+            ID_LISTEN => { cancel_talk(); listen(!agent.ear.listening()); }
+            ID_ALWAYS => toggle_always(),
             ID_STOP => emergency_stop(),
             ID_CHANGE_TRIGGER => {
                 caption(&lang::tr("Press the key you want to start speaking with (Esc gives up)", &[]));
@@ -1396,6 +1351,7 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
             ID_GUARD_CLICK_ONLY => set_mouse_guard(MouseGuard::ClickOnly),
             ID_GUARD_STRICT => set_mouse_guard(MouseGuard::Strict),
             ID_HK_LISTEN => edit_hotkey(HotkeyAction::Listen),
+            ID_HK_ALWAYS => edit_hotkey(HotkeyAction::AlwaysListen),
             ID_HK_STOP => edit_hotkey(HotkeyAction::Stop),
             ID_HK_PANEL => edit_hotkey(HotkeyAction::Panel),
             ID_HK_QUICK => edit_hotkey(HotkeyAction::Quick),
@@ -1465,14 +1421,48 @@ fn act(agent: &Agent, a: &Act) {
     }
 }
 
-fn handle_hotkey(id: i32) {
-    let action = HOTKEYS.with(|hk| hk.borrow().as_ref().and_then(|mgr| mgr.action_of(id)));
-    let Some(action) = action else { return };
+fn cancel_talk() {
+    TALK.with(|s| s.borrow_mut().cancel());
+    ui().confirming_always.store(false, Ordering::Release);
+}
+
+fn toggle_always() {
+    let Some(agent) = ui().agent.get() else { return };
+    cancel_talk();
+    let always = !agent.ear.always();
+    agent.ear.set_always(always);
+    agent.ear.set_listening(false);
+    chose_always(always);
+    post(&ui().tray, WM_REFRESH, 0);
+    island::refresh();
+}
+
+fn handle_hotkey(action: HotkeyAction, down: bool, time: u32) {
+    if !down && action != HotkeyAction::Listen { return; }
+    if down && keys_watched() {
+        // The legacy tap detector saw the prefix (e.g. Right Ctrl) but not the
+        // consumed main key. Its release must not produce a second action.
+        let codes = ui().settings.lock().unwrap().trigger.clone();
+        let mut legacy = ui().trigger.lock().unwrap();
+        if !legacy.capturing { *legacy = TriggerKey::new(&codes); }
+    }
     match action {
         HotkeyAction::Listen => {
-            let outcome = ui().hotkey_taps.lock().unwrap().tap(monotonic());
-            tapped(outcome == Outcome::Twice);
+            let Some(agent) = ui().agent.get() else { return };
+            let state = agent.menu_state();
+            let effect = TALK.with(|s| s.borrow_mut().edge(down, time, state.always, state.listening));
+            ui().confirming_always.store(effect == TalkEffect::ConfirmAlways, Ordering::Release);
+            match effect {
+                TalkEffect::Start => { island::close_hub_if_open(); clear_bubble(); listen(true); }
+                TalkEffect::Stop => listen(false),
+                TalkEffect::DisableAlways => toggle_always(),
+                TalkEffect::ConfirmAlways => { island::close_hub_if_open(); clear_bubble(); }
+                TalkEffect::None => {}
+            }
+            post(&ui().tray, WM_REFRESH, 0);
+            island::refresh();
         }
+        HotkeyAction::AlwaysListen => toggle_always(),
         HotkeyAction::Stop => emergency_stop(),
         HotkeyAction::Panel => set_panel_shown(!panel::shown()),
         HotkeyAction::Quick => quick::toggle(),
@@ -1501,7 +1491,13 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
         }
-        WM_HOTKEY if unsafe { GetMessageExtraInfo().0 as usize } != MARK => handle_hotkey(w.0 as i32),
+        WM_SHORTCUT => {
+            if let Some(&action) = HotkeyAction::ALL.get(w.0 >> 1) {
+                handle_hotkey(action, w.0 & 1 != 0, l.0 as u32);
+            }
+        }
+        WM_LEGACY_KEY => seen_key((w.0 >> 1) as u16, w.0 & 1 != 0),
+        WM_HUB_ESCAPE => { if !quick::is_focused() { island::close_hub_if_open(); } }
         WM_ISLAND_CMD => drain_island_commands(),
         WM_CLEANUP => {
             cleanup_on_ui_thread();
@@ -1547,20 +1543,101 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
 
 // ------------------------------------------------------------------ the user's hand
 
+// Keep the hook pump independent of settings IO, modal dialogs and tray drawing.
+fn start_keyboard(keys: bool) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().name("kalino-keys".into()).spawn(move || unsafe {
+        let u = ui();
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance), 0) else { return };
+        u.keyboard_thread.store(GetCurrentThreadId(), Ordering::Release);
+        u.kb_hook.store(hook.0 as isize, Ordering::Release);
+        u.keys_watched.store(keys, Ordering::Release);
+        if tx.send(()).is_ok() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 { DispatchMessageW(&msg); }
+        }
+        unhook(&u.kb_hook);
+        u.keys_watched.store(false, Ordering::Release);
+        u.keyboard_thread.store(0, Ordering::Release);
+    });
+    started.is_ok() && rx.recv().is_ok()
+}
+
+fn stop_keyboard(u: &Ui) {
+    unhook(&u.kb_hook);
+    let tid = u.keyboard_thread.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    thread_local! { static EDGES: RefCell<KeyEdges> = const { RefCell::new(KeyEdges::new()) }; }
     if code == HC_ACTION as i32 {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
         if k.dwExtraInfo != MARK {
-            seen_key(k.vkCode as u16, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN));
+            let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let vk = super::hotkey::physical_key(k.vkCode, k.scanCode, k.flags.contains(LLKHF_EXTENDED));
+            let target = super::hotkey::capture_target();
+            let (route, mods) = EDGES.with(|edges| {
+                let mut edges = edges.borrow_mut();
+                let r = edges.route(vk, down, !target.is_invalid(), super::hotkey::bindings());
+                (r, edges.modifiers())
+            });
+            if matches!(vk, 0x11 | 0xa2 | 0xa3) {
+                island::update_ctrl(mods & MOD_CONTROL != 0);
+            }
+            match route {
+                Route::Record(spec) => {
+                    let _ = unsafe { PostMessageW(Some(target), super::hotkey::WM_RECORDED,
+                        WPARAM(spec.vk as usize), LPARAM(spec.mods as isize)) };
+                    return LRESULT(1);
+                }
+                Route::Action(action, pressed) => {
+                    let hwnd = HWND(ui().tray.load(Ordering::Relaxed) as *mut _);
+                    let _ = unsafe { PostMessageW(Some(hwnd), WM_SHORTCUT,
+                        WPARAM((action as usize) << 1 | pressed as usize), LPARAM(k.time as isize)) };
+                    return LRESULT(1);
+                }
+                Route::Consume => return LRESULT(1),
+                Route::Pass if keys_watched() => post(&ui().tray, WM_LEGACY_KEY, (vk as usize) << 1 | down as usize),
+                Route::Pass if down && vk == 0x1b => post(&ui().tray, WM_HUB_ESCAPE, 0),
+                Route::Pass => {}
+            }
         }
     }
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-fn seen_key(vk: u16, down: bool) {
-    if matches!(vk, 0x11 | 0xA2 | 0xA3) {
-        island::ctrl_changed(vk, down);
+#[cfg(test)]
+#[test]
+fn copilot_capture_posts_one_chord_to_a_hidden_window_without_real_input() {
+    use super::hotkey::{set_capture_target, WM_RECORDED};
+    use crate::hotkey::{MOD_WIN, MOD_SHIFT, VK_F23};
+    unsafe {
+        let target = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_CHILD,
+            0, 0, 1, 1, Some(HWND_MESSAGE), None, None, None).unwrap();
+        set_capture_target(target);
+        let mut events = Vec::new();
+        for (vk, message) in [(0x5b,WM_KEYDOWN), (0xa0,WM_KEYDOWN), (VK_F23,WM_KEYDOWN),
+            (VK_F23,WM_KEYDOWN), (VK_F23,WM_KEYUP), (0xa0,WM_KEYUP), (0x5b,WM_KEYUP)] {
+            let k = KBDLLHOOKSTRUCT { vkCode: vk, ..Default::default() };
+            let result = keyboard(HC_ACTION as i32, WPARAM(message as usize), LPARAM((&k as *const _) as isize));
+            assert_eq!(result, LRESULT(1));
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(target), WM_RECORDED, WM_RECORDED, PM_REMOVE).as_bool() {
+                events.push((msg.wParam.0 as u32, msg.lParam.0 as u32));
+            }
+        }
+        set_capture_target(HWND::default());
+        DestroyWindow(target).unwrap();
+        assert_eq!(events, [(0x5b, MOD_WIN), (0xa0, MOD_WIN | MOD_SHIFT), (VK_F23, MOD_WIN | MOD_SHIFT)]);
     }
+}
+
+fn seen_key(vk: u16, down: bool) {
     // Allow natural typing & Microsoft Pinyin IME inside the Quick Text Input bar without triggering takeover.
     if quick::is_focused() || EDITING_HOTKEY.with(Cell::get) {
         return;
@@ -1671,7 +1748,7 @@ fn remove_tray_icon(tray_hwnd: HWND) {
     }
 }
 
-/// Runs UI-thread-affine cleanup: unregisters RegisterHotKey bindings, destroys tray icon/HICON,
+/// Runs UI-thread-affine cleanup: clears bindings, destroys tray icon/HICON,
 /// frees overlay GDI DIB, unhooks LL hooks, and destroys windows.
 fn cleanup_on_ui_thread() {
     let Some(u) = UI.get() else { return };
@@ -1686,7 +1763,7 @@ fn cleanup_on_ui_thread() {
             mgr.unregister_all();
         }
     });
-    unhook(&u.kb_hook);
+    stop_keyboard(u);
     unhook(&u.mouse_hook);
 
     let tray_raw = u.tray.swap(0, Ordering::SeqCst);
@@ -1756,7 +1833,7 @@ pub fn cleanup_before_exit() {
         }
     }
     if !u.cleaned_ui.load(Ordering::SeqCst) {
-        unhook(&u.kb_hook);
+        stop_keyboard(u);
         unhook(&u.mouse_hook);
         let fallback_tray = u.tray.swap(0, Ordering::SeqCst);
         if fallback_tray != 0 {
@@ -1778,8 +1855,7 @@ fn window(class: PCWSTR, proc_: WNDPROC, ex: WINDOW_EX_STYLE, style: WINDOW_STYL
     }
 }
 
-/// The agent's thread: the overlay, the tray icon, RegisterHotKey global shortcuts, and the mouse hook
-/// (the low-level keyboard hook only with `keys`), then the message loop. Never returns.
+/// The agent's thread owns the overlay, tray, shortcut effects and mouse hook.
 pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
     let u = ui();
     let _ = u.agent.set(agent.clone());
@@ -1807,10 +1883,10 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         // Overlay is purely event-driven: no idle timer started at boot.
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
-        // Register Win32 global hotkeys (never falls back to WH_KEYBOARD_LL on conflict).
+        // Only the hook dispatches shortcuts. No WM_HOTKEY duplicates.
         let hk_cfg = u.settings.lock().unwrap().hotkeys.clone();
         let failures = HOTKEYS.with(|hk| {
-            let mut mgr = HotkeyManager::new(tray_window, u.hotkeys_shared.clone());
+            let mgr = HotkeyManager { shared: u.hotkeys_shared.clone() };
             let fails = mgr.register_all(&hk_cfg);
             *hk.borrow_mut() = Some(mgr);
             fails
@@ -1832,17 +1908,11 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         }
 
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        if keys {
-            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance), 0) {
-                Ok(h) => {
-                    u.kb_hook.store(h.0 as isize, Ordering::SeqCst);
-                    u.keys_watched.store(true, Ordering::Relaxed);
-                    agent.hand.hearing();
-                }
-                Err(_) => {
-                    crate::place::log("the keyboard hook could not be set: no trigger key, no Esc");
-                }
-            }
+        if start_keyboard(keys) {
+            if keys { agent.hand.hearing(); }
+        } else {
+            crate::place::log("keyboard hook unavailable");
+            caption(&lang::tr("Keyboard shortcuts unavailable. Use the tray icon.", &[]));
         }
         match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(instance), 0) {
             Ok(h) => {
@@ -1886,6 +1956,7 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
             placed: |pos| enqueue_cmd(UiCommand::Placed(pos)),
             answer_approval: |id, yes| enqueue_cmd(UiCommand::AnswerApproval(id, yes)),
             hub_action: |act| enqueue_cmd(UiCommand::HubAction(act)),
+            model: |choice| enqueue_cmd(UiCommand::Model(choice)),
             reply_hover: |paused| enqueue_cmd(UiCommand::ReplyHover(paused)),
         },
     );

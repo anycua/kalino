@@ -123,6 +123,7 @@ fn settings_hotkeys_backward_compatible_and_detects_conflicts() {
         stop: DEFAULT_STOP.into(),
         panel: "Ctrl+Alt+K".into(),
         quick: kalino_agent::hotkey::DEFAULT_QUICK.into(),
+        ..HotkeyConfig::default()
     };
     assert_eq!(dup.conflicts(), vec![(HotkeyAction::Listen, HotkeyAction::Panel)]);
 }
@@ -301,6 +302,7 @@ fn from_key_event_builds_validates_and_checks_conflicts() {
         stop: "Pause".into(),
         panel: "Alt+Q".into(),
         quick: "Ctrl+Alt+Enter".into(),
+        ..HotkeyConfig::default()
     };
     assert_eq!(cfg.conflict_for(HotkeyAction::Listen, f8), None);
     assert_eq!(cfg.conflict_for(HotkeyAction::Panel, f8), Some(HotkeyAction::Listen));

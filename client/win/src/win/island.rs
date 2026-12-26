@@ -20,7 +20,8 @@ use super::screen::{monitor_scale, scale, Dib};
 use crate::bubble::BubbleFrame;
 use crate::hand::{Outcome, Taps};
 use crate::island::approval::{ApprovalCard, ApprovalOutcome, ApprovalTracker};
-use crate::island::hub::{action_for_hit, HubAction, HubHit, HubSnapshot};
+use crate::island::hub::{action_for_hit, HubAction, HubHit, HubSnapshot, HubPage, SettingsLayout};
+use crate::model_menu::Act;
 use crate::island::spring::{CaptionLayers, Spring2D, TextCrossfade, WaveformBuffer};
 use crate::island::tokens::{
     CTRL_PASS_ALPHA, MIN_FRAME_INTERVAL, STAGE_HEIGHT, STAGE_WIDTH,
@@ -93,6 +94,7 @@ pub struct Asks {
     pub placed: fn(Option<[f64; 2]>),
     pub answer_approval: fn(ApprovalCard, bool),
     pub hub_action: fn(HubAction),
+    pub model: fn(Act),
     pub reply_hover: fn(bool),
 }
 
@@ -190,14 +192,7 @@ fn post_style() {
     }
 }
 
-pub fn ctrl_changed(vk: u16, down: bool) {
-    // The LL hook runs before Windows commits the new asynchronous key state.
-    let other = if vk == 0xA2 { 0xA3 } else { 0xA2 };
-    let held = down || unsafe { GetAsyncKeyState(other) } < 0;
-    update_ctrl(held);
-}
-
-fn update_ctrl(held: bool) {
+pub fn update_ctrl(held: bool) {
     if shared().ctrl_pass.swap(held, Ordering::AcqRel) != held {
         post_style();
         refresh();
@@ -310,7 +305,7 @@ pub fn on_pointer_move(px: i32, py: i32) {
     if !sh.visible.load(Ordering::Relaxed) {
         return;
     }
-    if !super::ui::keys_watched() {
+    if !super::ui::hook_active() {
         update_ctrl(unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 });
     }
     // Wake dormant island as soon as cursor enters proximity zone around the top bar.
@@ -817,10 +812,19 @@ fn render_frame() {
     let s = if dpi != 0 && unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) } == monitor {
         dpi as f64 / 96.0
     } else { monitor_scale(monitor) };
-    let custom_pos = saved.map(|[x,y]| [x * primary / s, y * primary / s]);
-    let wa = work_area_for(custom_pos, s);
+    let position = |scale: f64| saved.map(|[x,y]| [x * primary / scale, y * primary / scale]);
+    let mut wa = work_area_for(position(s), s);
+    // Small, highly scaled displays can have less than one hub of usable DIPs.
+    // Keep drawing, hit testing and the persisted monitor anchor on the same scale.
+    let s = if hub_open {
+        let (w, h) = mode_target_size(&IslandMode::Hub);
+        let fit = (wa.width / (w + 12.0)).min(wa.height / (h + 16.0)).min(1.0);
+        if fit < 1.0 { wa = work_area_for(position(s * fit), s * fit); }
+        s * fit
+    } else { s };
+    let custom_pos = position(s);
     let fs_active = is_fullscreen_app_active(monitor);
-    let ctrl_held = if super::ui::keys_watched() { shared().ctrl_pass.load(Ordering::Acquire) }
+    let ctrl_held = if super::ui::hook_active() { shared().ctrl_pass.load(Ordering::Acquire) }
         else { unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 } };
     update_ctrl(ctrl_held);
 
@@ -937,7 +941,7 @@ fn render_frame() {
                 reply_pause = Some(pause);
             }
         }
-        let poll = !hide_for_fs && !super::ui::keys_watched() &&
+        let poll = !hide_for_fs && !super::ui::hook_active() &&
             (st.hub_open || ctrl_held || st.stage.contains_screen_pixel(px, py, s, true, false));
         if st.input_timer != poll {
             st.input_timer = poll;
@@ -975,6 +979,7 @@ fn render_frame() {
             IslandMode::AlwaysListening { connected } => format!("always:{connected}"),
             IslandMode::Thinking { text, .. } => format!("think:{text}"),
             IslandMode::Working { text, acting, .. } => format!("work:{acting}:{text}"),
+            IslandMode::Hub => format!("hub:{:?}:{}", st.hub_snap.nav.page, st.hub_snap.title()),
             _ => String::new(),
         };
         if header_key != st.last_header_key {
@@ -1013,7 +1018,9 @@ fn render_frame() {
         }
         st.mode = mode;
         if let Some(hub) = snap.hub {
-            st.hub_snap = hub;
+            if st.hub_snap.refresh_from(hub) && matches!(st.pressed, UpgradedHit::Hub(HubHit::Model(_))) {
+                st.pressed = UpgradedHit::None;
+            }
         } else {
             st.hub_snap.listening = snap.listening;
             st.hub_snap.always = snap.always;
@@ -1296,15 +1303,21 @@ mod tests {
             for s in [1.25, 1.5, 2.0] {
                 let dib = Dib::new(k(STAGE_WIDTH, s), k(STAGE_HEIGHT, s)).unwrap();
                 let mut prev = None;
-                for (mode, size) in [
-                    (IslandMode::Hub, (460.0, 470.0)),
-                    (IslandMode::Idle { connected: true }, IDLE_SIZE),
-                    (IslandMode::Dormant { connected: true, always: true }, (72.0, 8.0))
+                let hub = mode_target_size(&IslandMode::Hub);
+                for (mode, size, page) in [
+                    (IslandMode::Hub, hub, HubPage::Main),
+                    (IslandMode::Hub, hub, HubPage::More),
+                    (IslandMode::Hub, hub, HubPage::Models),
+                    (IslandMode::Idle { connected: true }, IDLE_SIZE, HubPage::Main),
+                    (IslandMode::Dormant { connected: true, always: true }, (72.0, 8.0), HubPage::Main)
                 ] {
+                    let mut snap = HubSnapshot::default();
+                    snap.nav.page = page;
+                    snap.models = std::sync::Arc::new(crate::model_menu::entries(&Default::default()));
                     let stage = StageGeometry::compute(None, size, wa);
                     let dirty = prev.map(|p| dirty_rect_for_capsule(Some(p), stage.capsule_local, s, dib.w, dib.h));
                     let ctx = RenderContext {
-                        dirty, mode: &mode, hub_snap: &HubSnapshot::default(), stage, scale: s, phase: 0.0,
+                        dirty, mode: &mode, hub_snap: &snap, stage, scale: s, phase: 0.0,
                         wave_bars: [0.0; crate::island::spring::WAVE_BARS], caption_stable: "", caption_live: "",
                         hovered: UpgradedHit::None, pressed: UpgradedHit::None, master_alpha: 1.0,
                         hover_hint: false, text_fade_in: 1.0,
@@ -1317,7 +1330,7 @@ mod tests {
                     assert!(alpha(270.0, 16.0) > 170);
                     assert!(alpha(270.0, 12.0 + size.1 + 20.0) > 0);
                     assert!(px.chunks_exact(4).all(|p| p[..3].iter().all(|&v| v <= p[3])));
-                    if let Some(old) = prev {
+                    if let Some(old) = prev.filter(|r| r.h > size.1) {
                         assert_eq!(alpha(270.0, old.y + old.h + 20.0), 0);
                     }
                     prev = Some(stage.capsule_local);
@@ -1580,6 +1593,15 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             let delta = ((w.0 >> 16) as i16) as f64 / 120.0;
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
+                    if matches!(st.mode, IslandMode::Hub) && st.hub_snap.nav.page != HubPage::Main {
+                        let (width, height) = st.spring.value();
+                        let layout = SettingsLayout::compute(width, height, &st.hub_snap);
+                        st.hub_snap.nav.scroll = (layout.offset - delta * 40.0).clamp(0.0, layout.max_scroll);
+                        st.hovered = UpgradedHit::None;
+                        st.pressed = UpgradedHit::None;
+                        st.dirty = true;
+                        return;
+                    }
                     if let IslandMode::Replying {
                         preview_lines,
                         all_lines,
@@ -1678,6 +1700,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 Approval(ApprovalCard, bool),
                 Copy(String),
                 Hub(HubAction),
+                Model(Act),
                 ReplyHover(bool),
             }
 
@@ -1709,6 +1732,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                             | IslandMode::AlwaysListening { .. }
                     ) {
                         st.dormant.wake(now);
+                        st.hub_snap.nav = Default::default();
                         st.hub_open = true;
                     }
                     return PostAction::None;
@@ -1740,6 +1764,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     UpgradedHit::Stop => PostAction::Stop,
                     UpgradedHit::Menu => {
                         if !st.hub_open {
+                            st.hub_snap.nav = Default::default();
                             st.hub_open = true;
                             PostAction::None
                         } else {
@@ -1767,18 +1792,25 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                             st.hub_open = false;
                             return PostAction::None;
                         }
-                        if hub_hit == HubHit::MoreMenu {
-                            let (ax, ay) = menu_anchor_for(st);
-                            st.hub_open = false;
-                            return PostAction::Menu(ax, ay);
+                        let action = action_for_hit(hub_hit, &st.hub_snap);
+                        if let HubAction::Navigate(hit) = action {
+                            st.hovered = UpgradedHit::None;
+                            return match st.hub_snap.navigate(hit) {
+                                Some(choice) => {
+                                    if matches!(choice, Act::Ask { .. }) { st.hub_open = false; }
+                                    PostAction::Model(choice)
+                                }
+                                None => PostAction::None,
+                            };
                         }
+                        if hub_hit == HubHit::ResetPosition { return PostAction::SavePos(None); }
                         if matches!(
                             hub_hit,
-                            HubHit::QuickInput | HubHit::Hotkey(_) | HubHit::Quit
+                            HubHit::QuickInput | HubHit::Hotkey(_) | HubHit::Quit | HubHit::ToggleIsland
                         ) {
                             st.hub_open = false;
                         }
-                        PostAction::Hub(action_for_hit(hub_hit, &st.hub_snap))
+                        PostAction::Hub(action)
                     }
                     _ => PostAction::None,
                 }
@@ -1808,6 +1840,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     }
                     PostAction::Approval(id, yes) => (asks.answer_approval)(id, yes),
                     PostAction::Hub(act) => (asks.hub_action)(act),
+                    PostAction::Model(choice) => (asks.model)(choice),
                     PostAction::ReplyHover(paused) => (asks.reply_hover)(paused),
                 }
             }

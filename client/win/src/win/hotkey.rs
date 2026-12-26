@@ -1,13 +1,39 @@
-//! Win32 `RegisterHotKey` manager: registers global shortcuts with `MOD_NOREPEAT` on the hidden tray
-//! window, swaps bindings atomically via a temporary new ID before unregistering the old one, and
-//! exposes a lock-light snapshot for `input.rs` to avoid self-triggering.
+//! Publish all bindings together. The keyboard hook never takes the input driver's mutex.
 
-use crate::hotkey::{HotkeyAction, HotkeyConfig, HotkeySpec, MOD_NOREPEAT};
+use crate::hotkey::{Bindings, HotkeyAction, HotkeyConfig, HotkeySpec};
 use crate::keys::Modifier;
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VSC_TO_VK_EX};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+pub const WM_RECORDED: u32 = WM_APP + 32;
+static CAPTURE: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+pub fn bindings() -> Bindings {
+    Bindings(ACTIVE.load(Ordering::Acquire))
+}
+
+pub fn capture_target() -> HWND {
+    HWND(CAPTURE.load(Ordering::Acquire) as *mut _)
+}
+
+pub fn set_capture_target(hwnd: HWND) {
+    CAPTURE.store(hwnd.0 as isize, Ordering::Release);
+}
+
+pub fn physical_key(vk: u32, scan: u32, extended: bool) -> u32 {
+    if matches!(vk, 0xe5 | 0x10..=0x12) {
+        let code = (scan & 255) | if extended { 0xe000 } else { 0 };
+        let mapped = unsafe { MapVirtualKeyW(code, MAPVK_VSC_TO_VK_EX) };
+        if mapped != 0 {
+            return mapped;
+        }
+    }
+    vk
+}
 
 /// Thread-safe snapshot of currently registered hotkeys, consulted by `Input` before injecting keys.
 #[derive(Default)]
@@ -24,13 +50,21 @@ impl RegisteredHotkeys {
         self.specs.lock().unwrap().clear();
     }
 
-    pub fn matches_combo(&self, held: &[u16], mods: &[Modifier], vks: &[u16]) -> Option<HotkeySpec> {
+    pub fn matches_combo(
+        &self,
+        held: &[u16],
+        mods: &[Modifier],
+        vks: &[u16],
+    ) -> Option<HotkeySpec> {
         let specs = self.specs.lock().unwrap();
-        specs.iter().copied().find(|s| s.matches_combo_with_held(held, mods, vks))
+        specs
+            .iter()
+            .copied()
+            .find(|s| s.matches_combo_with_held(held, mods, vks))
     }
 }
 
-/// Failure details when a hotkey could not be registered (e.g., already owned by another application).
+/// Invalid or duplicate local bindings are excluded from both snapshots.
 #[derive(Clone, Debug)]
 pub struct HotkeyFailure {
     pub action: HotkeyAction,
@@ -38,112 +72,65 @@ pub struct HotkeyFailure {
     pub reason: String,
 }
 
-/// Owns the Win32 hotkey registrations bound to the hidden tray window on the UI thread.
 pub struct HotkeyManager {
-    hwnd: HWND,
-    next_id: i32,
-    slots: HashMap<HotkeyAction, (i32, HotkeySpec)>,
-    by_id: HashMap<i32, HotkeyAction>,
-    shared: Arc<RegisteredHotkeys>,
+    pub shared: Arc<RegisteredHotkeys>,
 }
 
 impl HotkeyManager {
-    pub fn new(hwnd: HWND, shared: Arc<RegisteredHotkeys>) -> Self {
-        Self {
-            hwnd,
-            next_id: 1,
-            slots: HashMap::new(),
-            by_id: HashMap::new(),
-            shared,
-        }
-    }
-
-    fn alloc_id(&mut self) -> i32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
-        id
-    }
-
-    fn sync_shared(&self) {
-        let specs = self.slots.values().map(|(_, s)| *s).collect();
-        self.shared.set(specs);
-    }
-
-    /// Registers all configured hotkeys. Failures degrade gracefully without crashing or enabling LL hooks.
-    pub fn register_all(&mut self, cfg: &HotkeyConfig) -> Vec<HotkeyFailure> {
+    pub fn register_all(&self, cfg: &HotkeyConfig) -> Vec<HotkeyFailure> {
+        let mut active = Bindings::default();
         let mut failures = Vec::new();
         for action in HotkeyAction::ALL {
-            let raw = cfg.get(action).to_string();
-            let spec = match HotkeySpec::parse(&raw) {
-                Ok(s) => s,
-                Err(e) => {
-                    failures.push(HotkeyFailure {
-                        action,
-                        spec: raw,
-                        reason: e.to_string(),
-                    });
-                    continue;
-                }
-            };
-            if let Err(reason) = self.rebind(action, spec) {
+            let result = cfg
+                .parsed(action)
+                .map_err(|e| e.to_string())
+                .and_then(|spec| {
+                    active
+                        .bind(action, spec)
+                        .map_err(|other| format!("already assigned to {}", other.key_name()))
+                });
+            if let Err(reason) = result {
                 failures.push(HotkeyFailure {
                     action,
-                    spec: spec.format(),
+                    spec: cfg.get(action).into(),
                     reason,
                 });
             }
         }
+        self.shared.set(
+            HotkeyAction::ALL
+                .into_iter()
+                .filter_map(|a| active.get(a))
+                .collect(),
+        );
+        ACTIVE.store(active.0, Ordering::Release);
         failures
     }
 
-    /// Rebinds `action` to `spec` by registering with a fresh temporary ID first, then unregistering
-    /// the old ID only after the new registration succeeds.
-    pub fn rebind(&mut self, action: HotkeyAction, spec: HotkeySpec) -> Result<(), String> {
-        if let Some(&(_, existing)) = self.slots.get(&action) {
-            if existing == spec {
-                return Ok(());
-            }
-        }
-        if let Some((&other, _)) = self.slots.iter().find(|(&a, &(_, s))| a != action && s == spec) {
-            return Err(format!("already assigned to {}", other.key_name()));
-        }
-
-        let temp_id = self.alloc_id();
-        let mods = HOT_KEY_MODIFIERS(spec.mods | MOD_NOREPEAT);
-        let registered = unsafe { RegisterHotKey(Some(self.hwnd), temp_id, mods, spec.vk) };
-        if let Err(e) = registered {
-            return Err(format!("in use by another app or blocked ({e})"));
-        }
-
-        if let Some((old_id, _)) = self.slots.remove(&action) {
-            self.by_id.remove(&old_id);
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.hwnd), old_id);
-            }
-        }
-        self.slots.insert(action, (temp_id, spec));
-        self.by_id.insert(temp_id, action);
-        self.sync_shared();
-        Ok(())
-    }
-
-    pub fn action_of(&self, id: i32) -> Option<HotkeyAction> {
-        self.by_id.get(&id).copied()
-    }
-
     pub fn current(&self, action: HotkeyAction) -> Option<HotkeySpec> {
-        self.slots.get(&action).map(|&(_, s)| s)
+        bindings().get(action)
     }
 
-    pub fn unregister_all(&mut self) {
-        let ids: Vec<i32> = self.by_id.keys().copied().collect();
-        self.slots.clear();
-        self.by_id.clear();
+    pub fn unregister_all(&self) {
+        ACTIVE.store(0, Ordering::Release);
         self.shared.clear();
-        for id in ids {
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.hwnd), id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VK_TO_VSC;
+
+    #[test]
+    fn ime_processkey_recovers_active_layout_and_extended_right_keys() {
+        for vk in [0x41, 0xbc, 0xbf, 0xdc, 0xbe, 0xba, 0xdb, 0xdd, 0xc0] {
+            let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) };
+            if scan != 0 {
+                assert_eq!(physical_key(0xe5, scan, false), vk);
             }
         }
+        assert_eq!(physical_key(0x11, 0x1d, true), 0xa3);
+        assert_eq!(physical_key(0x12, 0x38, true), 0xa5);
     }
 }

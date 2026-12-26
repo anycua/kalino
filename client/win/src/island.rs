@@ -1066,6 +1066,10 @@ pub fn hit_test_mode(
     match mode {
         IslandMode::Dormant { .. } => UpgradedHit::Body,
         IslandMode::Hub => {
+            if hub_snap.nav.page != hub::HubPage::Main {
+                return hub::SettingsLayout::compute(width, height, hub_snap).hit_test(x, y)
+                    .map_or(UpgradedHit::Body, UpgradedHit::Hub);
+            }
             let layout = HubLayout::compute(width);
             match layout.hit_test(x, y) {
                 Some(hub::HubHit::Reasoning(_) | hub::HubHit::FastToggle)

@@ -6,7 +6,7 @@
 use super::surface::{IslandSurface, RenderContext};
 use crate::canvas::Rgb;
 use crate::hotkey::HotkeyAction;
-use crate::island::hub::{HubHit, HubLayout, ReasoningLevel};
+use crate::island::hub::{guard_description, hotkey_label, talk_hint, HubHit, HubLayout, HubPage, ReasoningLevel, SettingsLayout};
 use crate::island::tokens::{
     capsule_radius, RgbaF, ACCENT_APPROVE, ACCENT_DANGER, ACCENT_LISTEN, ACCENT_THINK,
     BG_ALPHA_OFFLINE, BG_ALPHA_ONLINE, BG_OBSIDIAN, BLACK, BOTTOM_SHADE_ALPHA, CARD_BG_ALPHA,
@@ -614,7 +614,7 @@ impl D2dSurface {
                 ..
             } => {
                 let cy = cap.y + cap.h * 0.5;
-                let bar_col = if *connected { ACCENT_LISTEN } else { ACCENT_APPROVE };
+                let bar_col = if *connected { ACCENT_THINK } else { ACCENT_APPROVE };
                 // Rolling 9-bar real loudness waveform
                 let bar_w = 2.6;
                 let bar_gap = 2.4;
@@ -1229,9 +1229,75 @@ impl D2dSurface {
         }
     }
 
-    fn paint_hub(&self, cap: RectF, ctx: &RenderContext<'_>) {
-        let master = ctx.master_alpha;
+    fn paint_settings(&self, cap: RectF, ctx: &RenderContext<'_>, a: f64) {
         let snap = ctx.hub_snap;
+        let layout = SettingsLayout::compute(cap.w, cap.h, snap);
+        let absolute = |r: RectF| RectF { x: cap.x + r.x, y: cap.y + r.y, ..r };
+        let hovered = |hit| ctx.hovered == UpgradedHit::Hub(hit);
+        let back = absolute(layout.back);
+        let close = absolute(layout.close);
+        for (hit, r) in [(HubHit::Back, back), (HubHit::Close, close)] {
+            self.fill_rr(r, 12.0, WHITE, if hovered(hit) { 0.15*a } else { 0.065*a });
+        }
+        self.draw_text(&format!("←  {}", lang::tr("Back", &[])), &self.fmt_small_bold, back,
+            TEXT_SECONDARY, a, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.draw_icon(ICON_CLOSE, true, close, TEXT_PRIMARY, a);
+        let heading = RectF { x: back.x + back.w + 12.0, w: (cap.w - 164.0).max(1.0), ..back };
+        self.draw_text(&snap.title(), &self.fmt_title, heading, TEXT_PRIMARY, a, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let vp = absolute(layout.viewport);
+        unsafe { self.rt.PushAxisAlignedClip(&rect_f(vp.x, vp.y, vp.w, vp.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
+        for row in &layout.rows {
+            let r = absolute(row.rect);
+            if r.y >= vp.y + vp.h || r.y + r.h <= vp.y { continue; }
+            if row.title.is_empty() {
+                self.fill_rr(RectF { y: r.y + 2.0, h: 1.0, ..r }, 0.5, WHITE, a*0.09);
+                continue;
+            }
+            let active = row.hit.is_some();
+            let hot = row.hit.is_some_and(hovered);
+            let color = if row.warning { ACCENT_DANGER } else if row.checked { ACCENT_LISTEN } else { ACCENT_THINK };
+            if active {
+                let pressed = row.hit.is_some_and(|hit| ctx.pressed == UpgradedHit::Hub(hit));
+                self.fill_rr(r, 9.0, if row.checked || pressed { color } else { WHITE },
+                    a * if pressed { 0.23 } else if hot { 0.15 } else { 0.075 });
+            }
+            let toggle = matches!(row.hit, Some(HubHit::ToggleIsland | HubHit::TogglePanel));
+            let space = if toggle { 52.0 } else if matches!(row.hit, Some(HubHit::Hotkey(_))) { r.w * 0.62 }
+                else if row.hit == Some(HubHit::Models) { r.w * 0.49 }
+                else if row.detail.is_empty() { 0.0 } else { 24.0 };
+            let left = if row.checked && !toggle {
+                self.draw_icon(ICON_CHECK, true, RectF { x: r.x + 8.0, w: 18.0, ..r }, ACCENT_LISTEN, a);
+                31.0
+            } else { 12.0 };
+            let label = RectF { x: r.x + left, w: (r.w - left - space - 14.0).max(1.0), ..r };
+            self.draw_text(&row.title, if active { &self.fmt_body } else { &self.fmt_small_bold },
+                label, if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, a, DWRITE_TEXT_ALIGNMENT_LEADING);
+            if toggle {
+                let track = RectF { x: r.x + r.w - 46.0, y: r.y + r.h*0.5 - 9.0, w: 34.0, h: 18.0 };
+                self.fill_rr(track, 9.0, if row.checked { ACCENT_LISTEN } else { WHITE },
+                    a * if row.checked { 0.85 } else { 0.2 });
+                self.fill_circle(track.x + if row.checked { 25.0 } else { 9.0 }, track.y + 9.0, 6.5, WHITE, a);
+            } else if !row.detail.is_empty() {
+                let detail = RectF { x: r.x + r.w - space - 12.0, w: space, ..r };
+                self.draw_text(&row.detail, &self.fmt_small_bold, detail,
+                    if row.warning || hot { color } else { TEXT_SECONDARY }, a, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            }
+        }
+        unsafe { self.rt.PopAxisAlignedClip(); }
+        if layout.max_scroll > 0.0 {
+            let h = (vp.h * vp.h / (vp.h + layout.max_scroll)).max(18.0);
+            let y = vp.y + (vp.h - h) * layout.offset / layout.max_scroll;
+            self.fill_rr(RectF { x: vp.x + vp.w + 5.0, y, w: 3.0, h }, 1.5, WHITE, a * 0.35);
+        }
+    }
+
+    fn paint_hub(&self, cap: RectF, ctx: &RenderContext<'_>) {
+        let master = ctx.master_alpha * (0.45 + 0.55 * ctx.text_fade_in);
+        let snap = ctx.hub_snap;
+        if snap.nav.page != HubPage::Main {
+            self.paint_settings(cap, ctx, master);
+            return;
+        }
         let layout = HubLayout::compute(cap.w);
         let pad = 16.0;
 
@@ -1257,7 +1323,7 @@ impl D2dSurface {
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        // More menu fallback pill
+        // In-island settings
         let more_r = RectF {
             x: cap.x + layout.more_btn.x,
             y: cap.y + layout.more_btn.y,
@@ -1433,7 +1499,7 @@ impl D2dSurface {
             self.fill_rr(al_r, 8.0, WHITE, 0.06 * master);
         }
         self.draw_text(
-            &lang::tr("Always listen (no key)", &[]),
+            &hotkey_label(HotkeyAction::AlwaysListen),
             &self.fmt_body,
             RectF {
                 x: al_r.x + 4.0,
@@ -1466,6 +1532,12 @@ impl D2dSurface {
             sw_r.x + sw_h * 0.5
         };
         self.fill_circle(knob_x, sw_r.y + sw_h * 0.5, 7.2, WHITE, 0.98 * master);
+        let key = RectF { x: cap.x + layout.always_key.x, y: cap.y + layout.always_key.y, ..layout.always_key };
+        let hover = ctx.hovered == UpgradedHit::Hub(HubHit::Hotkey(HotkeyAction::AlwaysListen));
+        self.fill_rr(key, 10.0, WHITE, master * if hover { CARD_HOVER_ALPHA } else { 0.06 });
+        self.draw_text(&snap.hotkeys.always_listen, &self.fmt_small_bold, key,
+            if snap.available[HotkeyAction::AlwaysListen as usize] { TEXT_PRIMARY } else { ACCENT_DANGER },
+            master, DWRITE_TEXT_ALIGNMENT_CENTER);
 
         // Mouse guard label + 3-segment capsule
         self.draw_text(
@@ -1517,15 +1589,18 @@ impl D2dSurface {
             );
         }
 
+        let hint = layout.guard_hint;
+        self.draw_text(&guard_description(snap.mouse_guard), &self.fmt_small,
+            RectF { x: cap.x + hint.x, y: cap.y + hint.y, ..hint },
+            (0x9a, 0xa0, 0xad), master, DWRITE_TEXT_ALIGNMENT_LEADING);
         // Global hotkeys 2x2 grid (click to record)
         self.draw_text(
-            &lang::tr("Global hotkeys (click to record)", &[]),
-            &self.fmt_tiny,
+            &talk_hint(),
+            &self.fmt_small,
             RectF {
-                x: cc.x + 12.0,
-                y: cap.y + layout.hotkey_rows[0].1.y - 19.0,
-                w: 260.0,
-                h: 16.0,
+                x: cap.x + layout.hotkey_hint.x,
+                y: cap.y + layout.hotkey_hint.y,
+                ..layout.hotkey_hint
             },
             TEXT_MUTED,
             0.95 * master,
@@ -1545,19 +1620,14 @@ impl D2dSurface {
                 WHITE,
                 (if hovered { CARD_HOVER_ALPHA } else { 0.06 }) * master,
             );
-            let name = match act {
-                HotkeyAction::Listen => lang::tr("Listen", &[]),
-                HotkeyAction::Stop => lang::tr("Stop", &[]),
-                HotkeyAction::Quick => lang::tr("Quick input", &[]),
-                HotkeyAction::Panel => lang::tr("History", &[]),
-            };
+            let name = hotkey_label(act);
             self.draw_text(
                 &name,
                 &self.fmt_small,
                 RectF {
                     x: r.x + 8.0,
                     y: r.y,
-                    w: 64.0,
+                    w: 60.0,
                     h: r.h,
                 },
                 TEXT_SECONDARY,
@@ -1573,7 +1643,7 @@ impl D2dSurface {
                     w: (r.w - 78.0).max(20.0),
                     h: r.h,
                 },
-                TEXT_PRIMARY,
+                if snap.available[act as usize] { TEXT_PRIMARY } else { ACCENT_DANGER },
                 0.96 * master,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
             );

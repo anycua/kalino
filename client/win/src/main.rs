@@ -3,9 +3,8 @@
 //     kalino-agent [--port 28765] [--token-file PATH | --token T | --no-token] [--keys] [--fake]
 //     kalino-agent --pipe 28765
 //
-// Global hotkeys (Ctrl+Alt+Space / Ctrl+Alt+Esc / Ctrl+Alt+K by default) are registered via Win32 RegisterHotKey
-// without a low-level keyboard hook. --keys additionally installs a low-level keyboard hook for single-key tap
-// dictation and bare Esc; enterprise antivirus may take a low-level hook for a key logger. --fake serves a
+// Global shortcuts use a low-level keyboard hook for press/release events. --keys additionally enables
+// legacy trigger taps, keyboard takeover and bare Esc. --fake serves a
 // stand-in desktop (fake.rs), the only one a build for another system has. The token guards the port: any program
 // on the machine could otherwise move the mouse through it. Without --token, a token is read from the token file,
 // made there the first time. --pipe joins its standard input and output to the agent's port on this machine's
@@ -41,7 +40,7 @@ fn main() {
             #[cfg(windows)]
             {
                 // Always enable the /esc stop channel before serving HTTP so tray stop and global
-                // hotkeys work reliably even without the --keys low-level keyboard hook.
+                // hotkeys work reliably even without --keys.
                 agent.hand.hearing();
                 std::thread::spawn(move || server.serve_forever());
                 win::run(agent, keys);
