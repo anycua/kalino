@@ -8,7 +8,7 @@ use crate::menu::{self, Providers};
 use crate::prompt::say;
 use crate::providers::{chat_form, keyed, provider_of, providers_file, saved, value, Cfg, SettingsError};
 use crate::screen;
-use crate::session::{Begun, Engine, Options};
+use crate::session::{Begun, Engine, Options, SpeechSource};
 use crate::start::{agent_gone, ready, untyped};
 use kalino_base::exceptions::Exception;
 use kalino_base::lexicon::Who;
@@ -134,7 +134,11 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
     if kind == "chatgpt" {
         let account = Arc::new(Session::new(Path::new(&session.chatgpt_store).to_path_buf()));
         let client = ChatGPTClient::new(&model, account, Arc::new(Sockets::new(SOCKET, SOCKETS)));
-        return hosted(Arc::new(HostedPlanner::new(Box::new(client), format(), chat)), "ChatGPTPlanner");
+        let planner = Arc::new(HostedPlanner::new(Box::new(client), format(), chat));
+        let mut effective = cfg.clone();
+        effective.extend(inference_overrides(session));
+        planner.set_preferences(menu::preferences(&effective));
+        return hosted(planner, "ChatGPTPlanner");
     }
     let ledger = if crate::providers::capped(kind, &store).map_err(fails)? {
         let cap = kalino_models::spend::cap_of(&value(cfg, "cap")).unwrap_or(0.0);
@@ -486,7 +490,12 @@ pub fn live(o: Options) -> i32 {
         }
     };
     let first: Cfg = if kind == "chatgpt" {
-        Map::from_iter([("model".to_string(), json!(own_model))])
+        let mut cfg = match saved("chatgpt", &store) {
+            Ok(cfg) => cfg,
+            Err(e) => return fail(e.0),
+        };
+        cfg.insert("model".into(), json!(own_model));
+        cfg
     } else if paid {
         Map::from_iter([("model".to_string(), json!(own_model)), ("key".to_string(), json!(key)),
                         ("cap".to_string(), json!(o.spend_cap)), ("url".to_string(), json!(gateway))])
@@ -513,12 +522,12 @@ pub fn live(o: Options) -> i32 {
         None
     };
     // heard by the ears in this process (kalino start's way), unless --qvoice names a gateway
-    let heard = match said {
-        None => None,
-        Some(said) if o.qvoice != Options::default().qvoice => {
-            Some(Heard { hearer: Hearer::At(o.qvoice.clone()), said, opened: Mutex::default() })
+    let heard = match (o.speech_source(said.is_some()), said) {
+        (SpeechSource::Disabled, _) | (_, None) => None,
+        (SpeechSource::Gateway(url), Some(said)) => {
+            Some(Heard { hearer: Hearer::At(url), said, opened: Mutex::default() })
         }
-        Some(said) => match crate::hearing::load(EARS_THREADS, &crate::hearing::Coming::default(),
+        (SpeechSource::Embedded, Some(said)) => match crate::hearing::load(EARS_THREADS, &crate::hearing::Coming::default(),
                                                  &crate::hearing::Wanted::yes()) {
             Ok(ears) => Some(Heard { hearer: Hearer::Here(ears), said, opened: Mutex::default() }),
             Err(why) => return fail(why),
@@ -549,10 +558,15 @@ fn started(begun: Begun) -> i32 {
     let machine = machine_of(&health);
     let played = health.get("played") == Some(&json!(true));
     let mut unopened = None;
-    let heard = match ears.filter(|_| voice) {
+    let hearer = match session.speech_source(voice) {
+        SpeechSource::Disabled => None,
+        SpeechSource::Embedded => ears.map(Hearer::Here),
+        SpeechSource::Gateway(url) => Some(Hearer::At(url)),
+    };
+    let heard = match hearer {
         None => None,
-        Some(ears) => match agent_mic(&session.mic, &token, played) {
-            Ok(mic) => Some(Heard { hearer: Hearer::Here(ears), said: Said::Agent { played, token: token.clone() },
+        Some(hearer) => match agent_mic(&session.mic, &token, played) {
+            Ok(mic) => Some(Heard { hearer, said: Said::Agent { played, token: token.clone() },
                                     opened: Mutex::new(Some(mic)) }),
             Err(why) => {
                 say(&tr(UNOPENED, &[]));
@@ -785,6 +799,17 @@ fn said(h: &Heard, o: &Options, live: &Live, windows: &Windows) -> Result<Listen
 /// through it while workers of the run still hold the terminal.
 struct PutBack(Arc<Terminal>);
 
+pub fn inference_overrides(session: &Options) -> Cfg {
+    let mut cfg = Cfg::new();
+    if let Some(fast) = session.fast {
+        cfg.insert("speed".into(), json!(if fast { "priority" } else { "" }));
+    }
+    if let Some(reasoning) = &session.reasoning {
+        cfg.insert("reasoning".into(), json!(reasoning));
+    }
+    cfg
+}
+
 impl Drop for PutBack {
     fn drop(&mut self) {
         self.0.restore();
@@ -797,7 +822,10 @@ impl Drop for PutBack {
 /// `made`, for the record.
 fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<Made>>>, over: Arc<AtomicBool>) {
     let store = providers_file();
-    let (s, session, machine, kept) = (live.s.clone(), r.session.clone(), r.machine.clone(), made.clone());
+    let (s, mut session, machine, kept) = (live.s.clone(), r.session.clone(), r.machine.clone(), made.clone());
+    // The menu merges explicit switches itself, dropping only those superseded by a tray choice.
+    session.fast = None;
+    session.reasoning = None;
     let make: menu::Make<Arc<dyn Planner>> = Box::new(move |kind: &str, cfg: &Cfg| {
         let m = planner_for(kind, cfg, &session, machine.clone())?;
         kept.lock().unwrap_or_else(|e| e.into_inner()).push(m.clone());
@@ -807,7 +835,14 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
     let o = &r.session;
     let m = match Providers::new(make, hand, menu::served(&store, said()), (&r.first.0, &r.first.1), &store,
                                  Path::new(&o.chatgpt_store), said()) {
-        Ok(m) => m.on(r.desk.clone()),
+        Ok(m) => {
+            let (runtime, history) = (live.s.clone(), made.clone());
+            m.on(r.desk.clone()).inference(inference_overrides(o), move |p| runtime.use_preferences(p), move || {
+                for m in history.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    if m.name == "ChatGPTPlanner" { m.planner.disconnect(); }
+                }
+            })
+        }
         Err(e) => {
             terminal.line(&e.0);
             return;

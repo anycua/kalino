@@ -157,7 +157,10 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
     if asked.no_mic && untyped(&asked.session.text) {
         return Ok(2);
     }
-    let missing = if asked.no_mic { String::new() } else { hearing::missing() };
+    let missing = match asked.session.speech_source(!asked.no_mic) {
+        crate::session::SpeechSource::Embedded => hearing::missing(),
+        _ => String::new(),
+    };
     if !missing.is_empty() {
         say(&missing);
         return Ok(2);
@@ -187,7 +190,8 @@ fn behind(asked: &Asked, key: &str, out: &Path, agent: Arc<own::Agent>, engine: 
           -> Result<i32, SettingsError> {
     let starting = agent.clone();
     let up = Behind::start("start-behind", move || starting.start());
-    let ears = (!asked.no_mic).then(|| Loading::start(asked.threads.max(1) as usize));
+    let ears = (asked.session.speech_source(!asked.no_mic) == crate::session::SpeechSource::Embedded)
+        .then(|| Loading::start(asked.threads.max(1) as usize));
     let code = with_agent(asked, key, out, &agent, &up, ears.as_ref(), engine);
     agent.stop();
     up.finished(Duration::from_secs(30));        // one that came up after it was stopped: stopped now
@@ -234,19 +238,21 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         return Ok(2);
     }
     let mut ears = ears;
-    if let Some(loading) = ears {
+    let mut voice = !asked.no_mic;
+    if voice {
         if agent.health().get("mic").is_some_and(py::truthy) {
-            loading.wanted.say(true);
+            if let Some(loading) = ears { loading.wanted.say(true); }
         } else {
             say(&tr(own::here().recorder, &[]));
-            loading.let_go();
+            if let Some(loading) = ears { loading.let_go(); }
+            voice = false;
             if untyped(&asked.session.text) {
                 return Ok(2);
             }
             ears = None;
         }
     }
-    let mut voice = ears.is_some();
+
     if let Err(why) = permitted(agent, voice) {
         say(&why);
         return Ok(2);
@@ -291,10 +297,6 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
             match loading.behind.wait(&label, &|| hearing::far(coming.now()), &|| coming.news()) {
                 Ok(ears) => {
                     done(&tr("Speech recognition is ready, on this computer", &[]), Some(loading.behind.seconds()));
-                    session.mic = agent.url();
-                    let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
-                        .map(py::str_of).collect();
-                    session.hotwords = own::vocabulary(&dock);
                     Some(ears)
                 }
                 Err(why) => {                       // the session goes on typed, as with no microphone found
@@ -310,6 +312,12 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         }
         None => None,
     };
+    if voice {
+        session.mic = agent.url();
+        let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
+            .map(py::str_of).collect();
+        session.hotwords = own::vocabulary(&dock);
+    }
     Ok(engine.start(Begun { session, agent: agent.clone(), kind, cfg, voice, ears }))
 }
 

@@ -768,6 +768,10 @@ impl Desktop for AgentDesktop {
         self.inner.send_in_order(json!({"chat": line}));
     }
 
+    fn reply(&self, who: &str, text: &str) {
+        self.inner.send_in_order(json!({"chat": {"who": who, "text": text, "kind": "reply"}}));
+    }
+
     /// The subtitle at the bottom of the screen: the words heard so far. Only the latest goes out: words that come
     /// while one is on its way replace each other.
     fn subtitle(&self, text: &str) {

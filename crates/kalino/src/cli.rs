@@ -92,6 +92,9 @@ pub fn build_parser_for(data: &Path) -> Parser {
                http://127.0.0.1:8000/v1); the Qwen model it serves unless --model names one");
     so.arg(&["--key-file"]).help("the --server's API key: this JSON's key field");
     so.arg(&["--no-mic"]).store_true().help("no microphone: only what is typed here");
+    so.arg(&["--qvoice"]).help("use a QVoice gateway instead of loading local speech recognition");
+    so.arg(&["--fast"]).store_true().help("request ChatGPT priority service for this run");
+    so.arg(&["--no-fast"]).store_true().help("use standard ChatGPT service for this run");
     so.arg(&["--think"]).choices(&["on", "off", "auto"]).help("as kalino live --think");
     so.arg(&["--early"]).choices(&["lull", "prefill", "model", "probe"]).help("as kalino live --early");
     so.arg(&["--ahead"]).kind(INT).help("as kalino live --ahead");
@@ -149,6 +152,8 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
     lp.arg(&["--then"]).append().help("the next line typed once the last is done; may be given again");
     lp.arg(&["--gap"]).kind(FLOAT).help("seconds between the last line done and the next said");
     lp.arg(&["--qvoice"]).help("the QVoice streaming recognition gateway");
+    lp.arg(&["--fast"]).store_true().help("request ChatGPT priority service for this run");
+    lp.arg(&["--no-fast"]).store_true().help("use standard ChatGPT service for this run");
     lp.arg(&["--context"]).help("the context the recognizer is given");
     lp.arg(&["--hotwords"]).metavar("WORDS").kind(WORDS)
         .help("words the user may say (comma-separated), named to kalino's own recognizer where no --context is given");
@@ -345,11 +350,28 @@ fn list(ns: &Namespace, dest: &str, or: &[String]) -> Vec<String> {
     }
 }
 
+fn fast(ns: &Namespace) -> Option<bool> {
+    if ns.get("no_fast").is_some_and(Value::flag) { Some(false) }
+    else { ns.get("fast").is_some_and(Value::flag).then_some(true) }
+}
+
+fn reasoning(ns: &Namespace, default: &str) -> Option<String> {
+    let think = text(ns, "think", "");
+    if think == "off" || ns.get("no_thinking").is_some_and(Value::flag) {
+        Some("off".into())
+    } else if !think.is_empty() || matches!(ns.get("effort"), Some(Value::Str(_))) {
+        Some(text(ns, "effort", default))
+    } else {
+        None
+    }
+}
+
 /// kalino live's command line as a session's Options: each switch given over its value when left out.
 pub fn options(ns: &Namespace) -> Options {
     let d = Options::default();
     Options {
         text: text(ns, "text", &d.text), voice: list(ns, "voice", &d.voice), then: list(ns, "then", &d.then),
+        fast: fast(ns), reasoning: reasoning(ns, &d.effort),
         gap: real(ns, "gap", d.gap), qvoice: text(ns, "qvoice", &d.qvoice), context: text(ns, "context", &d.context),
         hotwords: list(ns, "hotwords", &d.hotwords), open_mic: ns.get("open_mic").is_some_and(Value::flag),
         mic: text(ns, "mic", &d.mic), mic_clips: list(ns, "mic_clips", &d.mic_clips), turns: text(ns, "turns", &d.turns),
@@ -401,6 +423,7 @@ pub fn asked(ns: &Namespace) -> Asked {
     let session = Options {
         text: list(ns, "text", &[]).join(" "), think: text(ns, "think", &s.think), early: text(ns, "early", &s.early),
         ahead: number(ns, "ahead", s.ahead), hold: real(ns, "hold", s.hold), hold_by_ear: !given(ns, "hold"),
+        fast: fast(ns), reasoning: reasoning(ns, &s.effort), qvoice: text(ns, "qvoice", ""),
         effort: text(ns, "effort", &s.effort),
         dangerously_skip_approvals: list(ns, "dangerously_skip_approvals", &s.dangerously_skip_approvals),
         check_done: number(ns, "check_done", s.check_done), think_cap: number(ns, "think_cap", s.think_cap),

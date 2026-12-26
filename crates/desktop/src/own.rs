@@ -266,6 +266,7 @@ pub fn systems() -> &'static [(&'static str, System)] {
             browser: &["rundll32", "url.dll,FileProtocolHandler"],
             ..row("Windows", "{}.exe", "{}.dll",
                   &[Spot::Beside("kalino-agent.exe"), Spot::Shared("kalino-agent.exe"),
+                    Spot::Checkout("client/win/target/release/kalino-agent.exe"),
                     Spot::Checkout("client/win/target/x86_64-pc-windows-gnu/release/kalino-agent.exe"),
                     Spot::UvTool("kalino-agent.exe"),
                     Spot::LocalApps("Kalino/kalino-agent.exe")],         // where client/win/README.md has one built put

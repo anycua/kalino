@@ -488,6 +488,10 @@ fn keep_as(kind: &str, values: &Cfg, forget: &[&str], use_it: bool, store: &Path
     // secret all the same, never written into the settings file
     let mine = secrets_of(kind).unwrap_or_else(|| vec!["key"]);
     for (k, v) in values {
+        if kind == "chatgpt" && k == "speed" && v == "" {
+            slot(&mut s, kind).shift_remove(k);
+            continue;
+        }
         if matches!(v, Value::Null) || matches!(v, Value::String(t) if t.is_empty()) {
             continue;
         }
@@ -592,6 +596,22 @@ pub fn keep_in_use(kind: &str, cfg: &Cfg, store: &Path, say: &dyn Fn(&str)) -> R
     let mine = value(&kept(kind, store)?, "key");
     let took_env = !from_env.is_empty() && value(cfg, "key") == from_env && !mine.is_empty() && mine != from_env;
     keep_as(kind, &values, if took_env { &["key"] } else { &[] }, true, store, say)
+}
+
+/// A model belongs to the old plan. Keep the user's inference preferences for their next sign-in.
+pub fn forget_plan_model(store: &Path) -> Result<Cfg, SettingsError> {
+    let _held = vault::held(&keys_of(store)).map_err(|e| SettingsError(e.to_string()))?;
+    let mut s = settings(store)?;
+    if let Some(Value::Object(plan)) = s.get_mut("chatgpt") { plan.shift_remove("model"); }
+    if value(&s, "use") == "chatgpt" { s.shift_remove("use"); }
+    if store.exists() { write(store, &s)?; }
+    Ok(joined(&s, &read_secret(&keys_of(store))))
+}
+
+/// Clear only this plan's grant, under the same lock as Session::refresh.
+pub fn log_out_chatgpt(plan_store: &Path) -> Result<(), SettingsError> {
+    let _held = vault::held(plan_store).map_err(|e| SettingsError(e.to_string()))?;
+    vault::write_secret(plan_store, &Value::Object(Cfg::new())).map_err(|e| SettingsError(e.to_string()))
 }
 
 pub fn signed_in(plan_store: &Path) -> bool {

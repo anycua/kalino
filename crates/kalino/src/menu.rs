@@ -12,12 +12,21 @@ use kalino_base::lexicon::sign_in_failed_line;
 use kalino_base::places;
 use kalino_desktop::drive::Desktop;
 use kalino_models::chatgpt::{self, SignIn};
+use kalino_planner::hosted::InferencePreferences;
 use kalino_models::spend::{cap_of, priced, Ledger};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+pub fn preferences(cfg: &Cfg) -> InferencePreferences {
+    let reasoning = match cfg.get("reasoning").and_then(Value::as_str) {
+        Some(r @ ("off" | "low" | "medium" | "xhigh")) => r,
+        _ => "low",
+    };
+    InferencePreferences { reasoning: reasoning.into(), fast: value(cfg, "speed") == "priority" }
+}
 
 /// Providers whose models the menu lists to pick from.
 pub const LISTS: [&str; 2] = ["chatgpt", "openai"];
@@ -100,6 +109,9 @@ pub struct Providers<P> {
     pub tone: String,
     /// the provider in use, as the settings file had it last
     pub known: (String, Cfg),
+    tune: Option<Box<dyn Fn(InferencePreferences) + Send>>,
+    disconnect: Option<Box<dyn Fn() + Send>>,
+    active_model: String,
     signin: Option<Box<dyn Pending>>,
     plan: Plan,
     desk: Option<Arc<dyn Desktop>>,
@@ -152,13 +164,25 @@ impl<P> Providers<P> {
         let mut menu = Providers { store: store.into(), plan_store: plan_store.into(), settings, given, choices: Map::new(),
                                    email: String::new(), note: String::new(), tone: String::new(),
                                    known: (String::new(), Cfg::new()), signin: None, plan: Plan::default(), desk: None,
-                                   none: None, make, hand,
+                                   none: None, make, hand, tune: None, disconnect: None, active_model: value(cfg, "model"),
                                    list, say };
         menu.known = menu.kept();
         Ok(menu)
     }
 
-    /// On this desktop: what is said goes to its chat, the menu to its menu, and its inbox is read (beside).
+    /// Only explicit command-line settings override the saved preferences until the tray changes them.
+    pub fn inference(mut self, overrides: Cfg, tune: impl Fn(InferencePreferences) + Send + 'static,
+                     disconnect: impl Fn() + Send + 'static) -> Self {
+        let mut own = object(self.given.get("chatgpt"));
+        own.shift_remove("speed");
+        own.shift_remove("reasoning");
+        own.extend(overrides);
+        self.given.insert("chatgpt".into(), Value::Object(own));
+        self.tune = Some(Box::new(tune));
+        self.disconnect = Some(Box::new(disconnect));
+        self
+    }
+
     pub fn on(mut self, desk: Arc<dyn Desktop>) -> Providers<P> {
         self.desk = Some(desk);
         self
@@ -256,7 +280,9 @@ impl<P> Providers<P> {
                    else { tr("none yet, pick one below", &[]) };
         let account = json!({"signed_in": signed_in(&self.plan_store), "email": self.email,
                              "waiting": self.signin.is_some()});
+        let p = preferences(&self.config("chatgpt")?);
         Ok(json!({"use": using, "name": said, "note": self.note, "tone": self.tone, "account": account,
+                  "reasoning": p.reasoning, "speed": if p.fast { "priority" } else { "" },
                   "models": self.models(&using)?, "groups": groups}))
     }
 
@@ -274,6 +300,7 @@ impl<P> Providers<P> {
         let mut out = Vec::new();
         for kind in order {
             let Some((_, b)) = cat.iter().find(|(k, _)| *k == kind) else { continue };
+            if kind == "chatgpt" && !signed_in(&self.plan_store) { continue; }
             let now = self.value(&kind, "model")?;
             let mut names = self.choices_of(&kind);
             if names.is_empty() && !now.is_empty() && (kind == using || self.missing(&kind)?.is_empty()) {
@@ -335,6 +362,26 @@ impl<P> Providers<P> {
     pub fn handle(&mut self, e: &Value) -> Result<(), SettingsError> {
         let kind = e.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
         let what = e.get("kind").and_then(Value::as_str).unwrap_or("");
+        if matches!(what, "logout_chatgpt" | "switch_chatgpt") {
+            crate::providers::log_out_chatgpt(&self.plan_store)?;
+            if let Some(disconnect) = &self.disconnect { disconnect(); }
+            self.signin = None;
+            self.email.clear();
+            self.choices.shift_remove("chatgpt");
+            if let Some(Value::Object(own)) = self.given.get_mut("chatgpt") { own.shift_remove("model"); }
+            let mut using = self.using();
+            if using == "chatgpt" {
+                using.clear();
+                self.active_model.clear();
+                let none = (self.make)("", &Cfg::new()).map_err(SettingsError)?;
+                (self.hand)(none, "");
+            }
+            self.settings = crate::providers::forget_plan_model(&self.store)?;
+            self.settings.insert("use".into(), json!(using));
+            if what == "switch_chatgpt" { self.login(); }
+            else { self.post(&tr("Signed out of ChatGPT", &[]), "ok"); }
+            return Ok(());
+        }
         if what == "signin" {
             return self.signed(&object(e.get("query")));
         }
@@ -371,7 +418,9 @@ impl<P> Providers<P> {
     fn set(&mut self, kind: &str, values: &Cfg) -> Result<String, SettingsError> {
         let cat = self.catalog()?;
         let b = &cat.iter().find(|(k, _)| k == kind).expect("a provider of the catalog").1;
-        let given: Cfg = values.iter().filter(|(k, _)| b.fields.iter().any(|f| f.name == k.as_str()))
+        let given: Cfg = values.iter().filter(|(k, v)| b.fields.iter().any(|f| f.name == k.as_str())
+            || kind == "chatgpt" && matches!((k.as_str(), v.as_str()),
+                ("reasoning", Some("off" | "low" | "medium" | "xhigh")) | ("speed", Some("" | "priority"))))
             .map(|(k, v)| (k.clone(), json!(kalino_base::py::str_of(v).trim()))).collect();
         if let Some(refused) = given.iter().map(|(k, v)| wrong(kind, k, v.as_str().unwrap_or(""))).find(|w| !w.is_empty()) {
             return Ok(refused);
@@ -379,13 +428,13 @@ impl<P> Providers<P> {
         if given.is_empty() {
             return Ok(String::new());
         }
+        let using = self.using();
+        self.settings = keep(kind, &given, false, &self.store, &|line| (self.say)(line))?;
         if let Some(Value::Object(own)) = self.given.get_mut(kind) {
             for k in given.keys() {               // what the user types now counts over what the run was started with
                 own.remove(k);
             }
         }
-        let using = self.using();
-        self.settings = keep(kind, &given, false, &self.store, &|line| (self.say)(line))?;
         self.settings.insert("use".into(), json!(using));
         let lists = LISTS.contains(&kind) || defined(&self.store)?.0.iter().any(|(k, _)| k == kind);
         if (lists && given.contains_key("key")) || (kind == "server" && (given.contains_key("url") || given.contains_key("key"))) {
@@ -417,7 +466,15 @@ impl<P> Providers<P> {
             self.post(&line, "error");
             return Ok(());
         }
-        let planner = match (self.make)(kind, &self.config(kind)?) {
+        let cfg = self.config(kind)?;
+        if kind == "chatgpt" && signed.is_empty() && self.using() == kind && self.active_model == value(&cfg, "model") {
+            if let Some(tune) = &self.tune {
+                tune(preferences(&cfg));
+                self.post("", "");
+                return Ok(());
+            }
+        }
+        let planner = match (self.make)(kind, &cfg) {
             Ok(p) => p,
             Err(why) => {
                 self.post(&tr("Something went wrong: {error}", &[("error", &why)]), "error");
@@ -426,6 +483,7 @@ impl<P> Providers<P> {
         };
         self.settings = keep(kind, &Map::new(), true, &self.store, &|line| (self.say)(line))?;
         let said = name(kind, &self.config(kind)?, &self.store)?;
+        self.active_model = value(&cfg, "model");
         (self.hand)(planner, &said);
         let note = if signed.is_empty() {
             tr("The model is now {name}, from the next request on", &[("name", &said)])
@@ -534,7 +592,13 @@ impl<P: Clone> Providers<P> {
         self.settings.insert("use".into(), json!(using));
         let (kind, _) = now;
         if !kind.is_empty() {
-            self.given.remove(&kind);            // what the user has just set counts over what this run started with
+            if kind == "chatgpt" {
+                if let Some(Value::Object(own)) = self.given.get_mut(&kind) {
+                    own.retain(|k, _| matches!(k.as_str(), "reasoning" | "speed"));
+                }
+            } else {
+                self.given.remove(&kind);
+            }
             return self.use_provider(&kind, "");
         }
         self.settings.insert("use".into(), json!(""));

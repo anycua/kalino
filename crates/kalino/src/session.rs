@@ -7,6 +7,21 @@ use kalino_planner::compact::MAX_STEPS;
 use kalino_models::chatgpt;
 use kalino_base::places;
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpeechSource {
+    Disabled,
+    Embedded,
+    Gateway(String),
+}
+
+impl Options {
+    pub fn speech_source(&self, enabled: bool) -> SpeechSource {
+        if !enabled { SpeechSource::Disabled }
+        else if self.qvoice.is_empty() { SpeechSource::Embedded }
+        else { SpeechSource::Gateway(self.qvoice.clone()) }
+    }
+}
+
 /// All that a session can be told, and what it is when it is not: the one place these values are, as Python's
 /// session.Options. What each does is told in kalino live --help (cli), which has a switch for all but `here`,
 /// `follow` and `conversation`.
@@ -19,6 +34,8 @@ pub struct Options {
     pub gap: f64,
     // how it is heard
     pub qvoice: String,
+    pub fast: Option<bool>,
+    pub reasoning: Option<String>,
     pub context: String,
     pub hotwords: Vec<String>,
     pub open_mic: bool,
@@ -104,7 +121,8 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             text: String::new(), voice: Vec::new(), then: Vec::new(), gap: 1.5,
-            qvoice: "ws://127.0.0.1:8895/ws".into(), context: String::new(), hotwords: Vec::new(), open_mic: false,
+            qvoice: String::new(), fast: None, reasoning: None,
+            context: String::new(), hotwords: Vec::new(), open_mic: false,
             mic: String::new(), mic_clips: Vec::new(), turns: "local".into(), jev: "http://127.0.0.1:18773".into(),
             // the developer's own, in the checkout kalino live is run from
             jev_key_file: ["runs", "planner", "jev.json"].iter().collect::<std::path::PathBuf>().display().to_string(),

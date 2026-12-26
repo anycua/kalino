@@ -629,6 +629,12 @@ fn model<T>(f: impl FnOnce() -> Result<T, Failed>) -> Result<T, Failed> {
     caught(f).unwrap_or_else(|words| Err(Failed::Runtime(words)))
 }
 
+#[derive(Default)]
+struct PlannerUpdate {
+    model: Option<(Arc<dyn Planner>, String)>,
+    preferences: Option<kalino_planner::hosted::InferencePreferences>,
+}
+
 /// What the main thread and the workers share.
 pub struct Shared {
     clock: Arc<dyn Clock>,
@@ -638,7 +644,7 @@ pub struct Shared {
     pub view: Arc<dyn View>,
     pub desktop: Arc<dyn Desktop>,
     planner: Mutex<Arc<dyn Planner>>,
-    swap: Mutex<Option<(Arc<dyn Planner>, String)>>,  // a model the user picked, to take over once nothing is under way
+    swap: Mutex<PlannerUpdate>,
     events: Queue<Ev>,
     gate: Mutex<GateState>,
     steps: Mutex<Vec<Pass>>,
@@ -805,7 +811,7 @@ impl Shared {
     /// request is planned by one model from its start to its end, the step in hand done first; any thread, the run
     /// going or not. One picked again before it took over takes its place.
     pub fn use_planner(&self, planner: Arc<dyn Planner>, name: &str) {
-        *lock(&self.swap) = Some((planner, name.to_string()));
+        *lock(&self.swap) = PlannerUpdate { model: Some((planner, name.to_string())), preferences: None };
         if !name.is_empty() {
             self.view.note(&tr("The model is now {name}, from the next request on", &[("name", name)]));
         }
@@ -839,6 +845,10 @@ impl Shared {
         }).clone();
         drop(shows);
         queue.put(Some(e));
+    }
+
+    pub fn use_preferences(&self, preferences: kalino_planner::hosted::InferencePreferences) {
+        lock(&self.swap).preferences = Some(preferences);
     }
 
     fn planner(&self) -> Arc<dyn Planner> {
@@ -2672,10 +2682,15 @@ impl Live {
     fn swap_in(&mut self) {
         let status = self.s.status();
         let busy = BUSY.contains(&status.as_str()) || status == "paused" || status == "halted";
-        if lock(&self.s.swap).is_none() || !lock(&self.pending).is_empty() || self.talking != 0 || busy {
+        if !lock(&self.pending).is_empty() || self.talking != 0 || busy {
             return;
         }
-        let Some((planner, name)) = lock(&self.s.swap).take() else { return };
+        let update = std::mem::take(&mut *lock(&self.s.swap));
+        if let Some(p) = update.preferences {
+            let target = update.model.as_ref().map(|(planner, _)| planner.clone()).unwrap_or_else(|| self.s.planner());
+            target.set_preferences(p);
+        }
+        let Some((planner, name)) = update.model else { return };
         *lock(&self.s.planner) = planner.clone();
         self.planners.push(planner.clone());
         self.core.set_server(&own_server(planner.as_ref()));
@@ -2887,7 +2902,9 @@ impl Live {
             }
             Effect::Say(say) => {
                 self.says.push(say.text.clone());
-                self.s.chat("assistant", &say.text, "", "", "");
+                if !say.text.is_empty() && self.s.serves("chat") {
+                    self.s.desktop.reply("assistant", &say.text);
+                }
                 self.s.view.said(&say.text);
                 self.s.log(Who::ASSISTANT, &say.text, false, &[]);
             }

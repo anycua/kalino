@@ -82,6 +82,24 @@ pub fn entries(status: &Json) -> Vec<Entry> {
         return out;
     }
     out.push(Entry::Sub { title: lang::tr("Pick a model", &[]), checked: false, entries: pick(&st) });
+    if in_use == "chatgpt" && flag(&account, "signed_in") {
+        let choices = [("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("xhigh", "Extra high")];
+        let entries = choices.into_iter().map(|(level, title)| Entry::Item {
+            title: lang::tr(title, &[]), checked: s(&st, "reasoning") == level,
+            act: Some(Act::Post(event(json!({"kind": "set", "provider": "chatgpt", "set": {"reasoning": level}})))),
+        }).collect();
+        out.push(Entry::Sub { title: lang::tr("Reasoning", &[]), checked: false, entries });
+        let fast = s(&st, "speed") == "priority";
+        out.push(Entry::Item { title: lang::tr("Fast mode", &[]), checked: fast,
+            act: Some(Act::Post(event(json!({"kind": "set", "provider": "chatgpt",
+                                             "set": {"speed": if fast { "" } else { "priority" }}})))) });
+    }
+    if flag(&account, "signed_in") {
+        for (kind, title) in [("switch_chatgpt", "Switch ChatGPT account"), ("logout_chatgpt", "Sign out of ChatGPT")] {
+            out.push(Entry::Item { title: lang::tr(title, &[]), checked: false,
+                act: Some(Act::Post(event(json!({"kind": kind, "provider": "chatgpt"})))) });
+        }
+    }
     let mut connect = Vec::new();
     for g in list(&st, "groups") {
         connect.push(Entry::Header(s(g, "title").into()));

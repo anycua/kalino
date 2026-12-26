@@ -576,6 +576,8 @@ pub type Begins = Box<dyn Fn(&str) + Send + Sync>;
 /// that has no more to say to it does. Several requests may be out at once; the core acts on one of them (accept) and
 /// gives the others up (cancel).
 pub trait Planner: Send + Sync {
+    fn set_preferences(&self, _preferences: crate::hosted::InferencePreferences) {}
+    fn disconnect(&self) {}
     fn plan(&self, req: &Plan) -> Result<Decision, Failed>;
 
     /// The URL its model is asked at; "" for its maker's own, or with no model.
