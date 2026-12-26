@@ -237,6 +237,26 @@ fn dormant_ctrl_passthrough_fullscreen_and_stage_hit_rect() {
         acting: true,
         step: 2
     }));
+    // Active listening / hotkey status toast (e.g. toggling always-listen over maximized/fullscreen apps)
+    // and replies MUST surface over fullscreen so the user always sees immediate status feedback.
+    assert!(!policy.hidden_by_fullscreen(&IslandMode::Listening {
+        text: "Always listening: on".into(),
+        loudness: 0.0,
+        connected: true,
+        elapsed_secs: 0.0,
+    }));
+    assert!(!policy.hidden_by_fullscreen(&IslandMode::Replying {
+        status: String::new(),
+        preview_lines: vec!["Done".into()],
+        all_lines: vec!["Done".into()],
+        full_text: "Done".into(),
+        alpha: 1.0,
+        final_progress: None,
+        expanded: false,
+        scroll_y: 0.0,
+        copied: false,
+        show_stop: false,
+    }));
 
     // Fixed stage hit-testing: ONLY real visual capsule pixels match, transparent stage pixels return false!
     let wa = WorkArea {

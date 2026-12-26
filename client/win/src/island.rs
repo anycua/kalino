@@ -564,12 +564,15 @@ impl IslandMode {
     }
 
     /// True when the island must stay visible even over a fullscreen application.
+    /// Includes active listening, hotkey status captions, replies, thinking, working, approvals, and Hub.
     pub fn overrides_fullscreen(&self) -> bool {
         matches!(
             self,
             IslandMode::Approving { .. }
                 | IslandMode::Thinking { .. }
-                | IslandMode::Working { acting: true, .. }
+                | IslandMode::Working { .. }
+                | IslandMode::Listening { .. }
+                | IslandMode::Replying { .. }
                 | IslandMode::Hub
         )
     }

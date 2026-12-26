@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Orderin
 use std::sync::{Mutex, OnceLock};
 use windows::core::w;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
@@ -647,7 +647,10 @@ fn work_area_for(custom_pos: Option<[f64; 2]>, s: f64) -> WorkArea {
     }
 }
 
-/// Detects whether another application has an exclusive/borderless fullscreen window covering the primary monitor.
+/// Detects whether another application has a true exclusive/borderless fullscreen window covering
+/// `island_monitor` (e.g., F11 video/browser fullscreen or fullscreen game).
+/// Regular maximized desktop apps (such as T3 Code, Edge, Chrome, VS Code—even with auto-hide
+/// taskbar) keep `WS_MAXIMIZE` + `WS_CAPTION`/`WS_THICKFRAME` and must NOT hide the island.
 fn is_fullscreen_app_active(island_monitor: HMONITOR) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -667,8 +670,22 @@ fn is_fullscreen_app_active(island_monitor: HMONITOR) -> bool {
                 return false;
             }
         }
+        // Standard maximized desktop windows (Electron/Chromium/Win32 apps with titlebar or resize
+        // frame) are NOT exclusive fullscreen even when taskbar auto-hide lets them span rcMonitor.
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let has_chrome = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0;
+        if IsZoomed(fg).as_bool() && has_chrome {
+            return false;
+        }
         let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
+        let got_dwm = DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_dwm && GetWindowRect(fg, &mut r).is_err() {
             return false;
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);

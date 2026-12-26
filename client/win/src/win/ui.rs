@@ -1441,6 +1441,7 @@ fn toggle_always() {
     agent.ear.set_always(always);
     agent.ear.set_listening(false);
     chose_always(always);
+    island::wake();
     post(&ui().tray, WM_REFRESH, 0);
     island::refresh();
 }
@@ -1461,10 +1462,10 @@ fn handle_hotkey(action: HotkeyAction, down: bool, time: u32) {
             let effect = TALK.with(|s| s.borrow_mut().edge(down, time, state.always, state.listening));
             ui().confirming_always.store(effect == TalkEffect::ConfirmAlways, Ordering::Release);
             match effect {
-                TalkEffect::Start => { island::close_hub_if_open(); clear_bubble(); listen(true); }
-                TalkEffect::Stop => listen(false),
+                TalkEffect::Start => { island::close_hub_if_open(); clear_bubble(); listen(true); island::wake(); }
+                TalkEffect::Stop => { listen(false); island::wake(); }
                 TalkEffect::DisableAlways => toggle_always(),
-                TalkEffect::ConfirmAlways => { island::close_hub_if_open(); clear_bubble(); }
+                TalkEffect::ConfirmAlways => { island::close_hub_if_open(); clear_bubble(); island::wake(); }
                 TalkEffect::None => {}
             }
             post(&ui().tray, WM_REFRESH, 0);
