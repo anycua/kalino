@@ -2,7 +2,7 @@
 //! hears whether someone is speaking, Smart Turn v3.2 (BSD-2-Clause) whether they have finished their turn. Silero
 //! takes 512 samples at a time (32 ms) and keeps its state between them, so each utterance gets a fresh stream; a 160
 //! ms window counts as speech by its loudest chunk. Smart Turn hears the last 8 s up to now (zeros in front when
-//! shorter), as Whisper's log-mel features. The endpointer waits PAUSE quiet windows (0.96 s) before it asks Smart
+//! shorter), as Whisper's log-mel features. The endpointer waits PAUSE quiet windows (0.64 s) before it asks Smart
 //! Turn.
 
 use crate::endpoint::Judge;
@@ -12,7 +12,7 @@ use crate::onnx::{floats, Inputs, Net};
 use ort::value::Tensor;
 use std::sync::Arc;
 
-pub const PAUSE: usize = 6;          // quiet windows before Smart Turn is asked (0.96 s)
+pub const PAUSE: usize = 4;          // 640 ms before asking Smart Turn, after speculative final
 pub const VAD_STEP: usize = 512;     // Silero's step at 16 kHz
 pub const CONTEXT: usize = 64;       // samples of the previous step it sees again
 pub const SECONDS: usize = 8;        // Smart Turn hears the last 8 s

@@ -100,7 +100,7 @@ pub struct Asked {
 impl Default for Asked {
     fn default() -> Asked {
         Asked { api: String::new(), model: String::new(), model_url: String::new(), key_file: String::new(),
-                no_mic: false, threads: 4, port: 0, out: String::new(), settled: false, session: start_session() }
+                no_mic: false, threads: kalino_voice::hear::default_threads() as i64, port: 0, out: String::new(), settled: false, session: start_session() }
     }
 }
 
@@ -176,7 +176,7 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
     };
     let mut asked = asked.clone();
     if asked.session.speech_source(!asked.no_mic) == crate::session::SpeechSource::Embedded {
-        asked.session.stt = crate::providers::stt(&providers_file(), &asked.session.stt)?;
+        crate::providers::speech(&providers_file(), &mut asked.session)?;
     }
     behind(&asked, &key, &out, agent, engine)
 }
@@ -322,7 +322,7 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         session.mic = agent.url();
         let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
             .map(py::str_of).collect();
-        session.hotwords = own::vocabulary(&dock);
+        session.hotwords.extend(own::vocabulary(&dock));
     }
     Ok(engine.start(Begun { session, agent: agent.clone(), kind, cfg, voice, ears }))
 }
@@ -335,7 +335,7 @@ const NO_EARS_NOW: &str = "Speech recognition is not here this time: type what t
 /// Whether a start that only reads what is typed has nothing to read: off a terminal, with nothing put after the
 /// command (`text`; said so).
 pub fn untyped(text: &str) -> bool {
-    if !text.is_empty() || screen::input_tty() {
+    if cfg!(windows) || !text.is_empty() || screen::input_tty() {
         return false;
     }
     say(&tr("Typing only: put what to do after it: kalino --no-mic \"open the calculator\"", &[]));

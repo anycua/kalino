@@ -94,6 +94,7 @@ pub fn build_parser_for(data: &Path) -> Parser {
     so.arg(&["--no-mic"]).store_true().help("no microphone: only what is typed here");
     so.arg(&["--qvoice"]).help("use a QVoice gateway instead of loading local speech recognition");
     speech_switches(so);
+    so.arg(&["--hotwords"]).metavar("WORDS").kind(WORDS).help("comma-separated technical terms, before application names");
     so.arg(&["--fast"]).store_true().help("request ChatGPT priority service for this run");
     so.arg(&["--no-fast"]).store_true().help("use standard ChatGPT service for this run");
     so.arg(&["--think"]).choices(&["on", "off", "auto"]).help("as kalino live --think");
@@ -146,13 +147,16 @@ pub fn build_parser_for(data: &Path) -> Parser {
     hp.arg(&["--metrics"]).store_true().help("print ASR stage timings");
     hp.arg(&["--host"]).help("127.0.0.1 if left out");
     hp.arg(&["--port"]).help("8895 if left out");
-    hp.arg(&["--threads"]).help("CPU threads for recognition (4 if left out)");
+    hp.arg(&["--threads"]).help("CPU threads for recognition (automatic, 4-8 by default)");
     ap
 }
 
 const DEVICES: &[&str] = &["cpu", "directml", "cuda"];
 
 fn speech_switches(p: &mut Parser) {
+    p.arg(&["--voice-preset"]).choices(&["qwen3-0.6b","qwen3-1.7b","groq","openai","siliconflow"])
+        .help("local Qwen3 (1.7B downloads 2.4 GB), or cloud STT via GROQ_API_KEY, OPENAI_API_KEY or SILICONFLOW_API_KEY");
+    p.arg(&["--no-cua"]).store_true().help("disable local cua-driver tools");
     p.arg(&["--voice-device"]).choices(DEVICES).help("frontend and encoder device (default cpu)");
     p.arg(&["--voice-decoder-device"]).choices(DEVICES).help("decoder device (default cpu)");
     p.arg(&["--voice-model-dir"]).metavar("PATH").help("local Qwen3-ASR ONNX directory");
@@ -173,6 +177,7 @@ fn stt(ns: &Namespace) -> crate::stt::Config {
 
 fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
     speech_switches(lp);
+    lp.arg(&["--threads"]).kind(INT).help("CPU threads for speech recognition");
     lp.arg(&["text"]).nargs(Nargs::Maybe).help("what to do (typed); leave out with --voice");
     lp.arg(&["--voice"]).append()
         .help("say it instead: a recording (runs/live/voice/<voice>/<line>.wav) fed to the recognizer in real time; \
@@ -399,7 +404,9 @@ pub fn options(ns: &Namespace) -> Options {
     let d = Options::default();
     Options {
         text: text(ns, "text", &d.text), voice: list(ns, "voice", &d.voice), then: list(ns, "then", &d.then),
-        local_asr: local_asr(ns), stt: stt(ns),
+        local_asr: local_asr(ns), stt: stt(ns), voice_preset: text(ns, "voice_preset", ""),
+        voice_threads: number(ns, "threads", kalino_voice::hear::default_threads() as i64).max(1) as usize,
+        no_cua: ns.get("no_cua").is_some_and(Value::flag),
         fast: fast(ns), reasoning: reasoning(ns, &d.effort),
         gap: real(ns, "gap", d.gap), qvoice: text(ns, "qvoice", &d.qvoice), context: text(ns, "context", &d.context),
         hotwords: list(ns, "hotwords", &d.hotwords), open_mic: ns.get("open_mic").is_some_and(Value::flag),
@@ -453,7 +460,10 @@ pub fn asked(ns: &Namespace) -> Asked {
         text: list(ns, "text", &[]).join(" "), think: text(ns, "think", &s.think), early: text(ns, "early", &s.early),
         ahead: number(ns, "ahead", s.ahead), hold: real(ns, "hold", s.hold), hold_by_ear: !given(ns, "hold"),
         fast: fast(ns), reasoning: reasoning(ns, &s.effort), qvoice: text(ns, "qvoice", ""),
-        local_asr: local_asr(ns), stt: stt(ns),
+        local_asr: local_asr(ns), stt: stt(ns), voice_preset: text(ns, "voice_preset", ""),
+        voice_threads: number(ns, "threads", kalino_voice::hear::default_threads() as i64).max(1) as usize,
+        no_cua: ns.get("no_cua").is_some_and(Value::flag),
+        hotwords: list(ns,"hotwords",&s.hotwords),
         effort: text(ns, "effort", &s.effort),
         dangerously_skip_approvals: list(ns, "dangerously_skip_approvals", &s.dangerously_skip_approvals),
         check_done: number(ns, "check_done", s.check_done), think_cap: number(ns, "think_cap", s.think_cap),

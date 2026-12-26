@@ -29,7 +29,7 @@ const MOVES: [&str; 10] = ["left_click_drag", "mouse_move", "left_mouse_down", "
 
 /// Whether this planner runs a call of this name.
 pub fn member(name: &str) -> bool {
-    click_of(name).is_some() || MOVES.contains(&name) || name == open_app_tool().name || name == stay_quiet_tool().name
+    kalino_base::protocol::LOCAL_TOOLS.contains(&name) || click_of(name).is_some() || MOVES.contains(&name) || name == open_app_tool().name || name == stay_quiet_tool().name
 }
 
 /// The request's thinking setting. With thinking off: Haiku 5.5 takes it disabled; Sonnet 5.5 refuses that and thinks
@@ -141,6 +141,7 @@ fn steps(name: &str, inp: &Json, sx: f64, sy: f64, width: f64, height: f64) -> R
             out
         }
         "wait" => vec![step("wait", Json::from_iter([("seconds".to_string(), json!(wait_seconds(inp.get("duration"))))]))],
+        _ if kalino_base::protocol::LOCAL_TOOLS.contains(&name) => vec![step(name,inp.clone())],
         _ if name == open_app_tool().name => open_app(inp).into_iter().collect(),
         _ => vec![],
     })

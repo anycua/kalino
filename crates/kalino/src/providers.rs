@@ -122,6 +122,51 @@ pub const DEFINED: &str = "providers";
 pub const RESERVED: [&str; 3] = ["use", DEFINED, "stt"];
 
 /// A CLI URL selects a separate endpoint. Never forward a stored endpoint's key to a new host.
+pub fn speech(store: &Path, o: &mut crate::session::Options) -> Result<(), SettingsError> {
+    let settings = settings(store)?;
+    let section = settings.get("stt").unwrap_or(&Value::Null);
+    let explicit = !o.voice_preset.is_empty();
+    let saved = section.get("enabled") != Some(&Value::Bool(false)) && o.stt.url.is_empty()
+        && o.local_asr.model_dir.is_none() && !explicit;
+    let name = if saved { section["preset"].as_str().unwrap_or("") } else { &o.voice_preset };
+    if name.is_empty() {
+        if saved || !o.stt.url.is_empty() { o.stt = stt(store, &o.stt)?; }
+        return Ok(());
+    }
+    let catalog: Value = serde_json::from_str(kalino_voice::models::MODELS).expect("voice presets");
+    let preset = &catalog["presets"][name];
+    if preset.is_null() { return Err(SettingsError(format!("Unknown STT preset: {name}"))); }
+    if let Some(url) = preset["url"].as_str() {
+        if o.local_asr.model_dir.is_some() || !o.stt.url.is_empty() {
+            return Err(SettingsError("Choose a cloud preset or a custom endpoint/model directory".into()));
+        }
+        o.stt.url = url.into();
+        for (key, dest) in [("model",&mut o.stt.model),("key_env",&mut o.stt.key_env)] {
+            if dest.is_empty() {
+                *dest = section[key].as_str().filter(|_| saved).unwrap_or_else(||preset[key].as_str().unwrap()).into();
+            }
+        }
+        if saved { o.stt.language = section["language"].as_str().map(str::to_owned); }
+        o.stt.endpoint().map_err(SettingsError)?;
+    } else {
+        if !o.stt.url.is_empty() { return Err(SettingsError("Local preset conflicts with --stt-url".into())); }
+        if saved {
+            o.local_asr.model_dir = section["model_dir"].as_str().filter(|s| !s.is_empty()).map(Into::into);
+            for (key, dest) in [("device",&mut o.local_asr.encoder_backend),("decoder_device",&mut o.local_asr.decoder_backend)] {
+                if let Some(device) = section[key].as_str() {
+                    *dest = kalino_voice::onnx::ExecutionBackend::parse(device, 0).map_err(SettingsError)?;
+                }
+            }
+        }
+        if o.local_asr.model_dir.is_none() {
+            if let Some(key) = preset["model"].as_str().filter(|k| *k != "recognizer") {
+                o.local_asr.model_dir = Some(kalino_voice::models::model(key).snapshot(""));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn stt(store: &Path, cli: &crate::stt::Config) -> Result<crate::stt::Config, SettingsError> {
     let mut config = cli.clone();
     let settings = settings(store)?;

@@ -376,7 +376,9 @@ fn matches(e: &Element, want: &Value) -> bool {
 pub use agent::KINDS as ACTION_KINDS;
 
 /// Aimed at the focused window: void once focus moves elsewhere.
-pub const WINDOW_BOUND: &[&str] = &["press", "select", "set_value", "keys", "click", "move", "drag", "type", "scroll",
+pub const LOCAL_TOOLS: &[&str] = &["run_command","clipboard","open_url","cua_inspect","cua_act","cua_browser"];
+
+pub const WINDOW_BOUND: &[&str] = &["run_command","clipboard","open_url","cua_act","press", "select", "set_value", "keys", "click", "move", "drag", "type", "scroll",
     "key_down", "key_up", "mouse_down", "mouse_up"];
 /// Their target is an element ref from the observation.
 pub const ELEMENT_BOUND: &[&str] = &["press", "select", "set_value"];
@@ -641,7 +643,7 @@ pub fn check_decision(d: &Decision) -> String {
         return String::new();
     }
     let Some(s) = &d.step else { return "act without a step".into() };
-    if !ACTION_KINDS.contains(&s.kind.as_str()) {
+    if !ACTION_KINDS.contains(&s.kind.as_str()) && !LOCAL_TOOLS.contains(&s.kind.as_str()) {
         return format!("unknown action {}", py::repr_str(&s.kind));
     }
     if s.kind == "seq" {
@@ -1148,7 +1150,7 @@ impl Overlay {
     pub const ONLINE: &'static str = "Back online";
 }
 
-pub const SHOW_STATUSES: &[&str] = &[Overlay::LISTENING, Overlay::ACTING, Overlay::CHOOSING, Overlay::DONE,
+pub const SHOW_STATUSES: &[&str] = &["Thinking", Overlay::LISTENING, Overlay::ACTING, Overlay::CHOOSING, Overlay::DONE,
     Overlay::PAUSED, Overlay::HALTED, Overlay::RESUMED, Overlay::STOPPED, Overlay::STUCK, Overlay::OFFLINE,
     Overlay::ONLINE];
 /// A note's tone, for its colour and icon: how to, done, under way, went wrong.
@@ -1167,6 +1169,10 @@ fn show_status<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Show {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub meta: Option<Value>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub ask: Option<Value>,
     /// one of SHOW_STATUSES
     #[serde(deserialize_with = "show_status")]
     pub status: String,

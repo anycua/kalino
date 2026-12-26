@@ -749,6 +749,8 @@ impl Desktop for AgentDesktop {
             return Ok(());
         }
         let mut body = json!({"state": e.status, "status": lang::tr(&e.status, &[]), "label": e.label});
+        if let Some(meta) = &e.meta {body["meta"]=meta.clone();}
+        if let Some(ask) = &e.ask {body["ask"]=ask.clone();}
         if let Some(f) = &e.frame {
             body["box"] = json!([f.x, f.y, f.w, f.h]);
         }

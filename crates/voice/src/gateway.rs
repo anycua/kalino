@@ -262,10 +262,14 @@ fn over(o: &Over) -> Value {
 
 /// An open microphone: every turn heard in it, until the client says it has ended.
 fn microphone(ws: &mut Socket, ears: &Ears, start: &Value) -> Result<(), String> {
-    if ears.recognizer.is_some() {
-        Utterance::begin(ears, start)?;          // the context read now: the first turn does not wait for it
-    }
-    let mut turns = Turns::new(|| Endpointer::new((ears.judges)(), PAUSE, THETA, HOLD));
+    // Final-only services submit each utterance once. Preserve their full
+    // silence tail so a hesitation cannot trigger a second cloud request.
+    let (pause,hold) = if ears.recognizer.is_some() && !Utterance::begin(ears,start)?.take.on_lull() {
+        (6,9)
+    } else {
+        (PAUSE,HOLD)
+    };
+    let mut turns = Turns::new(|| Endpointer::new((ears.judges)(), pause, THETA, hold));
     let mut utt: Option<Utterance> = None;       // the turn under way; none once it failed
     let mut echo = (start["channels"] == 2).then(Canceller::new);
     send(ws, json!({"type": "ready", "turns": true}))?;

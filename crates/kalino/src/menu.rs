@@ -111,6 +111,7 @@ pub struct Providers<P> {
     pub known: (String, Cfg),
     tune: Option<Box<dyn Fn(InferencePreferences) + Send>>,
     disconnect: Option<Box<dyn Fn() + Send>>,
+    input: Option<Box<dyn Fn(&Value) + Send>>,
     active_model: String,
     signin: Option<Box<dyn Pending>>,
     plan: Plan,
@@ -164,7 +165,7 @@ impl<P> Providers<P> {
         let mut menu = Providers { store: store.into(), plan_store: plan_store.into(), settings, given, choices: Map::new(),
                                    email: String::new(), note: String::new(), tone: String::new(),
                                    known: (String::new(), Cfg::new()), signin: None, plan: Plan::default(), desk: None,
-                                   none: None, make, hand, tune: None, disconnect: None, active_model: value(cfg, "model"),
+                                   none: None, make, hand, tune: None, disconnect: None, input: None, active_model: value(cfg, "model"),
                                    list, say };
         menu.known = menu.kept();
         Ok(menu)
@@ -180,6 +181,11 @@ impl<P> Providers<P> {
         self.given.insert("chatgpt".into(), Value::Object(own));
         self.tune = Some(Box::new(tune));
         self.disconnect = Some(Box::new(disconnect));
+        self
+    }
+
+    pub fn input(mut self, f: impl Fn(&Value) + Send + 'static) -> Self {
+        self.input = Some(Box::new(f));
         self
     }
 
@@ -362,6 +368,10 @@ impl<P> Providers<P> {
     pub fn handle(&mut self, e: &Value) -> Result<(), SettingsError> {
         let kind = e.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
         let what = e.get("kind").and_then(Value::as_str).unwrap_or("");
+        if matches!(what, "typed" | "resume" | "answer") {
+            if let Some(f) = &self.input { f(e); }
+            return Ok(());
+        }
         if matches!(what, "logout_chatgpt" | "switch_chatgpt") {
             crate::providers::log_out_chatgpt(&self.plan_store)?;
             if let Some(disconnect) = &self.disconnect { disconnect(); }

@@ -23,6 +23,11 @@ use std::sync::{Arc, Mutex};
 pub const BINS: usize = 128;       // mel bins
 pub const BLOCK: usize = 100;      // log-mel frames per block of the convolutional front end (1 s)
 pub const STEP: f64 = 0.4;         // seconds of new audio before the next partial decode
+
+/// Start-to-start spacing. Reserve half a decode for endpoint work on slow hosts.
+pub fn partial_interval(seconds: f64) -> f64 {
+    STEP.max(seconds * 1.5)
+}
 pub const FIRST: f64 = 0.5;        // no decode before this much audio
 pub const UNFIXED: f64 = 4.0;      // past this much audio a partial keeps the last one's tokens but its last ROLLBACK
 pub const ROLLBACK: usize = 5;
@@ -367,6 +372,7 @@ pub struct Spoken {
     model: Arc<Qwen3Asr>,
     pcm: Mutex<Vec<i16>>,
     decoded: AtomicUsize,                // samples the last decode began with
+    interval: AtomicUsize,
     prompt_len: usize,
     answer: Vec<u32>,
     words: Vec<String>,
@@ -399,6 +405,7 @@ impl Spoken {
             prompt_len, answer, words, hot,
             pcm: Mutex::new(Vec::new()),
             decoded: AtomicUsize::new(0),
+            interval: AtomicUsize::new((STEP * SR as f64) as usize),
             voided: AtomicU64::new(0),
             running: Mutex::new(None),
             state: Mutex::new(State { kv, raw: Vec::new(), convs: Vec::new(), draft: Vec::new() }),
@@ -419,7 +426,7 @@ impl Spoken {
     /// Whether a partial decode would see enough new audio.
     pub fn due(&self) -> bool {
         let n = self.samples();
-        n as f64 >= FIRST * SR as f64 && (n - self.decoded.load(Ordering::SeqCst).min(n)) as f64 >= STEP * SR as f64
+        n as f64 >= FIRST * SR as f64 && n.saturating_sub(self.decoded.load(Ordering::SeqCst)) >= self.interval.load(Ordering::SeqCst)
     }
 
     /// End decode number `n`, running or yet to begin: it fails with Cancelled. The ones after it go on.
@@ -523,7 +530,11 @@ impl Spoken {
             eprintln!("ASR last={last} conv_ms={:.2} enc_ms={:.2} dec_ms={:.2} total_ms={:.2}",
                       ms(encoded - began), ms(decoded - encoded), ms(end - decoded), ms(end - began));
         }
-        Ok(text)
+        if !last {
+            let elapsed = began.elapsed().as_secs_f64();
+            self.interval.store((partial_interval(elapsed) * SR as f64) as usize, Ordering::SeqCst);
+        }
+        Ok(if last { crate::words::polished(&text, &self.words) } else { text })
     }
 
     /// Encoded audio and the instant the frontend (including mel extraction) finished.
@@ -581,7 +592,7 @@ impl Spoken {
     fn hotwords(&self, st: &mut State, mut out: Vec<u32>, rows: &[Vec<f32>], at: usize, stop: &Arc<RunOptions>)
                 -> Result<Vec<u32>, String> {
         let m = &*self.model;
-        let known: Vec<String> = self.hot.iter().map(|(w, _)| letters(w)).collect();
+        let known: Vec<String> = self.words.iter().map(|w| letters(w)).filter(|s| !s.is_empty()).collect();
         let mut tried: BTreeMap<usize, Vec<(&str, &[u32])>> = BTreeMap::new();
         for k in 0..out.len() {
             for (word, h) in &self.hot {
@@ -608,7 +619,11 @@ impl Spoken {
                         continue;
                     }
                     let replaced = letters(&m.text(&out[k..j]));
-                    let bonus = if known.iter().any(|w| replaced.contains(w.as_str())) { 0.0 } else { HOT_BONUS };
+                    // A short app name embedded in a longer Latin word is not a hit.
+                    // Preserve complete hotwords and don't replace punctuation with speech.
+                    if replaced.is_empty() { continue; }
+                    let bonus = if known.iter().any(|w| replaced == *w ||
+                        (!w.is_ascii() && replaced.contains(w.as_str()))) { 0.0 } else { HOT_BONUS };
                     alts.push((alt, bonus));
                 }
             }

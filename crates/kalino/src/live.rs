@@ -218,7 +218,7 @@ fn machine_of(health: &Map<String, Value>) -> Machine {
     let shortcuts = health.get("shortcuts").and_then(Value::as_array).into_iter().flatten()
         .map(|v| Shortcut { keys: text(v, "keys"), does: text(v, "does"), off: v.get("off") == Some(&json!(true)) })
         .filter(|s| !s.keys.is_empty() && !s.does.is_empty()).take(20).collect();
-    Machine { platform, apps: health.get("apps") == Some(&json!(true)), shortcuts }
+    Machine { platform, apps: health.get("apps") == Some(&json!(true)), shortcuts, ..Machine::default() }
 }
 
 /// A file's text, its ends trimmed (a token).
@@ -523,10 +523,7 @@ pub fn live(mut o: Options) -> i32 {
     };
     // heard by the ears in this process (kalino start's way), unless --qvoice names a gateway
     if o.speech_source(said.is_some()) == SpeechSource::Embedded {
-        o.stt = match crate::providers::stt(&store, &o.stt) {
-            Ok(stt) => stt,
-            Err(e) => return fail(e.0),
-        };
+        if let Err(e) = crate::providers::speech(&store, &mut o) { return fail(e.0); }
         if !o.stt.url.is_empty() { eprintln!("{}", o.stt.notice()); }
     }
     let heard = match (o.speech_source(said.is_some()), said) {
@@ -534,7 +531,7 @@ pub fn live(mut o: Options) -> i32 {
         (SpeechSource::Gateway(url), Some(said)) => {
             Some(Heard { hearer: Hearer::At(url), said, opened: Mutex::default() })
         }
-        (SpeechSource::Embedded, Some(said)) => match crate::hearing::load_with(EARS_THREADS, &crate::hearing::Coming::default(),
+        (SpeechSource::Embedded, Some(said)) => match crate::hearing::load_with(o.voice_threads, &crate::hearing::Coming::default(),
                                                  &crate::hearing::Wanted::yes(), &o.local_asr, &o.stt) {
             Ok(ears) => Some(Heard { hearer: Hearer::Here(ears), said, opened: Mutex::default() }),
             Err(why) => return fail(why),
@@ -562,7 +559,9 @@ fn started(begun: Begun) -> i32 {
         }
     };
     let health = desk.health().unwrap_or_default();
-    let machine = machine_of(&health);
+    let mut machine = machine_of(&health);
+    machine.local = cfg!(windows);
+    machine.cua = kalino_desktop::cua::available(machine.local && !session.no_cua);
     let played = health.get("played") == Some(&json!(true));
     let mut unopened = None;
     let hearer = match session.speech_source(voice) {
@@ -637,7 +636,7 @@ fn run(r: Run) -> i32 {
     };
     let typed = std::io::stdin().is_terminal() && (!o.mic.is_empty() || o.conversation);   // the user types to it too
     let then = if recordings > 0 { recordings - 1 } else { o.then.len() };   // recordings: the rest of them are then's
-    let one_after_another = then > 0 || listened || typed && o.text.is_empty();
+    let one_after_another = then > 0 || listened || (typed || r.machine.local) && o.text.is_empty();
     let asks: Vec<String> = ACT_KINDS.iter().filter(|k| !o.dangerously_skip_approvals.iter().any(|s| s == *k))
         .map(|k| k.to_string()).collect();
     let (hold, hold_by_ear) = holds(o, r.heard.as_ref().map(|h| &h.said));
@@ -660,9 +659,13 @@ fn run(r: Run) -> i32 {
     } else {
         Arc::new(Timeline::new(Some(Echo::Terminal(terminal.clone()))))
     };
+    let mut effective = r.first.1.clone();
+    effective.extend(inference_overrides(o));
     let mut live = match Live::new(r.desk.clone(), r.made.planner.clone(), Box::new(Core::new(LIVE_SESSION, config, None)),
                                    &r.out.join("trace.jsonl"), Setup { look: o.look, enter: typed, view, watcher, prefill,
                                                                        hold_by_ear, stream_acts: o.stream_acts,
+                                                                       local: r.machine.local, cua: r.machine.cua,
+                                                                       preferences: menu::preferences(&effective),
                                                                        blind: o.blind, ..Setup::default() }) {
         Ok(l) => l,
         Err(e) => {
@@ -844,7 +847,8 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
                                  Path::new(&o.chatgpt_store), said()) {
         Ok(m) => {
             let (runtime, history) = (live.s.clone(), made.clone());
-            m.on(r.desk.clone()).inference(inference_overrides(o), move |p| runtime.use_preferences(p), move || {
+            let input = live.s.clone();
+            m.on(r.desk.clone()).input(move |e| input.inbox(e)).inference(inference_overrides(o), move |p| runtime.use_preferences(p), move || {
                 for m in history.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     if m.name == "ChatGPTPlanner" { m.planner.disconnect(); }
                 }

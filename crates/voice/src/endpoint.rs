@@ -11,7 +11,7 @@ pub const QUIET: f64 = 0.35;         // a window whose speech probability is bel
 pub const LULL: usize = 2;           // quiet windows that make a lull (0.32 s): the user may have finished (turns)
 pub const NEED: usize = 3;           // quiet windows before asking whether the turn is over (0.48 s)
 pub const THETA: f64 = 0.5;
-pub const HOLD: usize = 9;           // quiet windows that end the turn whatever the judge says (1.44 s)
+pub const HOLD: usize = 8;           // 1.28 s hard limit when Smart Turn remains uncertain
 
 /// Answers the endpointer's two questions.
 pub trait Judge {

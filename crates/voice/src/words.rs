@@ -53,7 +53,7 @@ fn spaced(text: &str, marks: &str) -> usize {
 pub fn context<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
     let mut kept: Vec<&str> = Vec::new();
     for w in words.into_iter().map(str::trim).filter(|w| !w.is_empty()) {
-        if !kept.contains(&w) {
+        if !kept.iter().any(|s| s.eq_ignore_ascii_case(w)) {
             kept.push(w);
         }
     }
@@ -152,4 +152,36 @@ pub fn sounds(text: &str) -> usize {
 /// alone have in common.
 pub fn letters(text: &str) -> String {
     text.to_lowercase().chars().filter(|c| c.is_letter() || c.is_number()).collect()
+}
+
+/// Speech only. Never drop short commands, numbers, or a filler followed by a request.
+pub fn filler(text: &str) -> bool {
+    let s = letters(text);
+    let mut rest = s.as_str();
+    while !rest.is_empty() {
+        let Some(next) = ["嗯","啊","呃","哦","噢","唔","额","那个","呐","uhm","uh","umm","um","hmm","hm","erm"]
+            .iter().find_map(|w| rest.strip_prefix(w)) else { return false };
+        rest = next;
+    }
+    true
+}
+
+/// Keep punctuation in paths, numbers and Latin names intact.
+pub fn polished(text: &str, words: &[String]) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_alphanumeric() {
+            let mut token = c.to_string();
+            while chars.peek().is_some_and(char::is_ascii_alphanumeric) {
+                token.push(chars.next().unwrap());
+            }
+            let named = words.iter().find(|w| w.len() >= 3 && w.eq_ignore_ascii_case(&token)
+                && w.bytes().any(|b| b.is_ascii_uppercase()));
+            out.push_str(named.map_or(&token, |w| w));
+        } else if out.ends_with(|x| ('\u{3400}'..='\u{9fff}').contains(&x)) {
+            out.push(match c { ',' => '，', '?' => '？', '!' => '！', '.' if chars.peek().is_none() => '。', _ => c });
+        } else { out.push(c); }
+    }
+    out
 }

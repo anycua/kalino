@@ -367,6 +367,7 @@ pub struct Core {
     check_failures: i64,
     /// A refused step put to the user, while their answer is awaited.
     pub(crate) asked: Option<Asked>,
+    ask_id: String,
     /// When it was put, and whether an utterance was under way then: that one answers nothing (final_words).
     asked_at: Num,
     asked_across: bool,
@@ -439,7 +440,7 @@ impl Core {
             pieces: false, began: String::new(),
             writing: None, after: None, later: vec![], used: false, probing: None, held: None, bar, acting: None,
             unsettled: None, early_reply: None, want_cycle: false, timer: None, holding: None, checking: None,
-            check_failures: 0, asked: None, asked_at: Num::Float(0.0), asked_across: false,
+            check_failures: 0, asked: None, ask_id: String::new(), asked_at: Num::Float(0.0), asked_across: false,
             yes: None, consent: Default::default(), answering: None, after_answer: None,
             back_to: String::new(),
             returning: String::new(), with_it: Num::Float(f64::NEG_INFINITY), whose: vec![], ours: String::new(),
@@ -452,7 +453,14 @@ impl Core {
     }
 
     pub fn handle(&mut self, ev: &Event) -> Vec<Effect> {
-        let out = self.handled(time(ev), matches!(ev, Event::Typed(_) | Event::Control(_)), |c| c.dispatch(ev));
+        let pending = self.asked.is_some();
+        if matches!(ev, Event::Control(c) if matches!(c.kind.as_str(),"cancel"|"stop"|"halt"|"resume")) {
+            self.asked = None;
+            self.yes = None;
+            self.answering = None;
+        }
+        let mut out = self.handled(time(ev), matches!(ev, Event::Typed(_) | Event::Control(_)), |c| c.dispatch(ev));
+        if pending && self.asked.is_none() { out.insert(0, clear_ask()); }
         self.timed(time(ev), &out);
         out
     }
@@ -670,6 +678,9 @@ impl Core {
     /// Words heard while a long reply is written wait for it (keep_long; see handle), unless they say stop. One that
     /// has only thought so far (thinking) is no long one: they void it, and the step is planned again with them.
     fn speech(&mut self, ev: &Speech) -> Vec<Effect> {
+        if !ev.text.is_empty() && kalino_voice::words::filler(&ev.text) {
+            return self.speech(&Speech { text: String::new(), ..ev.clone() });
+        }
         if self.writing.is_none() && self.after.is_none() {
             let long = self.cfg.keep_long.f() != 0.0 && self.planning.is_some() && !self.plan_partial && !self.paused
                 && !self.cancelled && ev.t - self.plan_at >= self.cfg.keep_long && !self.thinking();
@@ -1155,8 +1166,44 @@ impl Core {
     fn left_to_user(&mut self, t: Num, why: &str, step: Step, window: &str, on: &str) -> Vec<Effect> {
         self.asked_at = t;
         self.asked_across = self.speaking;
+        let mut nonce = [0u8;16];
+        self.ask_id = if getrandom::fill(&mut nonce).is_ok() {format!("{:032x}",u128::from_le_bytes(nonce))} else {String::new()};
+        let kind = kalino_judge::safety::approval_kind(&step,why);
+        let preview = serde_json::Value::Object(step.args.clone()).to_string();
+        let target = if step.target.is_empty() {window} else {&step.target};
+        let card = serde_json::json!({"id":self.ask_id,"kind":kind,"why":why,"target":target,"preview":preview});
         self.asked = Some((why.into(), step, window.into(), on.into()));
-        self.stuck(&tr("Needs your yes: {why}", &[("why", why)]), &asking(why))
+        let mut out = self.stuck(&tr("Needs your yes: {why}", &[("why", why)]), &asking(why));
+        for e in &mut out {
+            if let Effect::Show(s) = e {
+                if s.status == Overlay::STUCK && !self.ask_id.is_empty() { s.ask = Some(card.clone()); }
+            }
+        }
+        out
+    }
+
+    /// Inline replies are consumed on the core thread. Reuse the frozen step,
+    /// not arguments from the UI. The live gate checks focus again at dispatch.
+    pub fn inline_answer(&mut self, t: Num, id: &str, yes: bool) -> Vec<Effect> {
+        if id.is_empty() || self.ask_id != id || self.asked.is_none() || self.status != "stuck" || self.cancelled ||
+            self.speaking || self.asked_across || self.acting.is_some() { return vec![]; }
+        let asked = self.asked.take().unwrap();
+        let mut out = vec![clear_ask()];
+        if !yes || self.obs.as_ref().map(|o| &o.focused) != Some(&asked.2) {
+            out.extend(self.stop());
+            return out;
+        }
+        let step = asked.1.clone();
+        let el = self.element_of(&step);
+        if ELEMENT_BOUND.contains(&step.kind.as_str()) && el.is_none() {
+            out.extend(self.stop());
+            return out;
+        }
+        out.extend(self.bump(Some(false), false));
+        self.status = "working";
+        self.yes = Some(asked);
+        out.extend(self.send(t,step,self.version,el));
+        out
     }
 
     /// Why the step may not run (judge's safety), or "": the step the user was asked about and said yes to may.
@@ -1723,7 +1770,7 @@ impl Core {
             self.status = "choosing";
             let text = if d.text.is_empty() { lx::choose_prompt(d.candidates.len(), "", "") } else { d.text.clone() };
             return vec![Effect::Show(Show { status: Overlay::CHOOSING.into(), label: d.text.clone(), frame: None,
-                                            candidates: d.candidates.clone() }),
+                                            candidates: d.candidates.clone(), ..Show::default() }),
                         say(&text)];
         }
         if self.let_by_model(&d, version) {
@@ -1879,7 +1926,7 @@ impl Core {
         // No timer: the executor always answers (done, failed on its own timeout, or the link drops), and until it
         // has, the step may still be running, so nothing else is sent (a step sent again would run twice).
         vec![Effect::Show(Show { status: Overlay::ACTING.into(), label: lx::caption(&a.kind, &a.target, &a.args, &a.label),
-                                 frame: a.frame, candidates: vec![] }),
+                                 frame: a.frame, candidates: vec![], ..Show::default() }),
              Effect::Dispatch(Dispatch { action: a })]
     }
 
@@ -2421,7 +2468,11 @@ fn start_timer(name: &str, at: Num) -> Effect {
 }
 
 fn show(status: &str, label: &str) -> Effect {
-    Effect::Show(Show { status: status.into(), label: label.into(), frame: None, candidates: vec![] })
+    Effect::Show(Show { status: status.into(), label: label.into(), ..Show::default() })
+}
+
+fn clear_ask() -> Effect {
+    Effect::Show(Show {status:Overlay::LISTENING.into(),ask:Some(serde_json::Value::Null),..Show::default()})
 }
 
 fn say(text: &str) -> Effect {

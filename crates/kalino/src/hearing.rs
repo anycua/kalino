@@ -606,7 +606,11 @@ pub fn load_with(threads: usize, coming: &Coming, wanted: &Wanted, local: &Local
     let still = || if wanted.refused() { Err(NOT_WANTED.to_string()) } else { Ok(()) };
     let remote = !stt.url.is_empty();
     if remote { OpenAiSttTake::new(stt, "", "")?; }
-    let models = kalino_voice::hear::models(remote || local.model_dir.is_some());
+    let mut models = kalino_voice::hear::models(remote || local.model_dir.is_some());
+    let large = kalino_voice::models::model("recognizer_large");
+    if !remote && local.model_dir.as_ref() == Some(&large.snapshot("")) {
+        models.insert(0,large);
+    }
     get(&models, coming, wanted)?;
     still()?;
     let listener = Arc::new(Listener::load().map_err(|why| did_not_start(&why))?);
@@ -658,7 +662,7 @@ pub fn hear_with(host: &str, port: &str, threads: &str, local: &LocalAsr) -> i32
     }
     let given = |v: &str| (!v.is_empty()).then(|| v.to_string());
     let (host, port) = kalino_voice::hear::place(given(host).as_deref(), given(port).as_deref());
-    match served(&host, port, threads.parse().unwrap_or(4), local) {
+    match served(&host, port, threads.parse().unwrap_or_else(|_| kalino_voice::hear::default_threads()).max(1), local) {
         Ok(()) => 0,
         Err(why) => {
             eprintln!("kalino-hear: {why}");

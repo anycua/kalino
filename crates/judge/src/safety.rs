@@ -110,6 +110,14 @@ pub fn same_act(why: &str, yes: &str) -> bool {
     !why.is_empty() && py::casefold(why) == py::casefold(yes)
 }
 
+pub fn approval_kind(step:&Step,why:&str)->&'static str {
+    if kalino_base::protocol::LOCAL_TOOLS.contains(&step.kind.as_str()) {return "shell"}
+    for kind in ACT_KINDS {
+        if found(kind).is_match(why).unwrap_or(false) || !refuse(step,None,true,&[kind]).is_empty() {return kind}
+    }
+    "shell"
+}
+
 /// A number as Python's math.dist takes it: an int, a float or a bool.
 fn coordinate(v: &Value) -> Option<f64> {
     match v {
@@ -121,6 +129,9 @@ fn coordinate(v: &Value) -> Option<f64> {
 /// Whether two steps do the same: the same kinds on the same target with the same keys and text, each click within
 /// NEAR of the other's (a model asked again aims at the same control a few points off).
 pub fn same_step(a: &Step, b: &Step) -> bool {
+    if kalino_base::protocol::LOCAL_TOOLS.contains(&a.kind.as_str()) {
+        return a.kind == b.kind && a.target == b.target && a.args == b.args;
+    }
     let (pa, pb) = (step_parts(&a.kind, &a.args), step_parts(&b.kind, &b.args));
     if a.kind != b.kind || a.target != b.target || pa.len() != pb.len() {
         return false;
@@ -257,6 +268,17 @@ pub fn for_deleting_alone(click: &Step, el: &Element, asks: &[&str]) -> bool {
 /// menu item that deletes is checked when it is clicked. `asks`: the kinds of act asked about (ACT_KINDS).
 pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]) -> String {
     match step.kind.as_str() {
+        // Never infer read-only semantics from a PowerShell prefix. Only complete
+        // literal queries qualify, even when ordinary UI approvals were disabled.
+        "run_command" => {
+            let command = step.args.get("command").and_then(Value::as_str).unwrap_or("");
+            if ["Get-Process","Get-ChildItem","Get-Location","Get-Date"].iter().any(|s| command.eq_ignore_ascii_case(s)) {
+                String::new()
+            } else { tr("Run PowerShell: {command}", &[("command", command)]) }
+        }
+        "clipboard" => tr("Access the clipboard: {operation}", &[("operation",step.args.get("operation").and_then(Value::as_str).unwrap_or(""))]),
+        "cua_act" => tr("Run background actions: {steps}", &[("steps",&Value::Object(step.args.clone()).to_string())]),
+        "open_url" => tr("Open URL: {url}", &[("url",step.args.get("url").and_then(Value::as_str).unwrap_or(""))]),
         "seq" => {                      // each act in it is named, once: a yes to the batch is a yes to them all
             let mut whys: Vec<String> = Vec::new();
             for (kind, args) in step_parts(&step.kind, &step.args) {

@@ -149,7 +149,7 @@ fn main() {
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let given = |flag: &str| args.iter().any(|a| a == flag);
-    let threads = arg(&args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4);
+    let threads = arg(&args, "--threads").and_then(|t| t.parse().ok()).unwrap_or_else(hear::default_threads).max(1);
     let level = arg(&args, "--optimization").map_or(Ok(()), |level| onnx::optimize_from(&level));
     let option = |flag: &str, default: &str| match arg(&args, flag) {
         Some(v) if !v.starts_with("--") => Ok(v),

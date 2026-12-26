@@ -169,6 +169,7 @@ pub struct CoreState {
 
 /// The core as the runtime drives it: an event in, the effects out, and how it stands after.
 pub trait Machine {
+    fn answer(&mut self,_t:Num,_id:&str,_yes:bool)->Vec<Effect>{vec![]}
     fn handle(&mut self, ev: Event) -> Vec<Effect>;
     fn state(&self) -> CoreState;
     /// The steps so far, which a request read ahead alone needs: kept out of CoreState, which is copied at every
@@ -194,6 +195,7 @@ pub trait Machine {
 }
 
 impl Machine for Core {
+    fn answer(&mut self,t:Num,id:&str,yes:bool)->Vec<Effect>{self.inline_answer(t,id,yes)}
     fn handle(&mut self, ev: Event) -> Vec<Effect> {
         Core::handle(self, &ev)
     }
@@ -546,6 +548,7 @@ pub type Listen = Box<dyn FnOnce(Utterances) -> Result<(), String> + Send>;
 /// What a worker puts on the queue: an event for the core, or a spoken request begun (1) or ended (-1), which the
 /// main thread alone counts, in order with the events.
 pub enum Ev {
+    Answer(String,bool),
     Event(Event),
     /// one more action of a plan's reply, read whole as the reply comes (Setup.stream_acts)
     Streamed(Streamed),
@@ -637,6 +640,8 @@ struct PlannerUpdate {
 
 /// What the main thread and the workers share.
 pub struct Shared {
+    local: bool,
+    cua: bool,
     clock: Arc<dyn Clock>,
     t0: f64,                           // the clock's reading at the run's start
     trace: Mutex<Option<File>>,
@@ -739,6 +744,9 @@ impl Shared {
         self.over.store(true, Ordering::SeqCst);
         let shows = lock(&self.shows).clone();
         if let Some(shows) = shows {
+            if lock(&self.core).asked {
+                shows.put(Some(Show {status:Overlay::STOPPED.into(),ask:Some(Value::Null),..Show::default()}));
+            }
             shows.put(None);
         }
         self.finish();
@@ -822,6 +830,25 @@ impl Shared {
     pub fn interrupt(&self) {
         self.control("cancel");
         self.interrupted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn inbox(&self, e:&Value) {
+        if self.is_over() {return}
+        match input_event(e) {
+            Some(Input::Typed(text))=>{
+                let t=self.now();
+                let first_step=lock(&self.steps).len();
+                lock(&self.requests).push(Request { asked_at:r3(t),first_step,text:Some(text.clone()),..Request::default() });
+                self.typed_words(&text);
+                self.put(Typed{t:t.into(),text});
+            }
+            Some(Input::Resume)=>{
+                let seq=self.control("resume");
+                self.put(Control{t:self.now().into(),kind:"resume".into(),seq});
+            }
+            Some(Input::Answer(id,yes))=>self.events.put(Ev::Answer(id,yes)),
+            None=>{}
+        }
     }
 
     fn put(&self, ev: impl Into<Event>) {
@@ -1016,8 +1043,7 @@ impl Shared {
     /// words in it is nothing).
     fn utterance(self: &Arc<Self>) -> Utterance {
         let started = r3(self.now());
-        self.planner().connect();                  // they have begun to speak: a request is about to come
-        self.desktop.pictures(true);               // and a look after it: its picture is there by the time it comes
+        // Wait for substantive speech before waking the model and desktop capture.
         self.voice(true);
         let line: Arc<Mutex<Option<(usize, String)>>> = Arc::default();     // its request and its line in the panel
         let mut last = String::new();
@@ -1026,9 +1052,12 @@ impl Shared {
             let t = me.now();
             let mut at = lock(&at);
             if at.is_none() {
-                if text.is_empty() {
-                    return;                        // no word yet (or none at all)
+                if kalino_voice::words::filler(text) {
+                    if done { me.heard_out(true); }
+                    return;
                 }
+                me.planner().connect();
+                me.desktop.pictures(true);
                 let mut requests = lock(&me.requests);
                 let first_step = lock(&me.steps).len();
                 let name = format!("u{}", requests.len() + 1);
@@ -1528,6 +1557,28 @@ impl Shared {
         let why = self.admitted(a, after > 0);
         if !why.is_empty() {
             return ("rejected".into(), why, None);
+        }
+        let local = kalino_base::protocol::LOCAL_TOOLS;
+        if step_parts(&a.kind,&a.args).iter().any(|(k,_)|local.contains(&k.as_str())) {
+            if !self.local || !local.contains(&a.kind.as_str()) || (a.kind.starts_with("cua_") && !self.cua) {
+                return ("failed".into(),"Local tool unavailable or mixed batch; call one enabled tool at a time".into(),None);
+            }
+            let step=Step{kind:a.kind.clone(),args:a.args.clone(),..Step::default()};
+            let why=refuse(&step,None,true,&[]);
+            if !why.is_empty() && a.yes!=why {
+                return ("refused".into(),why,None);
+            }
+            if after != 0 {
+                let held = self.admitted(a,false);
+                if !held.is_empty() {return ("rejected".into(),held,None);}
+            }
+            let args=Value::Object(a.args.clone());
+            let result=if a.kind.starts_with("cua_") {kalino_desktop::cua::execute(&a.kind,&args)}
+                else {kalino_desktop::local_tools::execute(&a.kind,&args)};
+            return match result {
+                Ok(s)=>("done".into(),s,None),
+                Err(s)=>("failed".into(),s,None),
+            };
         }
         let off = self.off_screen(a);
         if !off.is_empty() {
@@ -2395,8 +2446,27 @@ impl Ord for Due {
     }
 }
 
-/// How a run is set up: Python's Live keyword arguments.
+/// Only well-formed client events are forwarded to the core.
+#[derive(Debug,PartialEq)]
+pub enum Input { Typed(String), Answer(String,bool), Resume }
+
+pub fn input_event(e:&Value)->Option<Input>{
+    match e["kind"].as_str()? {
+        "typed"=>Some(Input::Typed(e["text"].as_str().map(str::trim).filter(|s|!s.is_empty())?.into())),
+        "answer"=>Some(Input::Answer(e["id"].as_str().filter(|s|!s.is_empty())?.into(),e["yes"].as_bool()?)),
+        "resume"=>Some(Input::Resume),
+        _=>None,
+    }
+}
+
+pub fn thinking(p:&kalino_planner::hosted::InferencePreferences,step:usize)->Show{
+    Show{status:"Thinking".into(),meta:Some(json!({"effort":p.reasoning,"fast":p.fast,"step":step})),..Show::default()}
+}
+
 pub struct Setup {
+    pub local: bool,
+    pub cua: bool,
+    pub preferences: kalino_planner::hosted::InferencePreferences,
     pub look: bool,
     pub enter: bool,
     pub view: Arc<dyn View>,
@@ -2426,6 +2496,7 @@ pub struct Setup {
 impl Default for Setup {
     fn default() -> Setup {
         Setup { look: false, enter: false, view: Arc::new(Quiet), watcher: None, prefill: false, clock: Arc::new(Real),
+                local:false,cua:false, preferences:kalino_planner::hosted::InferencePreferences{reasoning:"low".into(),fast:false},
                 mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false }
     }
 }
@@ -2447,6 +2518,7 @@ struct Unhear {
 
 /// The run: the core on the main thread, the workers on theirs.
 pub struct Live {
+    preferences: kalino_planner::hosted::InferencePreferences,
     pub s: Arc<Shared>,
     core: Box<dyn Machine>,
     timers: BinaryHeap<Reverse<Due>>,
@@ -2479,6 +2551,7 @@ impl Live {
         };
         let clock = setup.clock;
         let s = Arc::new(Shared {
+            local:setup.local,cua:setup.cua,
             t0: clock.now(),
             trace: Mutex::new(Some(file)),
             trace_lost: Mutex::default(),
@@ -2533,7 +2606,7 @@ impl Live {
             clock: clock.clone(),
         });
         let wall = clock.wall();
-        Ok(Live { s, core, timers: BinaryHeap::new(), n: 0, pending: Arc::default(), talking: 0,
+        Ok(Live { preferences:setup.preferences, s, core, timers: BinaryHeap::new(), n: 0, pending: Arc::default(), talking: 0,
                   doing: (String::new(), 0.0), planners: vec![planner], says: Vec::new(), wall,
                   prefill: setup.prefill, hold_by_ear: setup.hold_by_ear, resting: false })
     }
@@ -2580,7 +2653,7 @@ impl Live {
                 self.spawn("ear", |s| s.watch_ear());
             }
         }
-        if first.is_some() || !mic && !self.s.typing.load(Ordering::SeqCst) {    // nothing asked yet: it can be typed
+        if first.is_some() || !mic && !self.s.typing.load(Ordering::SeqCst) && !self.s.local {
             self.ask(first.unwrap_or(Ask::Typed(String::new())));
         }
         let mut left = then;
@@ -2610,7 +2683,7 @@ impl Live {
             }
             // Stuck, the core waits for other words; from a live microphone or the keyboard they can still come.
             let typing = self.s.typing.load(Ordering::SeqCst);
-            if (status == "cancelled" || status == "stuck" && !mic && !typing) && lock(&self.pending).is_empty() {
+            if (status == "cancelled" || status == "stuck" && !mic && !typing && !self.s.local) && lock(&self.pending).is_empty() {
                 break;
             }
             if OVER.contains(&status.as_str()) && lock(&self.pending).is_empty() && self.talking == 0 && !left.is_empty() {
@@ -2652,7 +2725,7 @@ impl Live {
     fn goes_on(&mut self, more: bool, mic: bool) -> bool {
         let (status, session) = { let c = lock(&self.s.core); (c.status.clone(), c.session) };
         let typing = self.s.typing.load(Ordering::SeqCst);
-        let said = self.s.listening.load(Ordering::SeqCst) || typing && (session || !OVER.contains(&status.as_str()));
+        let said = self.s.listening.load(Ordering::SeqCst) || (typing || self.s.local) && (session || !OVER.contains(&status.as_str()));
         let busy = !lock(&self.pending).is_empty() || self.talking != 0 || more || !self.s.events.is_empty();
         let asked = !lock(&self.s.requests).is_empty();
         if mic && !said && (!asked || !busy && WAITING.contains(&status.as_str())) {
@@ -2688,6 +2761,7 @@ impl Live {
         let update = std::mem::take(&mut *lock(&self.s.swap));
         if let Some(p) = update.preferences {
             let target = update.model.as_ref().map(|(planner, _)| planner.clone()).unwrap_or_else(|| self.s.planner());
+            self.preferences=p.clone();
             target.set_preferences(p);
         }
         let Some((planner, name)) = update.model else { return };
@@ -2734,6 +2808,11 @@ impl Live {
             wait = wait.min((due.at - self.now()).max(0.0));
         }
         match self.s.events.take(wait) {
+            Some(Ev::Answer(id,yes))=>{
+                let effects=self.core.answer(self.now().into(),&id,yes);
+                *lock(&self.s.core)=self.core.state();
+                for effect in effects { self.effect(effect); }
+            }
             Some(Ev::Talked(n)) => self.talking += n,
             Some(Ev::Streamed(ev)) => {
                 let effects = self.core.stream(ev);
@@ -2750,7 +2829,7 @@ impl Live {
                 self.deliver(ev);
                 self.answered(&answers);
                 match answers {
-                    Event::Speech(w) if self.prefill && w.lull && !w.r#final && !w.text.is_empty() => self.read_ahead(&w.text),
+                    Event::Speech(w) if self.prefill && w.lull && !w.r#final && !kalino_voice::words::filler(&w.text) => self.read_ahead(&w.text),
                     Event::Began(b) => self.s.show_begun(&b.request),
                     _ => {}
                 }
@@ -2828,6 +2907,7 @@ impl Live {
                 self.s.work(format!("observe {}", o.request), Some(o.request.clone()), move |s| s.observe(o.request));
             }
             Effect::Plan(p) => {
+                if self.s.serves("show") {self.s.show(thinking(&self.preferences,p.history.len()+1));}
                 self.core.set_pieces(self.s.planner().in_pieces());    // as its last reply came (a client may stop streaming)
                 lock(&self.pending).insert(p.request.clone(), now);
                 self.s.log(Who::CORE, &format!("plan {} (v{})", p.request, p.version), true, &[]);

@@ -11,6 +11,10 @@ use std::sync::Arc;
 use crate::onnx::ExecutionBackend;
 use std::path::PathBuf;
 
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8))
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalAsr {
     pub encoder_backend: ExecutionBackend,

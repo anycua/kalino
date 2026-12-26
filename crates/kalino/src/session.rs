@@ -35,6 +35,9 @@ pub struct Options {
     // how it is heard
     pub qvoice: String,
     pub local_asr: kalino_voice::hear::LocalAsr,
+    pub voice_preset: String,
+    pub no_cua: bool,
+    pub voice_threads: usize,
     pub stt: crate::stt::Config,
     pub fast: Option<bool>,
     pub reasoning: Option<String>,
@@ -123,6 +126,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             text: String::new(), voice: Vec::new(), then: Vec::new(), gap: 1.5,
+            voice_preset: String::new(), no_cua: false, voice_threads: kalino_voice::hear::default_threads(),
             qvoice: String::new(), local_asr: Default::default(), stt: Default::default(), fast: None, reasoning: None,
             context: String::new(), hotwords: Vec::new(), open_mic: false,
             mic: String::new(), mic_clips: Vec::new(), turns: "local".into(), jev: "http://127.0.0.1:18773".into(),
