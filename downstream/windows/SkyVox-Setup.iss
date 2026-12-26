@@ -1,6 +1,6 @@
 ; SkyVox Windows 11 x64 Installer Script (Inno Setup 6)
-; Build example:
-;   ISCC.exe /DMyAppVersion=1.0.0 /DPayloadDir="path\to\payload" /DOutputDir="path\to\out" SkyVox-Setup.iss
+; Build example (with bundled X-ASR Streaming model):
+;   ISCC.exe /DMyAppVersion=1.0.0 /DPayloadDir="path\to\payload" /DXAsrModelDir="path\to\zipformer-480ms" /DOutputDir="path\to\out" SkyVox-Setup.iss
 
 #ifndef MyAppVersion
   #define MyAppVersion "1.0.0"
@@ -30,7 +30,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-Compression=lzma2/ultra64
+Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern dynamic
 SetupIconFile={#PayloadDir}\skyvox.ico
@@ -55,6 +55,9 @@ Name: "autostart"; Description: "Start SkyVox automatically when Windows starts"
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifdef XAsrModelDir
+Source: "{#XAsrModelDir}\*"; DestDir: "{app}\models\zipformer-480ms"; Excludes: "test_onnx.py"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 
 [Icons]
 Name: "{autoprograms}\SkyVox"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Launch-SkyVox.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\skyvox.ico"; Comment: "Launch SkyVox silently in the system tray"

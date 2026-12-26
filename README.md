@@ -161,8 +161,8 @@ Measured on the same Windows 11 machine (**Intel Core i9-13900HX · NVIDIA RTX 5
 ### Option A — Ready-to-Run Windows 11 Release *(Recommended)*
 
 1. Go to the [**Latest Release**](https://github.com/zjc1772665101-source/SkyVox/releases/latest) and choose either package:
-   - **Installer *(Recommended)***: Download **`SkyVox-v1.0.0-Setup.exe`** and double-click to install (no admin rights required; creates desktop &amp; Start Menu shortcuts with the SkyVox icon, optional launch at startup, and zero-console tray launch).
-   - **Portable ZIP**: Download **`SkyVox-v1.0.0-windows-x64.zip`**, extract to any folder (e.g. `D:\APP\SkyVox`), and double-click **`Launch-SkyVox.vbs`** for silent tray launch with **zero console window** (or run `.\skyvox.exe start` in PowerShell).
+   - **Installer with X-ASR Built In *(Recommended)***: Download **`SkyVox-v1.0.0-Setup.exe`** and double-click to install. Bundles the **X-ASR Streaming INT8** model (`models\zipformer-480ms`, **0 MB VRAM** ready out of the box), requires no admin rights, creates desktop &amp; Start Menu shortcuts with the SkyVox icon, and launches silently into the system tray.
+   - **Lightweight Portable ZIP *(No Bundled Models)***: Download **`SkyVox-v1.0.0-windows-x64.zip`**, extract to any folder (e.g. `D:\APP\SkyVox`), and double-click **`Launch-SkyVox.vbs`** for silent tray launch (also used by the built-in auto-updater for fast in-place binary upgrades without re-downloading models).
 2. *(Optional)* Verify file integrity against **`SkyVox-v1.0.0-SHA256SUMS.txt`**:
    ```powershell
    Get-FileHash .\SkyVox-v1.0.0-Setup.exe -Algorithm SHA256

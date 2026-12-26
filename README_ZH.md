@@ -161,8 +161,8 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
 ### 方式 A：开箱即用 Release 下载（推荐）
 
 1. 前往 [**Releases 最新版本**](https://github.com/zjc1772665101-source/SkyVox/releases/latest)，按需任选以下安装包：
-   - **一键安装程序（推荐）**：下载 **`SkyVox-v1.0.0-Setup.exe`** 双击安装（免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动）。
-   - **绿色便携包**：下载 **`SkyVox-v1.0.0-windows-x64.zip`**，解压至任意目录（例如 `D:\APP\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（或在 PowerShell 中运行 `.\skyvox.exe start`）。
+   - **一键安装程序 · 内置 X-ASR 流式模型（推荐）**：下载 **`SkyVox-v1.0.0-Setup.exe`** 双击安装。已内置 **X-ASR 流式 INT8** 模型（`models\zipformer-480ms`，**0 显存开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
+   - **轻量绿色便携包（不含模型）**：下载 **`SkyVox-v1.0.0-windows-x64.zip`**，解压至任意目录（例如 `D:\APP\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（同时也是内置自动更新器用于原地快速升级程序的轻量包，不会覆盖你已有的本地模型）。
 2. *(可选)* 对照 **`SkyVox-v1.0.0-SHA256SUMS.txt`** 核验安装包哈希：
    ```powershell
    Get-FileHash .\SkyVox-v1.0.0-Setup.exe -Algorithm SHA256
