@@ -204,36 +204,55 @@ impl Client {
         let server = &self.servers[name];
         if kind == "mcp_list" {
             let query = args["query"].as_str().unwrap_or("").to_lowercase();
-            let list = server.request("tools/list", json!({}))?;
             let mut tools = vec![];
-            for t in list["tools"]
-                .as_array()
-                .ok_or("invalid MCP tools/list result")?
-            {
-                let Some(name) = t["name"].as_str() else {
-                    continue;
+            let mut cursor: Option<String> = None;
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..16 {
+                let params = match &cursor {
+                    Some(c) => json!({"cursor": c}),
+                    None => json!({}),
                 };
-                let desc = t["description"].as_str().unwrap_or("");
-                if !name.to_lowercase().contains(&query) && !desc.to_lowercase().contains(&query) {
-                    continue;
-                }
-                let schema = &t["inputSchema"];
-                let params: Vec<_> = schema["properties"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|o| o.keys())
-                    .take(32)
-                    .collect();
-                let required: Vec<_> = schema["required"]
+                let list = server.request("tools/list", params)?;
+                for t in list["tools"]
                     .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .take(32)
-                    .collect();
-                tools.push(json!({"name":name,"description":short(desc.into(),160),"params":params,"required":required}));
+                    .ok_or("invalid MCP tools/list result")?
+                {
+                    let Some(name) = t["name"].as_str() else {
+                        continue;
+                    };
+                    let desc = t["description"].as_str().unwrap_or("");
+                    if !name.to_lowercase().contains(&query) && !desc.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let schema = &t["inputSchema"];
+                    let params: Vec<_> = schema["properties"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|o| o.keys())
+                        .take(32)
+                        .collect();
+                    let required: Vec<_> = schema["required"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .take(32)
+                        .collect();
+                    tools.push(json!({"name":name,"description":short(desc.into(),160),"params":params,"required":required}));
+                    if tools.len() == 24 {
+                        break;
+                    }
+                }
                 if tools.len() == 24 {
                     break;
+                }
+                match list
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(next) if seen.insert(next.to_string()) => cursor = Some(next.to_string()),
+                    _ => break,
                 }
             }
             return Ok(short(Value::Array(tools).to_string(), 8192));

@@ -274,6 +274,7 @@
       "Movement is ignored. Click or press a key to take over.": "移动鼠标不打断，仅点击或按键时接管",
       "Needs confirmation": "需要确认",
       "Needs your yes: {why}": "要你点头：{why}",
+      "Next actions stopped; current external action is still settling, verify its state": "已阻止后续动作，当前外部操作正在中止，请核实状态",
       "No browser opened? Open this address yourself:": "浏览器没打开的话，自己打开这个地址：",
       "No graphical desktop (no DISPLAY): run this in a terminal opened in the desktop session": "找不到图形桌面（没有 DISPLAY）：在桌面会话里开的终端里运行",
       "no key yet": "还没有 key",

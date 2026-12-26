@@ -93,13 +93,57 @@ if (-not $SkipUpstream -and (Test-Path (Join-Path $RepoRoot '.git'))) {
 
 if ($Rebuild) {
     Write-Host ""
-    Write-Host "=== 执行本地 Release 重建并更新 D:\APP\Kalino-Dev ===" -ForegroundColor Cyan
+    Write-Host "=== 执行本地 Release 重建并校验部署到 D:\APP\Kalino-Dev ===" -ForegroundColor Cyan
     & (Join-Path $RepoRoot 'downstream\windows\build.ps1')
-    if ($LASTEXITCODE -eq 0) {
-        Copy-Item (Join-Path $RepoRoot 'client\win\target\release\kalino-agent.exe') (Join-Path $AppRoot 'kalino-agent.exe') -Force
-        Copy-Item (Join-Path $RepoRoot 'crates\target\release\kalino.exe') (Join-Path $AppRoot 'kalino.exe') -Force
-        Copy-Item (Join-Path $RepoRoot 'crates\voice\target\release\kalino-hear.exe') (Join-Path $AppRoot 'gpu\kalino-hear.exe') -Force
-        Write-Host "已更新至 $AppRoot" -ForegroundColor Green
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "构建失败 (exit=$LASTEXITCODE)，已中止部署。" -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+
+    $pairs = @(
+        @{ Src = (Join-Path $RepoRoot 'client\win\target\release\kalino-agent.exe'); Dst = (Join-Path $AppRoot 'kalino-agent.exe') },
+        @{ Src = (Join-Path $RepoRoot 'crates\target\release\kalino.exe');           Dst = (Join-Path $AppRoot 'kalino.exe') },
+        @{ Src = (Join-Path $RepoRoot 'crates\voice\target\release\kalino-hear.exe'); Dst = (Join-Path $AppRoot 'gpu\kalino-hear.exe') }
+    )
+
+    $running = Get-Process -Name 'kalino','kalino-agent','kalino-hear' -ErrorAction SilentlyContinue
+    if ($running) {
+        $names = ($running | Select-Object -ExpandProperty Name -Unique) -join ', '
+        Write-Host "部署中止：检测到正在运行的进程 ($names)。请先退出 Kalino 后再执行 -Rebuild，避免产生新旧混合版本。" -ForegroundColor Red
+        exit 2
+    }
+
+    foreach ($p in $pairs) {
+        if (-not (Test-Path $p.Src)) {
+            Write-Host "部署中止：缺少构建产物 $($p.Src)" -ForegroundColor Red
+            exit 3
+        }
+        if (Test-Path $p.Dst) {
+            try {
+                $fs = [System.IO.File]::Open($p.Dst, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                $fs.Close()
+            } catch {
+                Write-Host "部署中止：目标文件被占用 ($($p.Dst))，已拒绝部分覆盖以避免混合版本。" -ForegroundColor Red
+                exit 4
+            }
+        }
+    }
+
+    try {
+        foreach ($p in $pairs) {
+            Copy-Item -Path $p.Src -Destination $p.Dst -Force -ErrorAction Stop
+        }
+        foreach ($p in $pairs) {
+            $srcHash = (Get-FileHash -Path $p.Src -Algorithm SHA256 -ErrorAction Stop).Hash
+            $dstHash = (Get-FileHash -Path $p.Dst -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($srcHash -ne $dstHash) {
+                throw "SHA-256 mismatch for $($p.Dst)"
+            }
+        }
+        Write-Host "已完整部署并校验 3 个 Release 二进制 SHA-256 一致：$AppRoot" -ForegroundColor Green
+    } catch {
+        Write-Host "部署失败：$_（请检查是否有程序占用并重试）" -ForegroundColor Red
+        exit 5
     }
 }
 

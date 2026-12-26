@@ -144,14 +144,25 @@ impl Pipe {
             return Err("MCP write failed".into());
         }
         let Some(id) = id else { return Ok(Value::Null) };
+        let cancel_at_start = crate::local_tools::cancel_token();
         loop {
-            let (response, framed) = self
-                .output
-                .recv_timeout(remaining(end)?)
-                .map_err(|_| TIMEOUT)??;
-            if matches_id(&response, id) {
-                self.framed = framed;
-                return Ok(response);
+            if crate::local_tools::cancelled_since(cancel_at_start) {
+                return Err(
+                    "stopped waiting; external MCP tool may still be running, verify state before retrying"
+                        .into(),
+                );
+            }
+            let slice = remaining(end)?.min(std::time::Duration::from_millis(50));
+            match self.output.recv_timeout(slice) {
+                Ok(res) => {
+                    let (response, framed) = res?;
+                    if matches_id(&response, id) {
+                        self.framed = framed;
+                        return Ok(response);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("MCP server closed".into()),
             }
         }
     }

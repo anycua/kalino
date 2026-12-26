@@ -421,7 +421,8 @@ pub fn redact_mcp(value: &mut Value) {
 }
 
 /// Aimed at the focused window: void once focus moves elsewhere.
-pub const WINDOW_BOUND: &[&str] = &["run_command","clipboard","open_url","cua_act","mcp_call","press", "select", "set_value", "keys", "click", "move", "drag", "type", "scroll",
+/// Background `cua_act` targets an explicit `(pid, window_id)` and must keep running when the user switches focus.
+pub const WINDOW_BOUND: &[&str] = &["run_command","clipboard","open_url","mcp_call","press", "select", "set_value", "keys", "click", "move", "drag", "type", "scroll",
     "key_down", "key_up", "mouse_down", "mouse_up"];
 /// Their target is an element ref from the observation.
 pub const ELEMENT_BOUND: &[&str] = &["press", "select", "set_value"];

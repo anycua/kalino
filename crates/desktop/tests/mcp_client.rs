@@ -374,6 +374,45 @@ fn http_refuses_redirects_and_oversized_bodies() {
 }
 
 #[test]
+fn http_tools_list_paginates_next_cursor_and_stops_on_cycle() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = client(json!({"url":format!("http://{}",listener.local_addr().unwrap()),"timeout_secs":5}));
+    let task = thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut socket, _, v) = request(&listener);
+            match v["method"].as_str().unwrap() {
+                "initialize" => json_response(
+                    &mut socket,
+                    &v["id"],
+                    json!({"protocolVersion":"2024-11-05"}),
+                ),
+                "notifications/initialized" => {
+                    let _ = write!(socket, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                }
+                "tools/list" => match v["params"].get("cursor").and_then(Value::as_str) {
+                    None => json_response(
+                        &mut socket,
+                        &v["id"],
+                        json!({"tools":[{"name":"page1_tool","description":"first"}],"nextCursor":"c2"}),
+                    ),
+                    Some("c2") => json_response(
+                        &mut socket,
+                        &v["id"],
+                        json!({"tools":[{"name":"page2_secret_tool","description":"second"}],"nextCursor":"c2"}),
+                    ),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        }
+    });
+    let found = list(&c, "secret").unwrap();
+    assert!(found.contains("page2_secret_tool"), "found={found}");
+    assert!(!found.contains("page1_tool"));
+    task.join().unwrap();
+}
+
+#[test]
 #[ignore = "requires local anode binary installed on host"]
 fn live_anode_mcp_handshake() {
     let c = Client::parse(

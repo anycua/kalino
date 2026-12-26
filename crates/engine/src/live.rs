@@ -646,6 +646,7 @@ pub struct Shared {
     local: bool,
     cua: bool,
     mcp: Option<Arc<McpClient>>,
+    in_flight_external: AtomicUsize,
     clock: Arc<dyn Clock>,
     t0: f64,                           // the clock's reading at the run's start
     trace: Mutex<Option<File>>,
@@ -782,6 +783,9 @@ impl Shared {
 
     /// A local control of the gate (Esc, the hand, Enter, a stop): applied here at once, its number for the core.
     fn control(&self, kind: &str) -> i64 {
+        if matches!(kind, "cancel" | "stop" | "pause" | "halt") {
+            kalino_desktop::local_tools::cancel_running();
+        }
         let seq = lock(&self.gate).control(kind);
         lock(&self.controlled).push((self.clock.now(), kind.to_string()));
         seq
@@ -1579,6 +1583,14 @@ impl Shared {
                 let held = self.admitted(a,false);
                 if !held.is_empty() {return ("rejected".into(),held,None);}
             }
+            struct InFlightGuard<'a>(&'a AtomicUsize);
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.in_flight_external.fetch_add(1, Ordering::SeqCst);
+            let _external_guard = InFlightGuard(&self.in_flight_external);
             let args=Value::Object(step.args);
             let result=if a.kind.starts_with("cua_") {kalino_desktop::cua::execute(&a.kind,&args)}
                 else if a.kind.starts_with("mcp_") {self.mcp.as_ref().expect("checked enabled").execute(&a.kind,&args)}
@@ -2471,6 +2483,27 @@ pub fn thinking(p:&kalino_planner::hosted::InferencePreferences,step:usize)->Sho
     Show{status:"Thinking".into(),meta:Some(json!({"effort":p.reasoning,"fast":p.fast,"step":step})),..Show::default()}
 }
 
+/// Distinguishes a clean stop from stopping subsequent actions while an external command/CUA/MCP call is still settling.
+pub fn honest_stop_show(mut show: Show, external_in_flight: bool) -> Show {
+    if external_in_flight
+        && matches!(
+            show.status.as_str(),
+            Overlay::STOPPED | Overlay::PAUSED | Overlay::HALTED
+        )
+    {
+        let pending = tr(
+            "Next actions stopped; current external action is still settling, verify its state",
+            &[],
+        );
+        show.label = if show.label.is_empty() {
+            pending
+        } else {
+            format!("{} — {pending}", show.label)
+        };
+    }
+    show
+}
+
 pub struct Setup {
     pub local: bool,
     pub cua: bool,
@@ -2564,6 +2597,7 @@ impl Live {
         let clock = setup.clock;
         let s = Arc::new(Shared {
             local:setup.local,cua:setup.cua,mcp,
+            in_flight_external: AtomicUsize::new(0),
             t0: clock.now(),
             trace: Mutex::new(Some(file)),
             trace_lost: Mutex::default(),
@@ -2987,6 +3021,7 @@ impl Live {
                             move |s| s.execute(a, on, after, more, next));
             }
             Effect::Show(show) => {
+                let show = honest_stop_show(show, self.s.in_flight_external.load(Ordering::SeqCst) > 0);
                 if show.ask.is_none() && (!show.label.is_empty() || !show.candidates.is_empty()) {
                     self.s.log(Who::OVERLAY, &format!("{}: {}", show.status, show.label), true, &[]);
                 }

@@ -273,3 +273,45 @@ fn mcp_gate_and_discovery() {
         1.,1.,800.,600.).unwrap();
     assert_eq!(d.step.unwrap().args["arguments"]["nested"]["k"],1);
 }
+
+#[test]
+fn cua_act_survives_foreground_focus_change_and_honest_stop_marks_in_flight() {
+    use kalino_engine::live::honest_stop_show;
+    use kalino_judge::gate::{admit, GateState};
+
+    let gate = GateState {
+        lease: 1,
+        session: "s".into(),
+        version: 1,
+        ..GateState::default()
+    };
+    let bg = Action {
+        action_id: "a1".into(),
+        kind: "cua_act".into(),
+        args: json!({"pid":123,"window_id":456,"steps":[{"op":"click","element_token":"s1:1","value":""}]})
+            .as_object()
+            .unwrap()
+            .clone(),
+        window: "win_A".into(),
+        session: "s".into(),
+        version: 1,
+        lease: 1,
+        expires_at: 100.0.into(),
+        ..Action::default()
+    };
+    let fg = Action {
+        kind: "click".into(),
+        args: json!({"x":10,"y":10}).as_object().unwrap().clone(),
+        ..bg.clone()
+    };
+    // User switched foreground focus to win_B: background cua_act targeting win_A is still admitted,
+    // while foreground click is still rejected with window_changed.
+    assert!(!window_bound(&bg.kind, &bg.args));
+    assert_eq!(admit(&gate, &bg, 1.0, "win_B", false, &[]), "");
+    assert_eq!(admit(&gate, &fg, 1.0, "win_B", false, &[]), "window_changed");
+
+    let clean = honest_stop_show(Show { status: Overlay::STOPPED.into(), ..Show::default() }, false);
+    assert!(clean.label.is_empty());
+    let settling = honest_stop_show(Show { status: Overlay::STOPPED.into(), ..Show::default() }, true);
+    assert!(!settling.label.is_empty());
+}

@@ -622,6 +622,8 @@ pub fn load_with(threads: usize, coming: &Coming, wanted: &Wanted, local: &Local
         })
     } else {
         let model = Arc::new(local.load(threads).map_err(|why| did_not_start(&why))?);
+        let warmup = model.clone();
+        std::thread::spawn(move || warmup.warmup_gpu());
         Box::new(move |context, language| {
             Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
         })

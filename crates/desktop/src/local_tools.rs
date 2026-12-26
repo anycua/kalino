@@ -3,10 +3,28 @@ use serde_json::Value;
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
+
+static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Signals any in-flight external local tool / CUA / MCP wait to stop promptly.
+pub fn cancel_running() {
+    CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn cancel_token() -> u64 {
+    CANCEL_GEN.load(Ordering::SeqCst)
+}
+
+pub fn cancelled_since(token: u64) -> bool {
+    CANCEL_GEN.load(Ordering::SeqCst) != token
+}
 
 pub fn hidden(program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -82,8 +100,16 @@ pub(crate) fn bounded_input(cmd: &mut Command, timeout: Duration, limit: usize, 
         });
     }
     drop(tx);
+    let cancel_at_start = cancel_token();
     let end = Instant::now() + timeout;
     let status = loop {
+        if cancelled_since(cancel_at_start) {
+            terminate(&mut child);
+            return Err(
+                "stopped while running; external action may have partially completed, verify state before retrying"
+                    .into(),
+            );
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(10)),

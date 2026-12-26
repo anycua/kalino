@@ -169,4 +169,16 @@ fn powershell_limits() {
             .unwrap_err()
             .contains("timeout")
     );
+
+    let mut slow = local_tools::hidden("pwsh.exe");
+    slow.args(["-NoProfile", "-Command", "Start-Sleep 10"]);
+    let started = std::time::Instant::now();
+    let stopper = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(120));
+        local_tools::cancel_running();
+    });
+    let err = local_tools::bounded(&mut slow, Duration::from_secs(5), 128).unwrap_err();
+    stopper.join().unwrap();
+    assert!(err.contains("stopped while running") && err.contains("verify state"), "err={err}");
+    assert!(started.elapsed() < Duration::from_secs(2), "elapsed={:?}", started.elapsed());
 }
