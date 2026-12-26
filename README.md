@@ -1,36 +1,195 @@
-<p align="center"><a href="./README_ZH.md">简体中文</a>　·　<b>English</b></p>
+<p align="center">
+  <a href="./README.md"><img src="https://img.shields.io/badge/Language-English-7C5CFF?style=for-the-badge" alt="English" /></a>
+  <a href="./README_ZH.md"><img src="https://img.shields.io/badge/%E5%88%87%E6%8D%A2%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-1F2430?style=for-the-badge" alt="简体中文" /></a>
+</p>
 
-![SkyVox — native voice control for Windows 11](./assets/skyvox-banner.png)
+<p align="center">
+  <img src="./assets/skyvox-banner.png" alt="SkyVox — Native Rust Voice Desktop Companion for Windows 11" width="100%" />
+</p>
 
-**SkyVox** is a Rust voice companion for Windows 11. Say **“pause the video”** while a browser is playing audio. SkyVox can address the active media session directly, even when the player controls are hidden. Your cursor stays where you left it.
+<p align="center">
+  <a href="https://github.com/zjc1772665101-source/SkyVox/releases/latest"><img src="https://img.shields.io/badge/Release-v1.0.0-7C5CFF?style=flat-square&logo=github" alt="Release v1.0.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11 x64" />
+  <img src="https://img.shields.io/badge/Written%20in-Rust%20Native-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Native" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2EA043?style=flat-square" alt="License Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/Tests-170%2B%20Passing-F59E0B?style=flat-square" alt="Tests 170+ Passing" />
+</p>
 
-[Quick start](#quick-start)　·　[Speech engines](#speech-engines)　·　[Measurements](#measurements)　·　[Architecture](#architecture)
+<h3 align="center">
+  Native Rust voice desktop companion for Windows 11 — 36.1 ms streaming ASR tail, 0 MB VRAM, &lt; 200 ms local desktop control, and a 120 fps Direct2D ASCII Dynamic Island.
+</h3>
 
-## From speech to action
+<p align="center">
+  <a href="#quick-start">Quick Start</a>　·　
+  <a href="#core-capabilities">Core Capabilities</a>　·　
+  <a href="#interface--interaction">Interface &amp; Interaction</a>　·　
+  <a href="#speech-engines">Speech Engines</a>　·　
+  <a href="#benchmarks">Benchmarks</a>　·　
+  <a href="#architecture">Architecture</a>　·　
+  <a href="#privacy--license">Privacy &amp; License</a>
+</p>
 
-![Interaction study showing standby, live transcription, a local pause, file review and a blocked deletion](./assets/skyvox-island-demo.gif)
+---
 
-*Five moments in the island, illustrated at 20 fps. The two spoken requests are “Switch to Edge” and “Pause the video.” Only the second takes the media shortcut.*
+Say **"pause the video"** while a browser is playing audio over your speakers. **SkyVox** cancels speaker playback in real time, finalizes your words on CPU with **0 MB VRAM**, and dispatches the command straight to Windows **WinRT GSMTC** in **under 200 ms** — with **0 LLM calls**, no stolen focus, and your cursor untouched. When a request is multi-step or open-ended, SkyVox seamlessly hands it to your chosen planning model with low-friction guardrails reserved strictly for irreversible risk.
 
-The Direct2D island uses points and monospaced characters to show live words, a short confirmation or work in progress. The native renderer targets up to **120 fps** during motion and slows down at rest. The same visual language carries into settings. In daily use the interface stays out of the way, with no persistent console in the tray workflow.
+---
 
-- **Keep the speakers on.** WASAPI timestamps the microphone and playback streams against the same QPC clock. AEC3 tracks four conditions, from learning to active cancellation, headphone isolation or failed convergence. That last state keeps echo protection in place when a video's sound leaks back into the mic.
-- **Skip the model on familiar commands.** Once a single command is final, the local parser can route playback to WinRT GSMTC, volume to Core Audio and scrolling to Windows input. Ambiguous requests and multi-step instructions go to the planner.
-- **Zero-prompt everyday flow, high-risk guardrails.** Everyday actions—including sending messages, opening web pages, switching windows and scrolling—proceed directly without confirmation. Only high-risk operations such as irreversible deletion, disk formatting, payments or destructive shell commands ask for one-time approval. The animation stops before execution.
+## Core Capabilities
 
-## Quick start
+| Pillar | What SkyVox Delivers |
+| --- | --- |
+| **120 fps Direct2D ASCII UI** | Large-radius top Dynamic Island, softened obsidian Control Center, full-ASCII chat history panel, quick text bar, and 7-size HiDPI sculpted tray icon — warmed to **0 Rust heap allocations/frame**. |
+| **4 Switchable Speech Backends** | One-click switching inside Control Center across **X-ASR Streaming INT8** (0 VRAM, default), **X-ASR Offline INT8** (0 VRAM), **Qwen3-ASR-0.6B GPU** (PyTorch BF16 / ONNX `IoBinding`), and **Custom OpenAI-Compatible API**. |
+| **Speaker-Safe Full-Duplex Audio** | Dual-stream WASAPI aligned on a shared **QPC hardware clock** + **4-state AEC3** so YouTube / Bilibili loudspeaker playback never self-triggers or leaks narration into commands. |
+| **&lt; 200 ms Local Fast Path** | Deterministic short commands (play/pause, next/prev track, mute/volume, page scroll) hit **WinRT GSMTC**, **Core Audio**, and native input directly — **0 LLM calls**, cursor stays put. |
+| **Low-Friction High-Risk Guardrails** | Everyday actions — opening URLs, switching windows, scrolling, and **sending messages/submitting** — run with zero prompts. Only irreversible deletion, disk formatting, destructive shell commands, and payments trigger a **600 ms hold-to-approve** card. |
+| **SHA-256 Verified Auto-Update** | Background check against `zjc1772665101-source/SkyVox` Releases with one-click download, mandatory `SHA256SUMS.txt` verification, atomic binary replacement, and automatic relaunch. |
 
-Build **SkyVox** on Windows 11 x64 with Rust MSVC, the Windows SDK and Visual Studio C++ Build Tools. From the repository root in PowerShell 7, run
+---
+
+## Interface & Interaction
+
+<p align="center">
+  <img src="./assets/skyvox-island-demo.gif" alt="SkyVox five-state Dynamic Island interaction demo" width="100%" />
+</p>
+
+<p align="center">
+  <em>Five Dynamic Island states rendered at 20 fps for illustration: Standby breathing → Live streaming waveform &amp; words → &lt; 200 ms local fast-path receipt → Thinking / acting matrix → 600 ms charging high-risk guard card.</em>
+</p>
+
+### 1. Five-State Dynamic Island (`Direct2D` up to 120 fps)
+
+SkyVox replaces bulky Electron overlays with a pure-Rust **Direct2D** surface driven by deterministic SDF particle borders and monospaced ASCII typography. It targets **120 fps** during spring motion, scales down automatically at rest, and runs with **0 Rust heap allocations per frame** once warmed (verified across all 10 UI states in automated tests):
+
+1. **Standby Breathing** — Compact pill with subtle stardust ribbon; docks magnetically at the top center (or any dragged anchor) and stays visible over maximized windows without stealing focus.
+2. **Live Listening & Streaming Words** — Ember-to-nebula ASCII waveform jets animate with real mic energy while X-ASR prints live partial words as you speak.
+3. **Local Fast-Path Receipt (&lt; 200 ms)** — Instant emerald confirmation badge when a familiar media, volume, or scroll command bypasses the cloud model completely.
+4. **Thinking & Executing Matrix** — Rotating nebula ASCII vortex and concise step feed while a planner model executes multi-step desktop or tool actions.
+5. **600 ms High-Risk Approval Card** — High-density charging block bar (`░▒▓█`) that requires deliberate confirmation before any destructive or financial action runs.
+
+### 2. Full-Suite Native Surfaces
+
+- **Softened Modern Control Center**: Click the island (never triggered accidentally by hover) to switch speech backends, pick models/providers, tune reasoning effort (`Off / Low / Medium / Extra high`) and `Fast` priority speed, toggle always-listen, adjust mouse guard, record shortcuts, or check for updates.
+- **Full-ASCII Chat History Panel**: Optional right-side session log (`Ctrl+Alt+K`) with high-contrast semantic pills — `[ YOU ]`, `[ SKYVOX ]`, `[ TOOL ]`, `[ STEP ]`, `[ WAIT ]`, `[ OK ]`, and `[ ! GUARD ]`.
+- **Quick Text Input Bar**: Press `Ctrl+Alt+Enter` anywhere to type a command silently when you prefer not to speak.
+- **7-Size HiDPI Sculpted Icon (`skyvox.ico`)**: Embedded natively into `skyvox.exe`, `skyvox-agent.exe`, `skyvox-hear.exe`, taskbar, window titlebars, and system tray — zero persistent console window via `Launch-SkyVox.vbs`.
+
+### 3. Speaker-Safe Full-Duplex Audio (QPC + 4-State AEC3)
+
+Talking to a voice agent while watching a video on speakers usually causes two failures: echo loops or accidental transcription of video dialogue. SkyVox solves this at the driver boundary:
+
+- **Shared QPC Hardware Clock**: WASAPI timestamps both microphone capture and system playback loopback against Windows' monotonic QPC clock (`120 ms` timed alignment buffer = `80 ms` reference lead + `40 ms` jitter absorption), tracking clock drift and device switches cleanly.
+- **4-State AEC3 State Machine**: Explicitly tracks **Learning → Active Cancellation → Headphone Isolation → Convergence-Failure Guard**. Even if room acoustics prevent full filter convergence, the fallback guard stays engaged so speaker audio does not trigger phantom commands.
+
+### 4. Low-Friction Guardrails, Mouse Guard & Global Hotkeys
+
+- **Zero-Prompt Everyday Flow**: Opening web pages, switching apps, scrolling, clipboard reads, and **sending messages / submitting forms** execute without nagging popups.
+- **Strict High-Risk Boundary**: One-time approval (`DEFAULT_ASKS = ["delete", "pay"]`) catches irreversible deletion (`rm`, `Remove-Item`, `git reset --hard`, `git clean -f`, `Shift+Delete`, Delete buttons), disk formatting (`format`, `Clear-Disk`, `Format-Volume`, `diskpart`), destructive system commands (`shutdown`, `reg delete`, `bcdedit`, `icacls`, `Invoke-Expression`), destructive/payment MCP tools, and payment/transfer confirmations. Calculator/keypad digit backspaces are recognized and never falsely blocked.
+- **3-Tier Mouse Guard**:
+  - **Relaxed** *(default)* — Ignores small accidental bumps; move farther or click to take over.
+  - **Click Only** — Ignores mouse movement completely; click or press a key to take over.
+  - **Strict** — Any mouse movement pauses the agent and hands control right back.
+- **5 Recordable Global Hotkeys** *(with live conflict & availability detection + one-click reset)*:
+
+| Action | Default Shortcut | Behavior |
+| --- | --- | --- |
+| **Talk** | `Ctrl+Alt+Space` | Tap to toggle listening, or hold for push-to-talk |
+| **Always Listen** | `Ctrl+Alt+L` | Toggle continuous hands-free listening |
+| **Emergency Stop** | `Ctrl+Alt+Esc` | Immediately abort speech decoding or active desktop actions |
+| **Quick Text Bar** | `Ctrl+Alt+Enter` | Open the lightweight text command bar anywhere |
+| **Chat History Panel** | `Ctrl+Alt+K` | Toggle the full-ASCII conversation log sidebar |
+
+---
+
+## Speech Engines
+
+Switch between **4 speech recognition tiers** directly inside **Control Center → More settings** without editing config files by hand:
+
+| Backend | Compute &amp; Footprint | Speed (Same-Machine Measured) | Best For |
+| --- | --- | --- | --- |
+| **`X-ASR Streaming INT8`** *(Default)* | Pure Rust CPU · **~295–312 MB RAM** · **0 MB VRAM** | **36.1 ms** tail on 18.2 s utterance · **48 ms** short-phrase P50 | Everyday commands, mixed Chinese/English, gaming or GPU-heavy workloads, live streaming words as you speak. Includes dynamic window hotwords (`Edge`, `T3`, `PR`, `VS Code`, `Cursor`, `GitHub`). |
+| **`X-ASR Offline INT8`** | Pure Rust CPU · **0 MB VRAM** | **71.6 ms** short-phrase P50 · **635 ms** on 18.2 s utterance | Higher single-pass bidirectional accuracy on short/medium utterances while keeping GPU completely free. |
+| **`Qwen3-ASR-0.6B GPU`** | Local GPU (`PyTorch CUDA BF16` server or Rust `ONNX DirectML/CUDA` with `IoBinding` GPU-resident KV cache) | Full local LLM-grade ASR (`3,720 ms` realtime tail / `6,141 ms` batch on 18.2 s utterance) | Long conversational dictation and open vocabulary without curated hotwords. Switching back to X-ASR terminates the local Python server and **releases 100% of VRAM automatically**. |
+| **`Custom OpenAI-Compatible API`** | Remote or self-hosted `/v1/audio/transcriptions` | Depends on provider (Groq, OpenAI, SiliconFlow, self-hosted Whisper, etc.) | Cloud-scale multilingual accuracy or custom Whisper deployments. Configure Base URL, model name, and API key directly in Control Center — keys are **masked in UI** and injected at runtime via **process-scoped environment variable** (`SKYVOX_CUSTOM_STT_KEY`), never passed on command lines. |
+
+### Supported Planning Models
+
+While local fast-path commands execute with **0 LLM calls**, complex multi-step tasks route to whichever planner you configure via `skyvox login` or **More settings → Models and providers**:
+
+- **ChatGPT Plan Sign-In** (interactive OAuth with Control Center reasoning effort & priority speed toggles)
+- **API Keys with Optional USD Spending Cap**: Claude, DeepSeek, Gemini, OpenAI
+- **Self-Hosted & Custom OpenAI-Compatible Endpoints**: vLLM, llama.cpp, Ollama, LM Studio, or any Chat Completions API
+
+---
+
+## Benchmarks
+
+<p align="center">
+  <img src="./assets/skyvox-benchmark.png" alt="SkyVox Windows 11 Benchmark — 36.1 ms streaming tail, under 200 ms local fast path, 0 MB VRAM" width="100%" />
+</p>
+
+Measured on the same Windows 11 machine (**Intel Core i9-13900HX · NVIDIA RTX 5060 Laptop GPU 8 GB · Windows 11 Native**, 12-WAV benchmark corpus):
+
+### Speech Recognition Latency & Footprint
+
+| Engine / Mode | Execution Path | Short-Phrase P50 | 18.2 s Long-Utterance Tail / Total | Memory / VRAM |
+| --- | --- | --- | --- | --- |
+| **SkyVox X-ASR Streaming INT8** | Pure Rust Zipformer2 (CPU) | **48 ms** | **36.1 ms** tail *(103× faster vs realtime)* | **~295–312 MB RAM · 0 MB VRAM** |
+| **SkyVox X-ASR Offline INT8** | Pure Rust Zipformer2 bidirectional (CPU) | **71.6 ms** | **635 ms** full utterance | **0 MB VRAM** |
+| **SenseVoice-Small INT8** *(baseline)* | CPU 8 threads | — | 350 ms | CPU RAM |
+| **Qwen3-ASR-0.6B · Realtime Tail** | Local GPU (ONNX CUDA `IoBinding` KV / PyTorch BF16) | — | 3,720 ms tail | ~1,500 MB+ RAM &amp; GPU VRAM |
+| **Qwen3-ASR-0.6B · Batch** | Local GPU full batch | — | 6,141 ms | ~1,500 MB+ RAM &amp; GPU VRAM |
+
+### End-to-End Desktop Command Latency
+
+| Execution Path | Scenario | Measured E2E Latency | LLM Calls | Cursor &amp; Focus |
+| --- | --- | --- | --- | --- |
+| **SkyVox Native Fast Path** | Streaming ASR + WinRT GSMTC / Core Audio / Native Scroll | **&lt; 200 ms** | **0** | Untouched |
+| **Cloud Vision-Click** *(click completed)* | Screenshot → Cloud VLM → visual click | 5,410 ms | 1+ | Moves cursor / focus |
+| **Cloud Vision-Click** *(final reply)* | Screenshot → Cloud VLM → click → final reply | 7,110 ms | 1+ | Moves cursor / focus |
+
+> [!NOTE]
+> Fast-path and cloud vision-click numbers represent distinct execution paths on the test machine and do not imply identical timing across every task, model, or hardware configuration.
+
+---
+
+## Quick Start
+
+### Option A — Ready-to-Run Windows 11 Release *(Recommended)*
+
+1. Download **`SkyVox-v1.0.0-windows-x64.zip`** (and optionally `SkyVox-v1.0.0-SHA256SUMS.txt`) from the [**Latest Release**](https://github.com/zjc1772665101-source/SkyVox/releases/latest).
+2. Extract to any folder (e.g. `D:\APP\SkyVox`). Optionally verify integrity in PowerShell:
+   ```powershell
+   Get-FileHash .\SkyVox-v1.0.0-windows-x64.zip -Algorithm SHA256
+   ```
+3. Double-click **`Launch-SkyVox.vbs`** to launch silently into the system tray with **zero console window** (or run `.\skyvox.exe start` in PowerShell).
+4. Run `.\skyvox.exe login` (or open **Dynamic Island → More settings → Models and providers**) to sign in to ChatGPT or configure Claude / DeepSeek / Gemini / OpenAI / a local server.
+5. Open **More settings** anytime to switch between `X-ASR Stream` / `X-ASR Offline` / `Qwen3 GPU` / `Custom API`, or click **Check for updates** for a **SHA-256 verified** one-click upgrade.
+
+> **Try it immediately:** Play any video in Edge or Chrome over your speakers and say **"pause the video"**.
+
+### Option B — Build from Source
+
+<details>
+<summary>Expand Windows 11 x64 Cargo build &amp; CLI launch profiles</summary>
+
+#### Prerequisites
+
+- Windows 11 x64
+- Rust MSVC toolchain (`stable-x86_64-pc-windows-msvc`)
+- Windows 10/11 SDK + Visual Studio C++ Build Tools
+
+#### Build
+
+From the repository root in PowerShell 7:
 
 ```powershell
 pwsh -File .\downstream\windows\build.ps1
 .\crates\target\release\skyvox.exe start
 ```
 
-The build helper expects `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat` and produces `skyvox.exe`, `skyvox-agent.exe` and `skyvox-hear.exe` with the SkyVox icon embedded. If your tools live elsewhere, open an x64 Developer PowerShell and use the Cargo commands below.
-
-<details>
-<summary>Build with Cargo</summary>
+`build.ps1` looks for `C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat` and produces `skyvox.exe`, `skyvox-agent.exe`, and `skyvox-hear.exe` with `assets/skyvox.ico` embedded. If your Build Tools live elsewhere, open an **x64 Native Tools / Developer PowerShell** and run Cargo directly:
 
 ```powershell
 cargo build --locked --release --manifest-path client/win/Cargo.toml --bin skyvox-agent
@@ -38,21 +197,9 @@ cargo build --locked --release --manifest-path crates/voice/Cargo.toml --feature
 cargo build --locked --release --manifest-path crates/Cargo.toml -p kalino --bin skyvox --features kalino-voice/directml
 ```
 
-</details>
+#### CLI Speech Launch Profiles
 
-Choose a planner at first launch, allow microphone access and let the speech models download. Play a video in Edge, then say **“pause video.”** Press `Ctrl+C` to end a terminal session.
-
-## Speech engines
-
-SkyVox provides three local speech tiers so you can trade latency, accuracy and GPU load per session:
-
-| Tier | Best fit | How it works |
-| --- | --- | --- |
-| **X-ASR Streaming** | Ultra-low-latency short commands, mixed Chinese/English, busy GPU | Zipformer2 INT8 streaming on CPU (0 MB VRAM). Emits live partials while speaking and finalizes in ~36 ms tail latency. Window context biases hotwords such as Edge, T3, PR, VS Code, Cursor and GitHub. |
-| **X-ASR Offline** | High-accuracy short/medium utterances on CPU | Zipformer2 INT8 offline bidirectional decoding on CPU (0 MB VRAM) using the full utterance once speech ends. |
-| **PyTorch `qwen3-torch` (and DirectML ONNX)** | Longer, conversational requests without a curated vocabulary | `qwen3-torch` sends each completed utterance and its hotwords to a local PyTorch CUDA server (`http://127.0.0.1:18900/v1/audio/transcriptions`, model `Qwen/Qwen3-ASR-0.6B`, no API key). Alternatively run `qwen3-0.6b` directly via ONNX DirectML. |
-
-Choose one launch profile per session. For X-ASR, point `--voice-model-dir` to a streaming or offline Zipformer2 export containing encoder, decoder and joiner ONNX files plus `tokens.txt` (auto-detected).
+Point `--voice-model-dir` to a streaming or offline Zipformer2 ONNX folder (`encoder`/`decoder`/`joiner` ONNX + `tokens.txt`, auto-detected), or pick a Qwen3 GPU preset:
 
 ```powershell
 # X-ASR (streaming or offline Zipformer2 ONNX directory)
@@ -65,27 +212,65 @@ Choose one launch profile per session. For X-ASR, point `--voice-model-dir` to a
 .\crates\target\release\skyvox.exe start --voice-preset qwen3-torch
 ```
 
-**Privacy boundary.** All three local tiers can transcribe entirely on the PC once the models are cached. A cloud planner can still receive transcripts and screenshots. Choose a local planner and local tools for an offline workflow.
+You can also target any OpenAI-compatible transcription API directly from CLI (API key read from environment variable):
 
-## Measurements
+```powershell
+$env:SKYVOX_CUSTOM_STT_KEY = "sk-..."
+.\skyvox.exe start --stt-url "https://api.openai.com/v1/audio/transcriptions" --stt-model "whisper-1" --stt-key-env SKYVOX_CUSTOM_STT_KEY
+```
 
-![X-ASR measurements on Windows 11. Streaming tail 36.1 ms, short-phrase medians 48 and 71.6 ms, local fast path under 200 ms, zero MB of VRAM](./assets/skyvox-benchmark.png)
+</details>
 
-The **36.1 ms** result is the time left to finalize one **18.2 s** recording after speech ended. For short phrases, median latency was **48 ms** streaming and **71.6 ms** offline. The CPU profile used **312 MB RAM** and **0 MB VRAM**.
-
-The project recorded **under 200 ms** end to end for supported local commands with **zero LLM calls**. Separate cloud trials using visual clicks took **5,410–7,110 ms**. These are different execution paths on the test setup. They do not predict latency for every command or machine.
+---
 
 ## Architecture
 
-| Stage | Responsibility |
+```mermaid
+flowchart LR
+    MIC["WASAPI Mic + Playback Loopback"] --> QPC["QPC Timed Aligner + 4-State AEC3"]
+    QPC --> ASR["Speech Engine<br/>X-ASR Stream / Offline · Qwen3 GPU · Custom API"]
+    ASR --> PARSE{"Deterministic<br/>Short Command?"}
+    PARSE -- "Yes (< 200 ms, 0 LLM)" --> FAST["WinRT GSMTC / Core Audio / Native Scroll"]
+    PARSE -- "No (Complex / Multi-Step)" --> PLAN["Planner Model<br/>ChatGPT · Claude · DeepSeek · Gemini · Local LLM"]
+    PLAN --> GUARD{"High-Risk<br/>Guardrail?"}
+    GUARD -- "Everyday Action" --> EXEC["Native Desktop / MCP / Background CUA"]
+    GUARD -- "Delete / Format / Pay" --> CARD["600 ms Hold-to-Approve Card"]
+    CARD -- "Approved Once" --> EXEC
+    FAST --> UI["120 fps Direct2D ASCII Dynamic Island & Panel"]
+    EXEC --> UI
+```
+
+### Workspace & Binaries
+
+| Module | Responsibility |
 | --- | --- |
-| `client/win` | Native desktop agent, WASAPI capture, Direct2D island, settings and tray |
-| `crates/voice` | Echo suppression, turn detection and local recognition |
-| `crates/engine` + `crates/desktop` | Command matching, planning, approval checks and native execution |
-| `crates/kalino` | Session lifecycle, model selection and embedded recognition |
+| `client/win` (`skyvox-agent.exe`) | Native Windows 11 desktop agent, WASAPI dual-stream capture, 120 fps Direct2D ASCII Dynamic Island, Control Center, Chat Panel, quick input bar, hotkeys, and 7-size HiDPI tray. |
+| `crates/voice` (`skyvox-hear.exe`) | 4-state AEC3 echo cancellation, turn endpointing, Zipformer2 INT8 streaming &amp; offline decoders, Qwen3-ASR ONNX CUDA/DirectML `IoBinding` KV-cache engine, and async cancellation. |
+| `crates/engine` + `crates/desktop` | Deterministic `< 200 ms` command matcher (`fast_cmd`), WinRT GSMTC &amp; Core Audio control (`media`), MCP &amp; background CUA execution, and session orchestration. |
+| `crates/judge` | High-risk safety engine (`safety.rs`) — zero-prompt everyday flow, destructive shell/UI/MCP/payment detection, and calculator keypad false-positive protection. |
+| `crates/kalino` (`skyvox.exe`) | CLI entry point, provider &amp; speech profile management, model login, embedded recognition, and session lifecycle. |
+| `downstream/windows/` | Zero-console launcher (`Launch-SkyVox.vbs`), 4-mode ASR switcher with automatic VRAM cleanup (`Switch-SkyVox-ASR.ps1`), and SHA-256 verified auto-updater (`Update-SkyVox.ps1`). |
 
-One command starts the session. The Windows build produces `skyvox.exe` (core), `skyvox-agent.exe` (desktop agent) and `skyvox-hear.exe` (optional standalone speech gateway). Project testing reports **128+ passing regression tests** across audio alignment, both recognition modes, cancellation during final decoding, local commands and guardrails.
+### Quality Verification
 
-## License and attribution
+- **170+ automated tests passing** (`0 warnings`, `0 failures`):
+  - `client/win`: **71 passed** (including 10-state warmed Direct2D 0-heap-allocation verification, ASCII visual geometry, and Control Center hit-testing)
+  - Core workspace: **67 passed** (`fast_cmd`, `hybrid`, `skyvox_cli`, `remote_stt`, `safety`, `places`)
+  - `crates/voice`: **26 passed** (Zipformer2 streaming/offline, Qwen3 CUDA `IoBinding` KV residency, AEC3 states, async finalization cancel)
+  - `crates/agent`: **6 passed** (QPC hardware timestamp duplex alignment &amp; menus)
 
-Released under the [Apache License, Version 2.0](./LICENSE), derived from [anycua/kalino](https://github.com/anycua/kalino) (upstream copyright and attribution notices retained).
+---
+
+## Privacy & License
+
+### Privacy Boundary
+
+- **100% On-Device Transcription**: Once model weights are cached locally, `X-ASR Streaming`, `X-ASR Offline`, and local `Qwen3-ASR` transcribe entirely on your PC with zero audio leaving the machine.
+- **Secret Hygiene**: Custom STT API keys are masked in the UI and passed strictly via a process-scoped environment variable (`SKYVOX_CUSTOM_STT_KEY`) — never exposed on process command lines.
+- **Cloud Planner Choice**: If you select a cloud planner (ChatGPT, Claude, DeepSeek, Gemini, OpenAI), transcripts and screen context for complex tasks are sent to that provider. For a fully air-gapped workflow, pair local X-ASR with a local OpenAI-compatible server (`Ollama` / `llama.cpp` / `vLLM` / `LM Studio`).
+
+### License & Attribution
+
+Released under the [**Apache License, Version 2.0**](./LICENSE).
+
+SkyVox is an independent Windows 11 native evolution derived from [**anycua/kalino**](https://github.com/anycua/kalino), retaining all upstream copyright and attribution notices in accordance with Apache-2.0.
