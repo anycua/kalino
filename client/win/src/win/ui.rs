@@ -1,33 +1,42 @@
 //! What the user sees and does on the agent's own thread, the one with the message loop: the overlay (a status
-//! line at the top, a ring where the agent is about to act, a subtitle at the bottom with the words heard), the
-//! tray icon and its menu, and the low-level hooks on the user's hand (their mouse moves and clicks; with --keys
-//! their keys too, the key they tap to be heard and Esc). The user is heard all the time from the start, until they
-//! turn it off: a tap on the key or a click on the tray icon ends it, then one starts a request and one stops it, and
-//! two quickly bring it back. The overlay lets every click through and is left out of the agent's own picture.
+//! line at the top, a ring where the agent is about to act, a subtitle at the bottom with the words heard, and a
+//! fade-out reply bubble when the conversation panel is hidden), the tray icon and its menu, Win32 RegisterHotKey
+//! global shortcuts, and the mouse hook (with --keys the low-level keyboard hook too). The user is heard all the
+//! time from the start, until they turn it off. The overlay lets every click through and is left out of the agent's
+//! own picture.
 
 use super::ask::ask;
+use super::hotkey::{HotkeyManager, RegisteredHotkeys};
 use super::input::{Input, MARK};
+use super::paint::{lettered, put, text_width, Gdi};
 use super::panel;
-use super::paint::{lettered, put, text_width};
 use super::screen::{pixels, scale, Dib};
+use super::takeover::Takeover;
 use crate::agent::Agent;
-use crate::canvas::lay;
+use crate::bubble::{self, BubbleState};
+use crate::canvas::{fill, lay, tint_alpha};
+use crate::chat::Letters;
 use crate::hand::{CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
+use crate::hotkey::{HotkeyAction, HotkeyConfig, HotkeySpec};
 use crate::keys;
 use crate::lang;
-use crate::model_menu::{self, Act, Entry};
+use crate::model_menu::{self, Act, Entry, Question};
+use crate::motion::{MotionGuard, MotionOutcome, MouseGuard};
 use crate::pose;
 use crate::settings::Settings;
 use crate::tray::{Look, TrayMark};
 use crate::wire::{epoch, monotonic, Json};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -39,37 +48,65 @@ const WM_ESCAPE: u32 = WM_APP + 4;
 const WM_CAPTURED: u32 = WM_APP + 5;
 const WM_SHOWN: u32 = WM_APP + 6;
 const WM_VOICE: u32 = WM_APP + 7;       // the user speaks
+const WM_CLEANUP: u32 = WM_APP + 8;     // run explicit UI-thread cleanup before process exit
 
-const MOVE: usize = 1;              // the tray window's timer: the mark may look different
+const MOVE: usize = 1;                  // the tray window's timer: the mark may look different
+const OVERLAY_TIMER: usize = 1;
+const OVERLAY_IDLE_MS: u32 = 250;
+const OVERLAY_FADE_MS: u32 = 33;
 
-const LINE_STAYS: f64 = 3.0;        // seconds a status line stays, but for acting and choosing
+const LINE_STAYS: f64 = 3.0;            // seconds a status line stays, but for acting and choosing
 const RING_STAYS: f64 = 1.5;
-const CAPTION_STAYS: f64 = 4.0;     // seconds the subtitle stays after the last words came
-const MOVED: f64 = 3.0;             // logical units the pointer may be from where the last action left it
-const EVERY: f64 = 0.03;            // a moving pointer counts at most this often
+const CAPTION_STAYS: f64 = 4.0;         // seconds the subtitle stays after the last words came
+
+// Tray menu IDs
+const ID_LISTEN: usize = 1;
+const ID_ALWAYS: usize = 2;
+const ID_STOP: usize = 3;
+const ID_CHANGE_TRIGGER: usize = 4;
+const ID_RESET_TRIGGER: usize = 5;
+const ID_QUIT: usize = 6;
+const ID_PANEL: usize = 7;
+const ID_GUARD_RELAXED: usize = 10;
+const ID_GUARD_CLICK_ONLY: usize = 11;
+const ID_GUARD_STRICT: usize = 12;
+const ID_HK_LISTEN: usize = 20;
+const ID_HK_STOP: usize = 21;
+const ID_HK_PANEL: usize = 22;
+const ID_HK_RESET: usize = 23;
+const FIRST_ACT: usize = 100;           // the menu ids of the model part's choices, from here up
 
 #[derive(Default)]
 struct Shown {
     line: String,
-    line_until: Option<f64>,        // None: stays
+    line_until: Option<f64>,            // None: stays
     ring: Option<(f64, f64)>,
     ring_until: f64,
     caption: String,
     caption_until: f64,
+    bubble: BubbleState,
 }
 
 pub struct Ui {
     input: Arc<Input>,
+    motion: Arc<Mutex<MotionGuard>>,
+    takeover: Arc<Takeover>,
+    hotkeys_shared: Arc<RegisteredHotkeys>,
     agent: OnceLock<Arc<Agent>>,
     shown: Mutex<Shown>,
     trigger: Mutex<TriggerKey>,
-    clicks: Mutex<Taps>,            // on the tray icon
+    clicks: Mutex<Taps>,                // on the tray icon
+    hotkey_taps: Mutex<Taps>,           // on the global listen hotkey
     settings: Mutex<Settings>,
-    status: Mutex<Json>,            // what the core last said about its providers, for the menu
-    last_move: Mutex<f64>,
+    status: Mutex<Json>,                // what the core last said about its providers, for the menu
     keys_watched: AtomicBool,
     tray: AtomicIsize,
     overlay: AtomicIsize,
+    kb_hook: AtomicIsize,
+    mouse_hook: AtomicIsize,
+    ui_thread_id: AtomicU32,
+    cleaned_ui: AtomicBool,
+    cleaned_all: AtomicBool,
 }
 
 static UI: OnceLock<Ui> = OnceLock::new();
@@ -85,13 +122,35 @@ fn set(change: impl FnOnce(&mut Settings)) {
     s.save(&settings_file());
 }
 
-pub fn init(input: Arc<Input>) {
-    let s = Settings::load(&settings_file());
-    let _ = UI.set(Ui { input, agent: OnceLock::new(), shown: Mutex::new(Shown::default()),
-                        trigger: Mutex::new(TriggerKey::new(&s.trigger)), clicks: Mutex::new(Taps::default()),
-                        settings: Mutex::new(s), status: Mutex::new(Json::new()),
-                        last_move: Mutex::new(0.0), keys_watched: AtomicBool::new(false), tray: AtomicIsize::new(0),
-                        overlay: AtomicIsize::new(0) });
+pub fn init(
+    settings: Settings,
+    input: Arc<Input>,
+    motion: Arc<Mutex<MotionGuard>>,
+    takeover: Arc<Takeover>,
+    hotkeys_shared: Arc<RegisteredHotkeys>,
+) {
+    let trigger = TriggerKey::new(&settings.trigger);
+    let _ = UI.set(Ui {
+        input,
+        motion,
+        takeover,
+        hotkeys_shared,
+        agent: OnceLock::new(),
+        shown: Mutex::new(Shown::default()),
+        trigger: Mutex::new(trigger),
+        clicks: Mutex::new(Taps::default()),
+        hotkey_taps: Mutex::new(Taps::default()),
+        settings: Mutex::new(settings),
+        status: Mutex::new(Json::new()),
+        keys_watched: AtomicBool::new(false),
+        tray: AtomicIsize::new(0),
+        overlay: AtomicIsize::new(0),
+        kb_hook: AtomicIsize::new(0),
+        mouse_hook: AtomicIsize::new(0),
+        ui_thread_id: AtomicU32::new(0),
+        cleaned_ui: AtomicBool::new(false),
+        cleaned_all: AtomicBool::new(false),
+    });
 }
 
 fn ui() -> &'static Ui {
@@ -111,12 +170,32 @@ fn post(to: &AtomicIsize, msg: u32, w: usize) {
     }
 }
 
+fn clear_bubble() {
+    let Some(u) = UI.get() else { return };
+    let cleared = {
+        let mut s = u.shown.lock().unwrap();
+        let was = s.bubble.is_active();
+        s.bubble.clear();
+        was
+    };
+    if cleared {
+        post(&u.overlay, WM_SHOWN, 0);
+    }
+}
+
 /// The overlay: {"status", "label", "ring": [x, y], "box": [x, y, w, h]} in logical units from the top left; {}
-/// clears; {"caption"} alone sets the subtitle and leaves the rest as it is. From any thread.
+/// clears; {"caption"} alone sets the subtitle and leaves the rest as it is; {"chat": {...}} adds to the panel
+/// and pops a fade-out HUD bubble when the panel is hidden. From any thread.
 pub fn show(what: &Json) {
     let Some(u) = UI.get() else { return };
     if let Some(line) = what.get("chat").and_then(Value::as_object) {
-        panel::add(line);                           // a line of the conversation: the panel's alone
+        panel::add(line);
+        if !panel::shown() {
+            if let Some(text) = bubble::reply_text(line) {
+                u.shown.lock().unwrap().bubble.show(&text, monotonic());
+                post(&u.overlay, WM_SHOWN, 0);
+            }
+        }
         return;
     }
     if let Some(status) = what.get("providers").and_then(Value::as_object) {
@@ -140,16 +219,35 @@ pub fn show(what: &Json) {
         let status = what.get("status").and_then(Value::as_str).unwrap_or("");
         let label = what.get("label").and_then(Value::as_str).unwrap_or("");
         let state = what.get("state").and_then(Value::as_str).unwrap_or("");
-        s.line = if CoreState::idle(state) && label.is_empty() { String::new() } else {
-            [status, label].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(&lang::tr(": ", &[]))
+        s.line = if CoreState::idle(state) && label.is_empty() {
+            String::new()
+        } else {
+            [status, label]
+                .iter()
+                .filter(|t| !t.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(&lang::tr(": ", &[]))
         };
         let acting = CoreState::acts(state);
-        s.line_until = if !s.line.is_empty() && !acting { Some(now + LINE_STAYS) } else { None };
-        let num = |k: &str| what.get(k).and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect::<Vec<f64>>());
+        s.line_until = if !s.line.is_empty() && !acting {
+            Some(now + LINE_STAYS)
+        } else {
+            None
+        };
+        let num = |k: &str| {
+            what.get(k)
+                .and_then(Value::as_array)
+                .map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect::<Vec<f64>>())
+        };
         let (ring, boxed) = (num("ring"), num("box"));
-        s.ring = if ring.len() == 2 { Some((ring[0], ring[1])) } else if boxed.len() == 4 {
+        s.ring = if ring.len() == 2 {
+            Some((ring[0], ring[1]))
+        } else if boxed.len() == 4 {
             Some((boxed[0] + boxed[2] / 2.0, boxed[1] + boxed[3] / 2.0))
-        } else { None };
+        } else {
+            None
+        };
         s.ring_until = now + RING_STAYS;
     }
     post(&u.overlay, WM_SHOWN, 0);
@@ -179,7 +277,21 @@ fn ring(canvas: &mut [u8], cw: i32, ch: i32, cx: f64, cy: f64, radius: f64, widt
 }
 
 thread_local! {
-    static CANVAS: std::cell::RefCell<Option<Dib>> = const { std::cell::RefCell::new(None) };
+    static CANVAS: RefCell<Option<Dib>> = const { RefCell::new(None) };
+    static OVERLAY_CADENCE: Cell<u32> = const { Cell::new(OVERLAY_IDLE_MS) };
+    static HOTKEYS: RefCell<Option<HotkeyManager>> = const { RefCell::new(None) };
+}
+
+fn set_overlay_cadence(hwnd: HWND, fast: bool) {
+    let target = if fast { OVERLAY_FADE_MS } else { OVERLAY_IDLE_MS };
+    OVERLAY_CADENCE.with(|cur| {
+        if cur.get() != target {
+            cur.set(target);
+            unsafe {
+                SetTimer(Some(hwnd), OVERLAY_TIMER, target, None);
+            }
+        }
+    });
 }
 
 /// The overlay drawn anew as things stand; on the agent's thread.
@@ -188,7 +300,7 @@ fn render(hwnd: HWND) {
     let now = monotonic();
     let (w, h) = pixels();
     let s = scale();
-    let (line, ring_at, cap) = {
+    let (line, ring_at, cap, bubble_frame, fast_timer) = {
         let mut sh = u.shown.lock().unwrap();
         if sh.line_until.map_or(false, |t| now >= t) {
             sh.line.clear();
@@ -200,8 +312,15 @@ fn render(hwnd: HWND) {
         if now >= sh.caption_until {
             sh.caption.clear();
         }
-        (sh.line.clone(), sh.ring, sh.caption.clone())
+        if panel::shown() {
+            sh.bubble.clear();
+        }
+        let bf = sh.bubble.sample(now);
+        let fast = sh.bubble.needs_fast_timer(now);
+        (sh.line.clone(), sh.ring, sh.caption.clone(), bf, fast)
     };
+    set_overlay_cadence(hwnd, fast_timer);
+
     CANVAS.with(|c| {
         let mut c = c.borrow_mut();
         if c.as_ref().map_or(true, |d| d.w != w || d.h != h) {
@@ -226,6 +345,7 @@ fn render(hwnd: HWND) {
                 lay(px, w, h, &l, (w - l.w) / 2, k(36.0), k(8.0));
             }
         }
+        let mut caption_top: Option<i32> = None;
         if !cap.is_empty() {
             let size = k(22.0);
             let mut text = cap.clone();
@@ -238,7 +358,25 @@ fn render(hwnd: HWND) {
                 text = format!("…{text}");
             }
             if let Some(l) = lettered(&text, size, (k(16.0), k(8.0))) {
-                lay(px, w, h, &l, (w - l.w) / 2, h - k(90.0) - l.h, k(10.0));
+                let y = h - k(90.0) - l.h;
+                caption_top = Some(y);
+                lay(px, w, h, &l, (w - l.w) / 2, y, k(10.0));
+            }
+        }
+        if let Some(bf) = bubble_frame {
+            let max_text_w = (w * 3 / 5).min(k(560.0)).max(k(180.0));
+            let font_px = k(15.0);
+            if let Some(words) = Gdi.wrapped(&bf.text, font_px, max_text_w, false) {
+                let (padx, pady) = (k(16.0), k(10.0));
+                let bw = words.w + padx * 2;
+                let bh = words.h + pady * 2;
+                let bx = (w - bw) / 2;
+                let by = match caption_top {
+                    Some(cap_y) => (cap_y - k(14.0) - bh).max(k(72.0)),
+                    None => (h - k(90.0) - bh).max(k(72.0)),
+                };
+                fill(px, w, h, (bx, by, bw, bh), k(12.0), (22, 24, 28), 0.82 * bf.alpha);
+                tint_alpha(px, w, h, &words, bx + padx, by + pady, (255, 255, 255), bf.alpha);
             }
         }
         if let Some((x, y)) = ring_at {
@@ -254,10 +392,19 @@ fn render(hwnd: HWND) {
 fn icon(px: &[u8], n: i32) -> HICON {
     unsafe {
         let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: n,
-            biHeight: -n, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: n,
+            biHeight: -n,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
         let mut bits = std::ptr::null_mut();
-        let Ok(color) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else { return HICON::default() };
+        let Ok(color) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return HICON::default();
+        };
         std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
         let mask = CreateBitmap(n, n, 1, 1, None);
         let ii = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
@@ -280,9 +427,15 @@ fn wide<const N: usize>(text: &str) -> [u16; N] {
 fn light_taskbar() -> bool {
     let (mut light, mut size) = (0u32, std::mem::size_of::<u32>() as u32);
     let read = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                     w!("SystemUsesLightTheme"), RRF_RT_REG_DWORD, None, Some(&mut light as *mut u32 as *mut _),
-                     Some(&mut size))
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light as *mut u32 as *mut _),
+            Some(&mut size),
+        )
     };
     read.is_ok() && light != 0
 }
@@ -291,8 +444,12 @@ fn light_taskbar() -> bool {
 fn less_motion() -> bool {
     let mut moves = TRUE;
     let read = unsafe {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut moves as *mut _ as *mut _),
-                              SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut moves as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
     };
     read.is_ok() && !moves.as_bool()
 }
@@ -312,7 +469,7 @@ struct Tray {
 }
 
 thread_local! {
-    static TRAY: std::cell::RefCell<Option<Tray>> = const { std::cell::RefCell::new(None) };
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
 }
 
 impl Tray {
@@ -325,16 +482,27 @@ impl Tray {
         self.due = rest.map_or(f64::INFINITY, |r| now + r);
         unsafe {
             match rest {
-                Some(r) => { SetTimer(Some(hwnd), MOVE, (r * 1000.0) as u32, None); }
-                None => { let _ = KillTimer(Some(hwnd), MOVE); }
+                Some(r) => {
+                    SetTimer(Some(hwnd), MOVE, (r * 1000.0) as u32, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(hwnd), MOVE);
+                }
             }
         }
         if made.is_none() && tip.is_none() {
             return;
         }
-        let data = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
+        let data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | if tip.is_some() { NIF_TIP } else { NOTIFY_ICON_DATA_FLAGS(0) },
-            uCallbackMessage: WM_TRAY, hIcon: made.unwrap_or(self.icon), szTip: wide(tip.unwrap_or("")), ..Default::default() };
+            uCallbackMessage: WM_TRAY,
+            hIcon: made.unwrap_or(self.icon),
+            szTip: wide(tip.unwrap_or("")),
+            ..Default::default()
+        };
         unsafe {
             let _ = Shell_NotifyIconW(how, &data);
         }
@@ -373,8 +541,12 @@ fn tray(hwnd: HWND, add: bool) {
     let look = Look { size, light: light_taskbar(), connected: s.connected, still: less_motion() };
     TRAY.with(|t| match t.try_borrow_mut() {
         Ok(mut t) => {
-            let t = t.get_or_insert_with(|| Tray { mark: TrayMark::new((epoch() * 1e6) as u64), look,
-                                                   icon: HICON::default(), due: f64::INFINITY });
+            let t = t.get_or_insert_with(|| Tray {
+                mark: TrayMark::new((epoch() * 1e6) as u64),
+                look,
+                icon: HICON::default(),
+                due: f64::INFINITY,
+            });
             t.look = look;
             let tip = lang::tr("Kalino: {line}", &[("line", &s.line())]);
             t.show(hwnd, if add { NIM_ADD } else { NIM_MODIFY }, Some(&tip), heard(agent));
@@ -401,26 +573,60 @@ fn key_names() -> String {
     codes.iter().map(|&c| keys::display_name(c)).collect::<Vec<_>>().join(&lang::tr(" or ", &[]))
 }
 
-/// How to be heard and not, as things stand: with the trigger key when the keys are watched, else with the tray icon.
+fn listen_hotkey_label() -> Option<String> {
+    HOTKEYS.with(|hk| {
+        hk.borrow()
+            .as_ref()
+            .and_then(|m| m.current(HotkeyAction::Listen))
+            .map(|s| s.format())
+    })
+}
+
+/// How to be heard and not, as things stand: with the trigger key when --keys is enabled, else the global
+/// listen hotkey (when registered) or the tray icon.
 fn hint() -> String {
     let always = ui().agent.get().map_or(true, |a| a.ear.always());
-    match (keys_watched(), always) {
-        (true, true) => lang::tr("Listening all the time; tap {keys} to stop listening", &[("keys", &key_names())]),
-        (true, false) => lang::tr("Tap {keys} to start speaking and again to stop, twice quickly to be heard all the time",
-                                  &[("keys", &key_names())]),
+    if keys_watched() {
+        return match always {
+            true => lang::tr("Listening all the time; tap {keys} to stop listening", &[("keys", &key_names())]),
+            false => lang::tr(
+                "Tap {keys} to start speaking and again to stop, twice quickly to be heard all the time",
+                &[("keys", &key_names())],
+            ),
+        };
+    }
+    if let Some(hk) = listen_hotkey_label() {
+        return match always {
+            true => lang::tr(
+                "Listening all the time; press {keys} or click the tray icon to stop listening",
+                &[("keys", &hk)],
+            ),
+            false => lang::tr(
+                "Press {keys} or click the tray icon to start speaking and again to stop, twice quickly to be heard all the time",
+                &[("keys", &hk)],
+            ),
+        };
+    }
+    match always {
         // Windows 11 keeps a new icon behind the ^ until the user takes it out
-        (false, true) => lang::tr("Listening all the time; click the tray icon (behind the ^ if it is not there) to stop listening", &[]),
-        (false, false) => lang::tr("Click the tray icon (behind the ^ if it is not there) to start speaking and again to stop, twice quickly to be heard all the time", &[]),
+        true => lang::tr("Listening all the time; click the tray icon (behind the ^ if it is not there) to stop listening", &[]),
+        false => lang::tr("Click the tray icon (behind the ^ if it is not there) to start speaking and again to stop, twice quickly to be heard all the time", &[]),
     }
 }
 
 /// Whether the user is heard for this request, said on the screen.
 fn said_listening(agent: &Agent) {
     let s = agent.menu_state();
-    let stop = if keys_watched() { lang::tr("tap {keys} again to stop", &[("keys", &key_names())]) } else {
+    let stop = if keys_watched() {
+        lang::tr("tap {keys} again to stop", &[("keys", &key_names())])
+    } else if let Some(hk) = listen_hotkey_label() {
+        lang::tr("press {keys} again to stop", &[("keys", &hk)])
+    } else {
         lang::tr("click the tray icon again to stop", &[])
     };
-    caption(&if !s.listening { String::new() } else if s.connected {
+    caption(&if !s.listening {
+        String::new()
+    } else if s.connected {
         lang::tr("Listening… ({stop})", &[("stop", &stop)])
     } else {
         lang::tr("Core not connected; nothing said is heard", &[])
@@ -436,14 +642,19 @@ fn listen(on: bool) {
 /// The user chose to be heard all the time, or not to be: kept for the next start and said on the screen.
 fn chose_always(on: bool) {
     set(|s| s.always = Some(on));
-    caption(&match (on, keys_watched()) {
-        (false, _) => lang::tr("Always listening: off", &[]),
-        (true, true) => lang::tr("Always listening: on (tap {keys} to turn it off)", &[("keys", &key_names())]),
-        (true, false) => lang::tr("Always listening: on (click the tray icon to turn it off)", &[]),
-    });
+    let text = if !on {
+        lang::tr("Always listening: off", &[])
+    } else if keys_watched() {
+        lang::tr("Always listening: on (tap {keys} to turn it off)", &[("keys", &key_names())])
+    } else if let Some(hk) = listen_hotkey_label() {
+        lang::tr("Always listening: on (press {keys} to turn it off)", &[("keys", &hk)])
+    } else {
+        lang::tr("Always listening: on (click the tray icon to turn it off)", &[])
+    };
+    caption(&text);
 }
 
-/// The trigger key tapped or the tray icon clicked, once or twice quickly.
+/// The trigger key tapped, global listen hotkey pressed, or tray icon clicked, once or twice quickly.
 fn tapped(twice: bool) {
     let Some(agent) = ui().agent.get() else { return };
     match agent.ear.tapped(twice) {
@@ -458,9 +669,114 @@ fn set_keys(codes: Vec<u16>) {
     caption(&lang::tr("Shortcut: {keys}", &[("keys", &key_names())]));
 }
 
+fn set_panel_shown(on: bool) {
+    if on {
+        clear_bubble();
+    }
+    panel::show(on);
+    set(|s| s.panel = on);
+}
+
+fn emergency_stop() {
+    let u = ui();
+    u.takeover.bump();
+    u.input.release_all();
+    listen(false);
+    if let Some(agent) = u.agent.get() {
+        agent.hand.escaped(monotonic());
+    }
+    caption(&lang::tr("Stopped", &[]));
+}
+
+fn set_mouse_guard(mode: MouseGuard) {
+    ui().motion.lock().unwrap().set_mode(mode);
+    set(|s| s.mouse_guard = mode);
+    let label = match mode {
+        MouseGuard::Relaxed => lang::tr("Relaxed", &[]),
+        MouseGuard::ClickOnly => lang::tr("Click or key only", &[]),
+        MouseGuard::Strict => lang::tr("Strict", &[]),
+    };
+    caption(&lang::tr("Mouse guard: {mode}", &[("mode", &label)]));
+}
+
+fn hotkey_action_title(action: HotkeyAction) -> String {
+    match action {
+        HotkeyAction::Listen => lang::tr("Toggle listening", &[]),
+        HotkeyAction::Stop => lang::tr("Emergency stop", &[]),
+        HotkeyAction::Panel => lang::tr("Show or hide panel", &[]),
+    }
+}
+
+fn edit_hotkey(action: HotkeyAction) {
+    let current = ui().settings.lock().unwrap().hotkeys.get(action).to_string();
+    let title = hotkey_action_title(action);
+    let q = Question {
+        heading: lang::tr("Global hotkey for {name}", &[("name", &title)]),
+        note: lang::tr(
+            "Enter a combo such as Ctrl+Alt+Space (Ctrl, Alt, or Win required; F12 and bare Esc are not allowed)",
+            &[],
+        ),
+        value: current,
+        secret: false,
+        choices: Vec::new(),
+    };
+    let Some(typed) = ask(&q) else { return };
+    let spec = match HotkeySpec::parse(&typed) {
+        Ok(s) => s,
+        Err(e) => {
+            caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &e.to_string())]));
+            return;
+        }
+    };
+    let res = HOTKEYS.with(|hk| {
+        let mut hk = hk.borrow_mut();
+        match hk.as_mut() {
+            Some(mgr) => mgr.rebind(action, spec),
+            None => Err("hotkey manager not ready".into()),
+        }
+    });
+    match res {
+        Ok(()) => {
+            set(|s| s.hotkeys.set(action, &spec));
+            caption(&lang::tr("Global hotkey updated: {keys}", &[("keys", &spec.format())]));
+        }
+        Err(reason) => {
+            crate::place::log(&format!("rebind hotkey {} to {} failed: {reason}", action.key_name(), spec));
+            caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &reason)]));
+        }
+    }
+}
+
+fn reset_hotkeys() {
+    let defaults = HotkeyConfig::default();
+    let failures = HOTKEYS.with(|hk| {
+        let mut hk = hk.borrow_mut();
+        hk.as_mut().map_or_else(Vec::new, |mgr| mgr.register_all(&defaults))
+    });
+    set(|s| s.hotkeys = defaults);
+    if failures.is_empty() {
+        caption(&lang::tr("Global hotkeys reset to defaults", &[]));
+    } else {
+        let joined = failures
+            .iter()
+            .map(|f| f.spec.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::place::log(&format!("some default hotkeys could not be registered: {joined}"));
+        caption(&lang::tr(
+            "Global hotkey unavailable ({keys}); click the tray icon instead",
+            &[("keys", &joined)],
+        ));
+    }
+}
+
 fn menu(hwnd: HWND) {
     let Some(agent) = ui().agent.get() else { return };
     let s = agent.menu_state();
+    let (guard_mode, hk_cfg) = {
+        let st = ui().settings.lock().unwrap();
+        (st.mouse_guard, st.hotkeys.clone())
+    };
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -473,18 +789,90 @@ fn menu(hwnd: HWND) {
         add(MF_STRING | MF_GRAYED, 0, &hint());
         add(MF_STRING | MF_GRAYED, 0, &s.line());
         add(MF_SEPARATOR, 0, "");
-        add(MF_STRING, 1, &s.listen_title());
-        add(MF_STRING | if s.always { MF_CHECKED } else { MF_UNCHECKED }, 2, &lang::tr("Always listen (no key)", &[]));
-        add(MF_STRING, 3, &lang::tr("Stop what is under way", &[]));
+        add(MF_STRING, ID_LISTEN, &s.listen_title());
+        add(
+            MF_STRING | if s.always { MF_CHECKED } else { MF_UNCHECKED },
+            ID_ALWAYS,
+            &lang::tr("Always listen (no key)", &[]),
+        );
+        add(MF_STRING, ID_STOP, &lang::tr("Stop what is under way", &[]));
         add(MF_SEPARATOR, 0, "");
-        add(MF_STRING, 7, &lang::tr(if panel::shown() { "Hide the conversation" } else { "Show the conversation" }, &[]));
+        add(
+            MF_STRING,
+            ID_PANEL,
+            &lang::tr(if panel::shown() { "Hide the conversation" } else { "Show the conversation" }, &[]),
+        );
+
+        // Mouse guard submenu
+        if let Ok(guard_sub) = CreatePopupMenu() {
+            let add_g = |id: usize, active: bool, text: &str| {
+                let flags = MF_STRING | if active { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(guard_sub, flags, id, &HSTRING::from(text));
+            };
+            add_g(
+                ID_GUARD_RELAXED,
+                guard_mode == MouseGuard::Relaxed,
+                &lang::tr("Relaxed (default, ignore small bumps)", &[]),
+            );
+            add_g(
+                ID_GUARD_CLICK_ONLY,
+                guard_mode == MouseGuard::ClickOnly,
+                &lang::tr("Click or key only (ignore mouse moves)", &[]),
+            );
+            add_g(
+                ID_GUARD_STRICT,
+                guard_mode == MouseGuard::Strict,
+                &lang::tr("Strict (pause on any mouse move)", &[]),
+            );
+            let _ = AppendMenuW(m, MF_POPUP, guard_sub.0 as usize, &HSTRING::from(lang::tr("Mouse guard", &[])));
+        }
+
+        // Global hotkeys submenu
+        if let Ok(hk_sub) = CreatePopupMenu() {
+            let item_label = |action: HotkeyAction, tmpl: &str| {
+                let active = HOTKEYS.with(|h| h.borrow().as_ref().and_then(|mgr| mgr.current(action)));
+                let keys_text = active.map(|x| x.format()).unwrap_or_else(|| hk_cfg.get(action).to_string());
+                let mut label = lang::tr(tmpl, &[("keys", &keys_text)]);
+                if active.is_none() {
+                    label.push_str(&lang::tr(" (unavailable)", &[]));
+                }
+                label
+            };
+            let _ = AppendMenuW(
+                hk_sub,
+                MF_STRING,
+                ID_HK_LISTEN,
+                &HSTRING::from(item_label(HotkeyAction::Listen, "Toggle listening: {keys}")),
+            );
+            let _ = AppendMenuW(
+                hk_sub,
+                MF_STRING,
+                ID_HK_STOP,
+                &HSTRING::from(item_label(HotkeyAction::Stop, "Emergency stop: {keys}")),
+            );
+            let _ = AppendMenuW(
+                hk_sub,
+                MF_STRING,
+                ID_HK_PANEL,
+                &HSTRING::from(item_label(HotkeyAction::Panel, "Show or hide panel: {keys}")),
+            );
+            let _ = AppendMenuW(hk_sub, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(
+                hk_sub,
+                MF_STRING,
+                ID_HK_RESET,
+                &HSTRING::from(lang::tr("Reset global hotkeys to defaults", &[])),
+            );
+            let _ = AppendMenuW(m, MF_POPUP, hk_sub.0 as usize, &HSTRING::from(lang::tr("Global hotkeys", &[])));
+        }
+
         add(MF_SEPARATOR, 0, "");
         if keys_watched() {
-            add(MF_STRING, 4, &lang::tr("Change the shortcut…", &[]));
-            add(MF_STRING, 5, &lang::tr("Reset the shortcut to Right Ctrl", &[]));
+            add(MF_STRING, ID_CHANGE_TRIGGER, &lang::tr("Change the shortcut…", &[]));
+            add(MF_STRING, ID_RESET_TRIGGER, &lang::tr("Reset the shortcut to Right Ctrl", &[]));
             add(MF_SEPARATOR, 0, "");
         }
-        add(MF_STRING, 6, &lang::tr("Quit Kalino", &[]));
+        add(MF_STRING, ID_QUIT, &lang::tr("Quit Kalino", &[]));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(hwnd);
@@ -492,41 +880,37 @@ fn menu(hwnd: HWND) {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(m);
         match id {
-            1 => listen(!agent.ear.listening()),
-            2 => {
+            ID_LISTEN => listen(!agent.ear.listening()),
+            ID_ALWAYS => {
                 let always = !agent.ear.always();
                 agent.ear.set_always(always);
                 agent.ear.set_listening(false);
                 chose_always(always);
             }
-            3 => {
-                listen(false);
-                agent.hand.escaped(monotonic());              // as Esc: the core stops what is under way
-            }
-            4 => {
+            ID_STOP => emergency_stop(),
+            ID_CHANGE_TRIGGER => {
                 caption(&lang::tr("Press the key you want to start speaking with (Esc gives up)", &[]));
                 ui().trigger.lock().unwrap().capturing = true;
             }
-            5 => set_keys(vec![RIGHT_CTRL]),
-            7 => {
-                let on = !panel::shown();
-                panel::show(on);
-                set(|s| s.panel = on);
-            }
+            ID_RESET_TRIGGER => set_keys(vec![RIGHT_CTRL]),
+            ID_PANEL => set_panel_shown(!panel::shown()),
+            ID_GUARD_RELAXED => set_mouse_guard(MouseGuard::Relaxed),
+            ID_GUARD_CLICK_ONLY => set_mouse_guard(MouseGuard::ClickOnly),
+            ID_GUARD_STRICT => set_mouse_guard(MouseGuard::Strict),
+            ID_HK_LISTEN => edit_hotkey(HotkeyAction::Listen),
+            ID_HK_STOP => edit_hotkey(HotkeyAction::Stop),
+            ID_HK_PANEL => edit_hotkey(HotkeyAction::Panel),
+            ID_HK_RESET => reset_hotkeys(),
             n if n >= FIRST_ACT && n - FIRST_ACT < acts.len() => act(&agent, &acts[n - FIRST_ACT]),
-            6 => {
-                let data = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
-                                             ..Default::default() };
-                let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            ID_QUIT => {
                 crate::place::log("quit from the tray menu");
+                cleanup_before_exit();
                 std::process::exit(0);
             }
             _ => {}
         }
     }
 }
-
-const FIRST_ACT: usize = 100;        // the menu ids of the model part's choices, from here up
 
 /// The model part of the menu put into `m`: a line to read as a grey item, a header too, a choice as an item whose
 /// id finds its act in `acts`.
@@ -582,7 +966,20 @@ fn act(agent: &Agent, a: &Act) {
     }
 }
 
-static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn handle_hotkey(id: i32) {
+    let action = HOTKEYS.with(|hk| hk.borrow().as_ref().and_then(|mgr| mgr.action_of(id)));
+    let Some(action) = action else { return };
+    match action {
+        HotkeyAction::Listen => {
+            let outcome = ui().hotkey_taps.lock().unwrap().tap(monotonic());
+            tapped(outcome == Outcome::Twice);
+        }
+        HotkeyAction::Stop => emergency_stop(),
+        HotkeyAction::Panel => set_panel_shown(!panel::shown()),
+    }
+}
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -595,11 +992,16 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 tapped(click == Outcome::Twice);
             }
         }
+        WM_HOTKEY => handle_hotkey(w.0 as i32),
+        WM_CLEANUP => {
+            cleanup_on_ui_thread();
+        }
         WM_REFRESH | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => tray(hwnd, false),    // the taskbar's colour and size too
         WM_TIMER if w.0 == MOVE => moved(hwnd, false),
         WM_VOICE => moved(hwnd, true),
         WM_TAPPED => tapped(w.0 == 1),
         WM_ESCAPE => {
+            ui().input.release_all();
             if ui().agent.get().map_or(false, |a| a.ear.listening()) {
                 listen(false);
             }
@@ -660,6 +1062,7 @@ fn seen_key(vk: u16, down: bool) {
             if !down || repeat || keys::is_modifier_vk(vk) {
                 return;                                 // a modifier alone changes nothing on the screen
             }
+            u.takeover.bump();
             if vk == 0x1B {
                 agent.hand.escaped(now);
                 post(&u.tray, WM_ESCAPE, 0);
@@ -687,28 +1090,139 @@ fn seen_mouse(event: u32, pt: POINT) {
         panel::hand_back();                         // the panel takes the user's clicks and scrolls again
         return;                                     // and moving on it is not the user's hand on the agent's work
     }
+    let s = scale();
+    let pos = (pt.x as f64 / s, pt.y as f64 / s);
+    let now = monotonic();
     match event {
         WM_MOUSEMOVE => {
-            let now = monotonic();
-            {
-                let mut last = u.last_move.lock().unwrap();
-                if now - *last < EVERY {
-                    return;
-                }
-                let s = scale();
-                let (x, y) = (pt.x as f64 / s, pt.y as f64 / s);
-                let left = u.input.placed();
-                if (x - left.0).abs() <= MOVED && (y - left.1).abs() <= MOVED {
-                    return;
-                }
-                *last = now;
+            let outcome = u.motion.lock().unwrap().on_move(pos, now);
+            if outcome == MotionOutcome::PointerMove {
+                agent.hand.moved(false);
             }
-            agent.hand.moved(false);
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let _ = u.motion.lock().unwrap().on_press(Some(pos), now);
+            u.takeover.bump();
             agent.hand.moved(true);
         }
         _ => {}
+    }
+}
+
+// ------------------------------------------------------------------ explicit shutdown cleanup
+
+fn unhook(slot: &AtomicIsize) {
+    let raw = slot.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+        }
+    }
+}
+
+fn remove_tray_icon(tray_hwnd: HWND) {
+    if !tray_hwnd.is_invalid() {
+        let data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: tray_hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
+}
+
+/// Runs UI-thread-affine cleanup: unregisters RegisterHotKey bindings, destroys tray icon/HICON,
+/// frees overlay GDI DIB, unhooks LL hooks, and destroys windows.
+fn cleanup_on_ui_thread() {
+    let Some(u) = UI.get() else { return };
+    if u.cleaned_ui.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    u.takeover.bump();
+    u.input.release_all();
+
+    HOTKEYS.with(|hk| {
+        if let Some(mgr) = hk.borrow_mut().as_mut() {
+            mgr.unregister_all();
+        }
+    });
+    unhook(&u.kb_hook);
+    unhook(&u.mouse_hook);
+
+    let tray_raw = u.tray.swap(0, Ordering::SeqCst);
+    if tray_raw != 0 {
+        let hwnd = HWND(tray_raw as *mut _);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), MOVE);
+        }
+        remove_tray_icon(hwnd);
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+    TRAY.with(|t| {
+        if let Some(mut tray) = t.borrow_mut().take() {
+            if !tray.icon.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(tray.icon);
+                }
+                tray.icon = HICON::default();
+            }
+        }
+    });
+
+    let overlay_raw = u.overlay.swap(0, Ordering::SeqCst);
+    if overlay_raw != 0 {
+        let hwnd = HWND(overlay_raw as *mut _);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), OVERLAY_TIMER);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    CANVAS.with(|c| {
+        *c.borrow_mut() = None; // drops Dib, releasing HDC and HBITMAP
+    });
+    panel::destroy();
+}
+
+/// Unified explicit cleanup called before every `std::process::exit()` path.
+/// Safe to invoke from either the UI thread or a background thread (e.g. `follow_parent()`).
+pub fn cleanup_before_exit() {
+    let Some(u) = UI.get() else { return };
+    if u.cleaned_all.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    u.takeover.bump();
+    u.input.release_all();
+
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    let ui_tid = u.ui_thread_id.load(Ordering::SeqCst);
+    if ui_tid != 0 && cur_tid == ui_tid {
+        cleanup_on_ui_thread();
+        return;
+    }
+
+    // Background thread: ask the UI thread to perform thread-affine cleanup (RegisterHotKey, GDI, windows),
+    // waiting briefly before falling back to cross-thread-safe cleanup.
+    let tray_raw = u.tray.load(Ordering::SeqCst);
+    if tray_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(tray_raw as *mut _)), WM_CLEANUP, WPARAM(0), LPARAM(0));
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while !u.cleaned_ui.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if !u.cleaned_ui.load(Ordering::SeqCst) {
+        unhook(&u.kb_hook);
+        unhook(&u.mouse_hook);
+        let fallback_tray = u.tray.swap(0, Ordering::SeqCst);
+        if fallback_tray != 0 {
+            remove_tray_icon(HWND(fallback_tray as *mut _));
+        }
+        u.hotkeys_shared.clear();
     }
 }
 
@@ -724,19 +1238,24 @@ fn window(class: PCWSTR, proc_: WNDPROC, ex: WINDOW_EX_STYLE, style: WINDOW_STYL
     }
 }
 
-/// The agent's thread: the overlay, the tray icon and the hooks (the keyboard's only with `keys`: enterprise
-/// antivirus takes a program that watches every key for a key logger), then the message loop. Never returns.
+/// The agent's thread: the overlay, the tray icon, RegisterHotKey global shortcuts, and the mouse hook
+/// (the low-level keyboard hook only with `keys`), then the message loop. Never returns.
 pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
     let u = ui();
     let _ = u.agent.set(agent.clone());
+    u.ui_thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
     agent.ear.set_always(u.settings.lock().unwrap().hears_always());
     let (w, h) = pixels();
-    let overlay = window(w!("KalinoOverlay"), Some(overlay_proc),
-                         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                         WS_POPUP, (w, h));
+    let overlay = window(
+        w!("KalinoOverlay"),
+        Some(overlay_proc),
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_POPUP,
+        (w, h),
+    );
     let tray_window = window(w!("KalinoTray"), Some(tray_proc), WINDOW_EX_STYLE(0), WS_OVERLAPPED, (0, 0));
-    u.overlay.store(overlay.0 as isize, Ordering::Relaxed);
-    u.tray.store(tray_window.0 as isize, Ordering::Relaxed);
+    u.overlay.store(overlay.0 as isize, Ordering::SeqCst);
+    u.tray.store(tray_window.0 as isize, Ordering::SeqCst);
     unsafe {
         if let Err(e) = SetWindowDisplayAffinity(overlay, WDA_EXCLUDEFROMCAPTURE) {
             crate::place::log(&format!("the overlay may show in the pictures: {e}"));
@@ -745,25 +1264,60 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         // Windows would take it for by its size, holding back every app's notifications.
         let _ = SetPropW(overlay, w!("NonRudeHWND"), Some(HANDLE(1 as *mut _)));
         let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
-        SetTimer(Some(overlay), 1, 250, None);
+        SetTimer(Some(overlay), OVERLAY_TIMER, OVERLAY_IDLE_MS, None);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+
+        // Register Win32 global hotkeys (never falls back to WH_KEYBOARD_LL on conflict).
+        let hk_cfg = u.settings.lock().unwrap().hotkeys.clone();
+        let failures = HOTKEYS.with(|hk| {
+            let mut mgr = HotkeyManager::new(tray_window, u.hotkeys_shared.clone());
+            let fails = mgr.register_all(&hk_cfg);
+            *hk.borrow_mut() = Some(mgr);
+            fails
+        });
+        if !failures.is_empty() {
+            for f in &failures {
+                crate::place::log(&format!(
+                    "global hotkey {} ({}) could not be registered: {}",
+                    f.action.key_name(),
+                    f.spec,
+                    f.reason
+                ));
+            }
+            let joined = failures.iter().map(|f| f.spec.as_str()).collect::<Vec<_>>().join(", ");
+            caption(&lang::tr(
+                "Global hotkey unavailable ({keys}); click the tray icon instead",
+                &[("keys", &joined)],
+            ));
+        }
+
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         if keys {
-            if SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance), 0).is_ok() {
-                u.keys_watched.store(true, Ordering::Relaxed);
-                agent.hand.hearing();
-            } else {
-                crate::place::log("the keyboard hook could not be set: no trigger key, no Esc");
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance), 0) {
+                Ok(h) => {
+                    u.kb_hook.store(h.0 as isize, Ordering::SeqCst);
+                    u.keys_watched.store(true, Ordering::Relaxed);
+                    agent.hand.hearing();
+                }
+                Err(_) => {
+                    crate::place::log("the keyboard hook could not be set: no trigger key, no Esc");
+                }
             }
         }
-        let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(instance), 0);
-        if m.is_err() {
-            crate::place::log("the mouse hook could not be set: the user's hand is not watched");
+        match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(instance), 0) {
+            Ok(h) => {
+                u.mouse_hook.store(h.0 as isize, Ordering::SeqCst);
+            }
+            Err(_) => {
+                crate::place::log("the mouse hook could not be set: the user's hand is not watched");
+            }
         }
     }
     let tw = tray_window.0 as isize;
-    agent.loudness.heard(Box::new(|level| if level >= pose::SPEAKING {
-        post(&ui().tray, WM_VOICE, 0);
+    agent.loudness.heard(Box::new(|level| {
+        if level >= pose::SPEAKING {
+            post(&ui().tray, WM_VOICE, 0);
+        }
     }));
     *agent.on_change.lock().unwrap() = Some(Arc::new(move || unsafe {
         let _ = PostMessageW(Some(HWND(tw as *mut _)), WM_REFRESH, WPARAM(0), LPARAM(0));
@@ -772,8 +1326,13 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         let s = u.settings.lock().unwrap();
         (s.panel, s.place)
     };
-    panel::create(place, panel::Asks { menu: || menu(HWND(ui().tray.load(Ordering::Relaxed) as *mut _)),
-                                       placed: |at| set(|s| s.place = at) });
+    panel::create(
+        place,
+        panel::Asks {
+            menu: || menu(HWND(ui().tray.load(Ordering::Relaxed) as *mut _)),
+            placed: |at| set(|s| s.place = at),
+        },
+    );
     panel::show(shows);
     tray(tray_window, true);
     crate::place::log(&format!("the screen is {w} by {h} pixels at {:.2} pixels a unit", scale()));
@@ -785,5 +1344,6 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         }
     }
     crate::place::log("the message loop ended");
+    cleanup_before_exit();
     std::process::exit(0);
 }

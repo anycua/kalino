@@ -46,6 +46,15 @@ pub fn lay(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, radiu
 
 /// Lettering's coverage laid onto the canvas in a colour, its top left at (x, y), over what is there.
 pub fn tint(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, color: Rgb) {
+    tint_alpha(canvas, cw, ch, l, x, y, color, 1.0);
+}
+
+/// Lettering's coverage laid onto the canvas in a colour scaled by `alpha` (0..=1), over what is there.
+pub fn tint_alpha(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, color: Rgb, alpha: f64) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
     for j in 0..l.h {
         let py = y + j;
         if py < 0 || py >= ch {
@@ -56,7 +65,7 @@ pub fn tint(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, colo
             if px < 0 || px >= cw {
                 continue;
             }
-            let c = l.cover[(j * l.w + i) as usize] as f64 / 255.0;
+            let c = (l.cover[(j * l.w + i) as usize] as f64 / 255.0) * alpha;
             if c <= 0.0 {
                 continue;
             }

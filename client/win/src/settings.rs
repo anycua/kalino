@@ -2,6 +2,8 @@
 //! heard, whether they are heard all the time, whether the conversation panel shows, and where they put it.
 
 use crate::hand::RIGHT_CTRL;
+use crate::hotkey::{HotkeyAction, HotkeyConfig};
+use crate::motion::MouseGuard;
 use crate::wire::Json;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -17,6 +19,10 @@ pub struct Settings {
     pub panel: bool,
     /// Where the user put the panel and how big they made it; None until they have.
     pub place: Option<Place>,
+    /// Global Win32 `RegisterHotKey` shortcuts (listen, stop, panel).
+    pub hotkeys: HotkeyConfig,
+    /// Mouse guard sensitivity policy: `"relaxed"` (default), `"click_only"`, or `"strict"`.
+    pub mouse_guard: MouseGuard,
 }
 
 impl Settings {
@@ -26,9 +32,24 @@ impl Settings {
             a.iter().filter_map(|k| k.as_u64()).filter_map(|k| u16::try_from(k).ok()).collect()
         });
         let place: Vec<f64> = v["place"].as_array().map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect());
-        Settings { trigger: if trigger.is_empty() { vec![RIGHT_CTRL] } else { trigger },
-                   always: v["always_listen"].as_bool(), panel: v["panel"].as_bool().unwrap_or(true),
-                   place: Place::try_from(place).ok() }
+        let hk = &v["hotkeys"];
+        let hotkeys = HotkeyConfig {
+            listen: HotkeyConfig::normalized_or_default(HotkeyAction::Listen, hk["listen"].as_str()),
+            stop: HotkeyConfig::normalized_or_default(HotkeyAction::Stop, hk["stop"].as_str()),
+            panel: HotkeyConfig::normalized_or_default(HotkeyAction::Panel, hk["panel"].as_str()),
+        };
+        let mouse_guard = v["mouse_guard"]
+            .as_str()
+            .map(MouseGuard::from_str_or_default)
+            .unwrap_or_default();
+        Settings {
+            trigger: if trigger.is_empty() { vec![RIGHT_CTRL] } else { trigger },
+            always: v["always_listen"].as_bool(),
+            panel: v["panel"].as_bool().unwrap_or(true),
+            place: Place::try_from(place).ok(),
+            hotkeys,
+            mouse_guard,
+        }
     }
 
     /// The settings as the file holds them. A choice the user has not made is left out: written down with the others,
@@ -44,6 +65,15 @@ impl Settings {
         if let Some(place) = self.place {
             out.insert("place".into(), json!(place));
         }
+        out.insert(
+            "hotkeys".into(),
+            json!({
+                "listen": self.hotkeys.listen,
+                "stop": self.hotkeys.stop,
+                "panel": self.hotkeys.panel,
+            }),
+        );
+        out.insert("mouse_guard".into(), json!(self.mouse_guard.as_str()));
         Value::Object(out)
     }
 
