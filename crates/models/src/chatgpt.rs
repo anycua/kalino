@@ -63,6 +63,9 @@ pub const PLAN_SCOPE: &str = plan_scope!();
 pub const SCOPES: &str = concat!("openid profile email offline_access resource.invoke ", plan_scope!());
 pub const APP_NAME: &str = "Kalino";
 pub const CALLBACK: &str = "/auth/callback";
+/// How far this computer's clock and OpenAI's may be apart, in seconds, the usual allowance: an ID token issued, or
+/// valid from, this much after this clock's now is taken, and so is one that expired this long before it.
+pub const CLOCK_SKEW: f64 = 60.0;
 /// The port on this machine the browser comes back to after the sign-in.
 pub const PORT: u16 = 1455;
 pub const PORT_HELD: &str = "another sign-in waiting there (Codex's uses it too) has to finish or close first";
@@ -188,8 +191,8 @@ pub fn verify_id_token(id_token: &str, client_id: &str, nonce: &str, jwks: &str)
 }
 
 /// verify_id_token against these keys at this time (seconds since 1970): RS256, the key its kid names, the claims
-/// exp, iss, aud and sub all there, issued by OpenAI for `client_id`, not expired, not issued or valid only later, and
-/// carrying `nonce` when one is given.
+/// exp, iss, aud and sub all there, issued by OpenAI for `client_id`, not expired, not issued or valid only later (each
+/// within CLOCK_SKEW of `now`), and carrying `nonce` when one is given.
 pub fn verify_with(id_token: &str, client_id: &str, nonce: &str, keys: &Value, now: f64) -> Result<Map<String, Value>, Error> {
     let bad = |why: &str| Error::SignIn(format!("the ID token {why}"));
     let parts: Vec<&str> = id_token.split('.').collect();
@@ -219,11 +222,11 @@ pub fn verify_with(id_token: &str, client_id: &str, nonce: &str, keys: &Value, n
         }
     }
     let int = |k: &str| claims.get(k).map(|v| kalino_base::py::int_of(v).map_err(|_| bad(&format!("has an {k} that is no number"))));
-    if int("exp").transpose()?.is_some_and(|exp| (exp as f64) <= now) {
+    if int("exp").transpose()?.is_some_and(|exp| (exp as f64) + CLOCK_SKEW <= now) {
         return Err(bad("has expired"));
     }
     for k in ["iat", "nbf"] {
-        if int(k).transpose()?.is_some_and(|t| (t as f64) > now) {
+        if int(k).transpose()?.is_some_and(|t| (t as f64) > now + CLOCK_SKEW) {
             return Err(bad(&format!("is not valid yet ({k})")));
         }
     }
