@@ -247,7 +247,12 @@ impl HotkeySpec {
 
     /// Whether a `SendInput` combo (`mods` + `vks`) would trigger this registered hotkey.
     pub fn matches_combo(&self, mods: &[Modifier], vks: &[u16]) -> bool {
-        let mut mask = 0u32;
+        self.matches_combo_with_held(&[], mods, vks)
+    }
+
+    /// Explicit key_down actions and the current combo contribute to the same OS modifier mask.
+    pub fn matches_combo_with_held(&self, held: &[u16], mods: &[Modifier], vks: &[u16]) -> bool {
+        let mut mask = held.iter().fold(0, |m, &vk| m | modifier_flag_of_vk(vk as u32));
         for m in mods {
             mask |= match m {
                 Modifier::Control => MOD_CONTROL,
@@ -262,14 +267,7 @@ impl HotkeySpec {
 
     /// Whether pressing `vk` while `held_vks` are already held by the agent would trigger this hotkey.
     pub fn matches_vk_with_held(&self, held_vks: &[u16], vk: u16) -> bool {
-        if vk as u32 != self.vk {
-            return false;
-        }
-        let mut mask = 0u32;
-        for &h in held_vks {
-            mask |= modifier_flag_of_vk(h as u32);
-        }
-        mask == self.mods
+        self.matches_combo_with_held(held_vks, &[], &[vk])
     }
 }
 

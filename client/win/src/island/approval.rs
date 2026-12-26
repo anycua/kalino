@@ -70,6 +70,26 @@ pub struct ApprovalCard {
 }
 
 impl ApprovalCard {
+    pub fn same_request(&self, other: &Self) -> bool {
+        self.id == other.id && self.kind == other.kind && self.why == other.why
+            && self.target == other.target && self.preview == other.preview
+    }
+
+    /// Preserve the generation only for an uninterrupted, identical retransmission.
+    pub fn update(slot: &mut Option<Self>, next: Option<Self>) {
+        if !matches!((&*slot, &next), (Some(a), Some(b)) if a.same_request(b)) {
+            *slot = next;
+        }
+    }
+
+    pub fn consume(slot: &mut Option<Self>, expected: &Self) -> bool {
+        if slot.as_ref() != Some(expected) {
+            return false;
+        }
+        *slot = None;
+        true
+    }
+
     /// Parses `ask` JSON value. Returns `None` when `ask` is `null` or lacks a non-empty `id`.
     pub fn from_value(v: &Value, now: f64) -> Option<Self> {
         let obj = v.as_object()?;
@@ -177,6 +197,7 @@ pub enum ApprovalOutcome {
 #[derive(Clone, Debug, Default)]
 pub struct ApprovalTracker {
     card: Option<ApprovalCard>,
+    visible_since: Option<f64>,
     confirm_pressed: bool,
     hold_started: Option<f64>,
 }
@@ -190,29 +211,33 @@ impl ApprovalTracker {
         self.card.is_some()
     }
 
-    /// Replaces or clears the active approval card. Same `id` preserves `shown_at` so arm guard does not reset.
+    /// The source preserves the timestamp for identical, uninterrupted requests.
     pub fn set_card(&mut self, next: Option<ApprovalCard>) {
-        match (&self.card, &next) {
-            (Some(cur), Some(inc)) if cur.id == inc.id => {
-                // Keep original shown_at and any in-progress hold when identical ask re-arrives.
-                return;
-            }
-            _ => {
-                self.card = next;
-                self.confirm_pressed = false;
-                self.hold_started = None;
-            }
+        if self.card != next {
+            self.cancel_press();
+            self.visible_since = next.as_ref().map(|c| c.shown_at);
+            self.card = next;
         }
+    }
+
+    pub fn start_guard(&mut self, now: f64) {
+        self.cancel_press();
+        self.visible_since = Some(now);
+    }
+
+    pub fn arm_remaining(&self, now: f64) -> f64 {
+        self.visible_since.map_or(0.0, |t| (t + ARM_GUARD_SECS - now).max(0.0))
     }
 
     pub fn clear(&mut self) {
         self.card = None;
+        self.visible_since = None;
         self.confirm_pressed = false;
         self.hold_started = None;
     }
 
     pub fn is_armed(&self, now: f64) -> bool {
-        self.card.as_ref().map_or(false, |c| c.is_armed(now))
+        self.is_active() && self.visible_since.is_some_and(|t| now >= t + ARM_GUARD_SECS)
     }
 
     pub fn is_holding(&self) -> bool {
@@ -232,7 +257,7 @@ impl ApprovalTracker {
         let Some(card) = &self.card else {
             return ApprovalOutcome::None;
         };
-        if !card.is_armed(now) {
+        if !self.is_armed(now) {
             return ApprovalOutcome::BlockedByArmGuard;
         }
         self.confirm_pressed = true;
@@ -254,7 +279,7 @@ impl ApprovalTracker {
             self.hold_started = None;
             return ApprovalOutcome::None;
         }
-        if !card.is_armed(now) {
+        if !self.is_armed(now) {
             self.hold_started = None;
             return ApprovalOutcome::BlockedByArmGuard;
         }
@@ -299,7 +324,7 @@ impl ApprovalTracker {
         let Some(card) = &self.card else {
             return ApprovalOutcome::None;
         };
-        if !card.is_armed(now) {
+        if !self.is_armed(now) {
             return ApprovalOutcome::BlockedByArmGuard;
         }
         let id = card.id.clone();

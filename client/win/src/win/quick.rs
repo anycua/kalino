@@ -9,7 +9,7 @@ use super::island;
 use super::paint::font;
 use super::screen::scale;
 use crate::lang;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use windows::core::{w, BOOL, HSTRING};
@@ -20,6 +20,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetCompositionStringW, ImmReleaseContext, GCS_COMPSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -71,6 +73,27 @@ struct QuickResources {
 
 thread_local! {
     static RES: RefCell<Option<QuickResources>> = const { RefCell::new(None) };
+    static COMPOSING: Cell<bool> = const { Cell::new(false) };
+    static CONSUMED: Cell<usize> = const { Cell::new(0) };
+}
+
+fn composing(edit: HWND) -> bool {
+    if COMPOSING.get() {
+        return true;
+    }
+    unsafe {
+        let context = ImmGetContext(edit);
+        if context.is_invalid() {
+            return false;
+        }
+        let active = ImmGetCompositionStringW(context, GCS_COMPSTR, None, 0) > 0;
+        let _ = ImmReleaseContext(edit, context);
+        active
+    }
+}
+
+fn shortcut(vk: usize, ime: bool, shift: bool, repeated: bool) -> bool {
+    !ime && !repeated && (vk == 0x1B || (vk == 0x0D && !shift))
 }
 
 fn k(v: f64, s: f64) -> i32 {
@@ -126,7 +149,6 @@ pub fn create(asks: Asks) {
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance,
             lpszClassName: w!("KalinoQuickInput"),
-            hbrBackground: brush_bg,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
@@ -136,7 +158,7 @@ pub fn create(asks: Asks) {
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             w!("KalinoQuickInput"),
             w!("Kalino"),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
             w_px,
@@ -171,7 +193,7 @@ pub fn create(asks: Asks) {
         let hint_h = k(18.0, s);
         let edit_h = h_px - pad * 2 - hint_h - k(4.0, s);
         let font_edit = font(k(14.5, s).max(12));
-        let font_hint = font(k(11.0, s).max(10));
+        let font_hint = font(k(12.0, s).max(10));
 
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -238,6 +260,10 @@ pub fn toggle() {
 
 /// Opens and focuses the Quick Text Input bar right below the Dynamic Island.
 pub fn open() {
+    open_from(unsafe { GetForegroundWindow() });
+}
+
+pub fn open_from(fg: HWND) {
     let sh = shared();
     let raw = sh.hwnd.load(Ordering::Relaxed);
     let edit_raw = sh.edit_hwnd.load(Ordering::Relaxed);
@@ -246,13 +272,11 @@ pub fn open() {
     }
     let hwnd = HWND(raw as *mut _);
     let edit = HWND(edit_raw as *mut _);
-    let s = scale();
-    let w_px = k(BAR_WIDTH_DP, s);
-    let h_px = k(BAR_HEIGHT_DP, s);
-
     unsafe {
         // Remember foreground window before taking focus so we can restore it cleanly.
-        let fg = GetForegroundWindow();
+        if !sh.visible.load(Ordering::Acquire) {
+            sh.prev_foreground.store(0, Ordering::Release);
+        }
         if !fg.is_invalid() && fg != hwnd {
             let mut pid = 0u32;
             GetWindowThreadProcessId(fg, Some(&mut pid));
@@ -263,16 +287,20 @@ pub fn open() {
 
         let (cx, island_bottom) = island::anchor_bottom_center();
         let mon = MonitorFromPoint(POINT { x: cx, y: island_bottom }, MONITOR_DEFAULTTONEAREST);
+        let s = super::screen::monitor_scale(mon);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let wa = mi.rcWork;
-        let x = (cx - w_px / 2).clamp(wa.left + k(8.0, s), (wa.right - w_px - k(8.0, s)).max(wa.left));
-        let y = (island_bottom + k(8.0, s)).clamp(wa.top + k(8.0, s), (wa.bottom - h_px - k(8.0, s)).max(wa.top));
+        let pad = k(8.0, s);
+        let w_px = k(BAR_WIDTH_DP, s).min((wa.right - wa.left - 2 * pad).max(1));
+        let h_px = k(BAR_HEIGHT_DP, s).min((wa.bottom - wa.top - 2 * pad).max(1));
+        let x = (cx - w_px / 2).clamp(wa.left + pad, (wa.right - w_px - pad).max(wa.left + pad));
+        let y = (island_bottom + pad).clamp(wa.top + pad, (wa.bottom - h_px - pad).max(wa.top + pad));
 
-        let _ = SetWindowPos(
+        if SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
             x,
@@ -280,11 +308,17 @@ pub fn open() {
             w_px,
             h_px,
             SWP_SHOWWINDOW,
-        );
+        ).is_err() {
+            return;
+        }
         sh.visible.store(true, Ordering::SeqCst);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(edit));
+        if GetForegroundWindow() == hwnd {
+            let _ = SetFocus(Some(edit));
+        } else {
+            hide(false);
+        }
     }
 }
 
@@ -299,16 +333,16 @@ pub fn hide(restore_focus: bool) {
         return;
     }
     unsafe {
-        let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE);
-        if restore_focus {
-            let prev = sh.prev_foreground.swap(0, Ordering::SeqCst);
-            if prev != 0 {
-                let target = HWND(prev as *mut _);
-                if IsWindow(Some(target)).as_bool() {
-                    let _ = SetForegroundWindow(target);
-                }
+        let hwnd = HWND(raw as *mut _);
+        let prev = sh.prev_foreground.swap(0, Ordering::SeqCst);
+        if restore_focus && prev != 0 && GetForegroundWindow() == hwnd {
+            let target = HWND(prev as *mut _);
+            if IsWindow(Some(target)).as_bool() && IsWindowVisible(target).as_bool() {
+                let _ = SetForegroundWindow(target);
             }
         }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        COMPOSING.set(false);
     }
 }
 
@@ -366,35 +400,29 @@ unsafe extern "system" fn edit_subclass_proc(
     w: WPARAM,
     l: LPARAM,
 ) -> LRESULT {
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_PASTE)
+        && unsafe { GetMessageExtraInfo().0 as usize } == super::input::MARK
+    {
+        return LRESULT(0);
+    }
     match msg {
+        WM_IME_STARTCOMPOSITION => {
+            COMPOSING.set(true);
+            CONSUMED.set(0);
+        }
+        WM_IME_ENDCOMPOSITION | WM_KILLFOCUS => COMPOSING.set(false),
         WM_KEYDOWN => {
-            let vk = w.0 as u32;
-            if vk == 0x1B {
-                // Esc: close and return focus to previous window
-                hide(true);
+            CONSUMED.set(0);
+            if matches!(w.0, 0x1B | 0x0D) && is_focused()
+                && shortcut(w.0, composing(hwnd), unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0, l.0 & (1 << 30) != 0)
+            {
+                CONSUMED.set(w.0);
+                if w.0 == 0x1B { hide(true); } else { submit_current(); }
                 return LRESULT(0);
             }
-            if vk == 0x0D {
-                // Enter sends; Shift+Enter inserts a newline cleanly
-                let shift = ((unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16) & 0x8000) != 0;
-                if !shift {
-                    submit_current();
-                    return LRESULT(0);
-                }
-            }
         }
-        WM_CHAR => {
-            let ch = w.0 as u32;
-            if ch == 0x1B {
-                return LRESULT(0);
-            }
-            if ch == 0x0D {
-                let shift = ((unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16) & 0x8000) != 0;
-                if !shift {
-                    return LRESULT(0);
-                }
-            }
-        }
+        // TranslateMessage already queued this character. Never swallow an IME's own character.
+        WM_CHAR if CONSUMED.replace(0) == w.0 && matches!(w.0, 0x0D | 0x1B) && !composing(hwnd) => return LRESULT(0),
         _ => {}
     }
     let orig = RES.with(|r| r.borrow().as_ref().map_or(0, |x| x.orig_edit_proc));
@@ -408,6 +436,16 @@ unsafe extern "system" fn edit_subclass_proc(
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_DPICHANGED => {
+            let r = unsafe { &*(l.0 as *const RECT) };
+            let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, r.right-r.left, r.bottom-r.top, SWP_NOACTIVATE | SWP_NOZORDER) };
+            layout_children(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            layout_children(hwnd);
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             let active = (w.0 & 0xFFFF) as u32;
             if active == WA_INACTIVE {
@@ -420,7 +458,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             let mut r = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut r) };
-            let s = scale();
+            let s = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64 / 96.0;
             let pad = k(10.0, s);
             let hint_h = k(20.0, s);
             RES.with(|res| {
@@ -474,5 +512,70 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+fn layout_children(hwnd: HWND) {
+    unsafe {
+        let (Ok(edit), Ok(hint)) = (GetDlgItem(Some(hwnd), EDIT_ID), GetDlgItem(Some(hwnd), HINT_ID)) else { return };
+        let mut r = RECT::default();
+        if GetClientRect(hwnd, &mut r).is_err() || RES.with(|res| res.borrow().is_none()) {
+            return;
+        }
+        let s = GetDpiForWindow(hwnd).max(96) as f64 / 96.0;
+        let fonts = [font(k(14.5, s)), font(k(12.0, s))];
+        let old = RES.with(|res| {
+            let mut res = res.borrow_mut();
+            let res = res.as_mut().unwrap();
+            [std::mem::replace(&mut res.font_edit, fonts[0]), std::mem::replace(&mut res.font_hint, fonts[1])]
+        });
+        for (i, child) in [edit, hint].into_iter().enumerate() {
+            let x = k(if i == 0 { 16.0 } else { 14.0 }, s);
+            let (y, height) = if i == 0 {
+                (k(14.0, s), r.bottom - k(48.0, s))
+            } else {
+                (r.bottom - k(28.0, s), k(18.0, s))
+            };
+            SendMessageW(child, WM_SETFONT, Some(WPARAM(fonts[i].0 as usize)), Some(LPARAM(0)));
+            let _ = MoveWindow(child, x, y, (r.right - 2*x).max(1), height.max(1), true);
+            let _ = DeleteObject(old[i].into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_hidden_edit_tracks_composition_and_survives_relayout() {
+        create(Asks { submit: |_| {} });
+        let root = HWND(shared().hwnd.load(Ordering::Acquire) as *mut _);
+        let edit = HWND(shared().edit_hwnd.load(Ordering::Acquire) as *mut _);
+        assert!(!root.is_invalid() && !edit.is_invalid());
+        unsafe {
+            assert!(!IsWindowVisible(root).as_bool());
+            SetWindowTextW(edit, w!("保留草稿")).unwrap();
+            SendMessageW(edit, WM_IME_STARTCOMPOSITION, None, None);
+            assert!(COMPOSING.get());
+            assert!(!shortcut(0x0D, composing(edit), false, false));
+            assert!(!shortcut(0x1B, composing(edit), false, false));
+            SendMessageW(edit, WM_IME_ENDCOMPOSITION, None, None);
+            assert!(!COMPOSING.get());
+            layout_children(root);
+            assert_eq!(read_and_clear_edit(), "保留草稿");
+        }
+        destroy();
+        assert!(!unsafe { IsWindow(Some(edit)).as_bool() });
+    }
+    #[test]
+    fn ime_owns_return_escape_processkey_and_repeats() {
+        for vk in [0x0D, 0x1B] {
+            assert!(!shortcut(vk, true, false, false));
+            assert!(!shortcut(vk, false, false, true));
+            assert!(shortcut(vk, false, false, false));
+        }
+        assert!(!shortcut(0xE5, false, false, false));
+        assert!(!shortcut(0x0D, false, true, false));
     }
 }

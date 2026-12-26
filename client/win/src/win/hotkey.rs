@@ -24,14 +24,9 @@ impl RegisteredHotkeys {
         self.specs.lock().unwrap().clear();
     }
 
-    pub fn matches_combo(&self, mods: &[Modifier], vks: &[u16]) -> Option<HotkeySpec> {
+    pub fn matches_combo(&self, held: &[u16], mods: &[Modifier], vks: &[u16]) -> Option<HotkeySpec> {
         let specs = self.specs.lock().unwrap();
-        specs.iter().copied().find(|s| s.matches_combo(mods, vks))
-    }
-
-    pub fn matches_vk_with_held(&self, held_vks: &[u16], vk: u16) -> Option<HotkeySpec> {
-        let specs = self.specs.lock().unwrap();
-        specs.iter().copied().find(|s| s.matches_vk_with_held(held_vks, vk))
+        specs.iter().copied().find(|s| s.matches_combo_with_held(held, mods, vks))
     }
 }
 

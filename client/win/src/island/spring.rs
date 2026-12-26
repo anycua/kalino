@@ -8,20 +8,20 @@ pub struct SpringPreset {
     pub damping: f64,
 }
 
-/// Smooth expansion spring (`k=320, c=32`, ζ ≈ 0.894).
+/// Critical damping for unit mass: c = 2 sqrt(k).
 pub const SPRING_EXPAND: SpringPreset = SpringPreset {
     stiffness: 320.0,
-    damping: 32.0,
+    damping: 35.77708763999664,
 };
-/// Crisp collapse spring (`k=260, c=32.2`, critically damped ζ ≈ 1.0).
+/// Slightly softer collapse.
 pub const SPRING_COLLAPSE: SpringPreset = SpringPreset {
     stiffness: 260.0,
-    damping: 32.2,
+    damping: 32.2490309931942,
 };
-/// Energetic approval pop spring (`k=420, c=34`, gentle lively pop).
+/// Faster approval expansion without bouncing the confirmation target.
 pub const SPRING_APPROVAL: SpringPreset = SpringPreset {
     stiffness: 420.0,
-    damping: 34.0,
+    damping: 40.98780306383839,
 };
 
 const POS_EPS: f64 = 0.20;

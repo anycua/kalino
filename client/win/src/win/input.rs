@@ -263,6 +263,19 @@ impl Input {
         self.takeover.check_input(generation)
     }
 
+    fn check_keyboard(&self, mods: &[Modifier], vks: &[u16]) -> Result<(), Error> {
+        if super::quick::is_focused() {
+            return unable("quick text input has keyboard focus");
+        }
+        if !vks.is_empty() {
+            let held = self.down.lock().unwrap();
+            if let Some(spec) = self.hotkeys.matches_combo(&held, mods, vks) {
+                return unable(format!("shortcut {spec} is reserved by a Kalino global hotkey"));
+            }
+        }
+        Ok(())
+    }
+
     fn sleep_checked(&self, generation: u64, duration: Duration) -> Result<(), Error> {
         let end = Instant::now() + duration;
         loop {
@@ -335,6 +348,7 @@ impl Input {
         let units: Vec<u16> = text.encode_utf16().collect();
         for chunk in units.chunks(UNICODE_CHUNK) {
             self.check(generation)?;
+            self.check_keyboard(&[], &[])?;
             send(&chunk.iter().flat_map(|&u| [unicode(u, true), unicode(u, false)]).collect::<Vec<_>>())?;
         }
         Ok(())
@@ -465,9 +479,7 @@ impl Input {
             mods.push(Modifier::Shift);
         }
         let vks: Vec<u16> = found.iter().map(|k| k.0).collect();
-        if let Some(spec) = self.hotkeys.matches_combo(&mods, &vks) {
-            return unable(format!("shortcut {spec} is reserved by a Kalino global hotkey"));
-        }
+        self.check_keyboard(&mods, &vks)?;
         pressed(&board, &mods, &vks)
     }
 
@@ -487,10 +499,7 @@ impl Input {
             return Ok(());
         };
         if down {
-            let held_now = self.down.lock().unwrap().clone();
-            if let Some(spec) = self.hotkeys.matches_vk_with_held(&held_now, vk) {
-                return unable(format!("shortcut {spec} is reserved by a Kalino global hotkey"));
-            }
+            self.check_keyboard(&[], &[vk])?;
             send(&[key(&board, vk, true)])?;
             self.record_key_down(vk);
         } else {
@@ -508,6 +517,7 @@ impl Input {
         let board = Board::now();
         if board.lags() {
             self.ready(generation, None)?;
+            self.check_keyboard(&[], &[])?;
             return put_in(board.window, text);
         }
         let (composes, caps) = (board.composes(), board.caps_lock());
@@ -522,7 +532,9 @@ impl Input {
                 self.ready(generation, None)?;
                 match stroke {
                     KeyStroke::Key { vk, shift } => {
-                        pressed(&board, if shift { &[Modifier::Shift] } else { &[] }, &[vk])?;
+                        let mods: &[Modifier] = if shift { &[Modifier::Shift] } else { &[] };
+                        self.check_keyboard(mods, &[vk])?;
+                        pressed(&board, mods, &[vk])?;
                         self.sleep_checked(generation, KEY_GAP)?;
                     }
                     KeyStroke::Text(s) => self.characters(generation, &s)?,

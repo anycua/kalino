@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -886,6 +886,7 @@ impl D2dSurface {
         );
 
         // Why (main explanation)
+        let detail = card.detail_line();
         let why_text = if card.why.is_empty() {
             lang::tr("Confirm this action before continuing", &[])
         } else {
@@ -898,7 +899,7 @@ impl D2dSurface {
                 x: cap.x + pad,
                 y: cap.y + 38.0,
                 w: inner_w,
-                h: 40.0,
+                h: (cap.h - 38.0 - if detail.is_empty() { 56.0 } else { 86.0 }).max(1.0),
             },
             TEXT_PRIMARY,
             0.96 * master,
@@ -906,11 +907,10 @@ impl D2dSurface {
         );
 
         // Optional target + preview inset chip
-        let detail = card.detail_line();
         if !detail.is_empty() {
             let chip = RectF {
                 x: cap.x + pad,
-                y: cap.y + 78.0,
+                y: cap.y + cap.h - 82.0,
                 w: inner_w,
                 h: 24.0,
             };
@@ -981,10 +981,10 @@ impl D2dSurface {
             let fill_w = (confirm_r.w * hold_progress.clamp(0.0, 1.0)).max(6.0);
             self.fill_rr(
                 RectF {
-                    x: confirm_r.x,
-                    y: confirm_r.y,
-                    w: fill_w,
-                    h: confirm_r.h,
+                    x: confirm_r.x + 4.0,
+                    y: confirm_r.y + confirm_r.h - 5.0,
+                    w: (fill_w - 8.0).max(2.0),
+                    h: 3.0,
                 },
                 10.0,
                 accent,
@@ -993,7 +993,7 @@ impl D2dSurface {
         }
 
         let verb = card.kind.confirm_verb();
-        let fg = if !destructive || hold_progress > 0.45 {
+        let fg = if !destructive {
             BG_OBSIDIAN
         } else {
             TEXT_PRIMARY
@@ -1042,7 +1042,7 @@ impl D2dSurface {
             RectF {
                 x: cap.x + pad + 14.0,
                 y: cap.y,
-                w: (cap.w - pad * 2.0 - 90.0).max(40.0),
+                w: (cap.w - pad * 2.0 - if show_stop { 130.0 } else { 90.0 }).max(40.0),
                 h: HEADER_HEIGHT,
             },
             TEXT_SECONDARY,
@@ -1054,7 +1054,7 @@ impl D2dSurface {
 
         // One-click Copy full text button
         let copy_r = RectF {
-            x: cap.x + layout.copy.x,
+            x: cap.x + layout.copy_rect(show_stop).x,
             y: cap.y + layout.copy.y,
             w: layout.copy.w,
             h: layout.copy.h,
@@ -1235,15 +1235,6 @@ impl D2dSurface {
         let layout = HubLayout::compute(cap.w);
         let pad = 16.0;
 
-        // Clip hub content to current morphing capsule so spring open/close never overflows
-        unsafe {
-            let _ = &D2D1_LAYER_PARAMETERS1::default();
-            self.rt.PushAxisAlignedClip(
-                &rect_f(cap.x, cap.y, cap.w, cap.h),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            );
-        }
-
         // Header
         self.fill_circle(
             cap.x + pad + 5.0,
@@ -1368,6 +1359,7 @@ impl D2dSurface {
             h: layout.reasoning_segs[0].1.h,
         };
         self.fill_rr(seg_bg, 10.0, BLACK, 0.28 * master);
+        let tuning_alpha = if snap.connected && snap.supports_brain_tuning { 1.0 } else { 0.4 };
         for (lvl, r_local) in layout.reasoning_segs {
             let r = RectF {
                 x: cap.x + r_local.x + 2.0,
@@ -1387,7 +1379,7 @@ impl D2dSurface {
                 if selected { &self.fmt_small_bold } else { &self.fmt_small },
                 r,
                 if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                0.96 * master,
+                0.96 * master * tuning_alpha,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             );
         }
@@ -1417,7 +1409,7 @@ impl D2dSurface {
             if snap.fast { &self.fmt_small_bold } else { &self.fmt_small },
             fast_r,
             if snap.fast { ACCENT_APPROVE } else { TEXT_SECONDARY },
-            0.96 * master,
+            0.96 * master * tuning_alpha,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
 
@@ -1704,28 +1696,25 @@ impl D2dSurface {
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
 
-        unsafe {
-            self.rt.PopAxisAlignedClip();
-        }
     }
 }
 
-impl IslandSurface for D2dSurface {
-    fn paint(&mut self, dib: &Dib, ctx: &RenderContext<'_>) -> Result<(), String> {
-        let sub = RECT {
+impl D2dSurface {
+    fn draw(&self, dib: &Dib, ctx: &RenderContext<'_>) -> windows::core::Result<()> {
+        let sub = ctx.dirty.unwrap_or(RECT {
             left: 0,
             top: 0,
             right: dib.w,
             bottom: dib.h,
-        };
+        });
         let dpi = (96.0 * ctx.scale) as f32;
         unsafe {
-            self.rt
-                .BindDC(dib.dc, &sub)
-                .map_err(|e| format!("BindDC failed: {e}"))?;
+            self.rt.BindDC(dib.dc, &sub)?;
             self.rt.SetDpi(dpi, dpi);
             self.rt.BeginDraw();
-            self.rt.SetTransform(&Matrix3x2::identity());
+            self.rt.SetTransform(&Matrix3x2::translation(
+                -(sub.left as f64 / ctx.scale) as f32, -(sub.top as f64 / ctx.scale) as f32,
+            ));
             self.rt.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -1742,14 +1731,23 @@ impl IslandSurface for D2dSurface {
             };
             let cap = ctx.stage.capsule_local;
             self.paint_shell(cap, online, ctx.master_alpha);
+            self.rt.PushAxisAlignedClip(&rect_f(cap.x, cap.y, cap.w, cap.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.paint_mode(cap, ctx);
-
-            if let Err(e) = self.rt.EndDraw(None, None) {
-                // D2DERR_RECREATE_TARGET (0x8899000C) -> recreate target cleanly for next frame.
-                let _ = self.recreate_target();
-                return Err(format!("EndDraw failed: {e}"));
-            }
+            self.rt.PopAxisAlignedClip();
+            self.rt.EndDraw(None, None)?;
         }
         Ok(())
+    }
+}
+
+impl IslandSurface for D2dSurface {
+    fn paint(&mut self, dib: &Dib, ctx: &RenderContext<'_>) -> Result<(), String> {
+        match self.draw(dib, ctx) {
+            Err(e) if e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET => {
+                self.recreate_target()?;
+                self.draw(dib, ctx).map_err(|e| e.to_string())
+            }
+            result => result.map_err(|e| e.to_string()),
+        }
     }
 }

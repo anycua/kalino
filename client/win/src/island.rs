@@ -721,7 +721,7 @@ pub fn mode_target_size(mode: &IslandMode) -> (f64, f64) {
             let detail = card.detail_line();
             let extra = if detail.is_empty() { 0.0 } else { 22.0 };
             let why_lines = bubble::format_lines(&card.why, 42, 3).len().max(1) as f64;
-            let h = (104.0 + why_lines * 18.0 + extra)
+            let h = (120.0 + why_lines.max(2.0) * 18.0 + extra)
                 .clamp(APPROVAL_MIN_HEIGHT, APPROVAL_MAX_HEIGHT);
             (APPROVAL_WIDTH, h)
         }
@@ -885,9 +885,8 @@ impl StageGeometry {
         if !visible || ctrl_pass_through || scale <= 0.0 {
             return false;
         }
-        let lx = px as f64 / scale;
-        let ly = py as f64 / scale;
-        self.capsule_screen.contains(lx, ly)
+        let (l, t, r, b) = self.capsule_pixel_rect(scale);
+        capsule_contains((px-l) as f64, (py-t) as f64, (r-l) as f64, (b-t) as f64, scale)
     }
 
     /// True when screen pixel point `(px, py)` is within `DORMANT_WAKE_MARGIN` dp of the capsule.
@@ -906,12 +905,25 @@ impl StageGeometry {
 
     /// Screen pixel bounding box of the capsule (for external hit-testing without locks).
     pub fn capsule_pixel_rect(&self, scale: f64) -> (i32, i32, i32, i32) {
-        let l = (self.capsule_screen.x * scale).floor() as i32;
-        let t = (self.capsule_screen.y * scale).floor() as i32;
-        let r = ((self.capsule_screen.x + self.capsule_screen.w) * scale).ceil() as i32;
-        let b = ((self.capsule_screen.y + self.capsule_screen.h) * scale).ceil() as i32;
+        let x = (self.stage_origin_dp.0 * scale).round();
+        let y = (self.stage_origin_dp.1 * scale).round();
+        let cap = self.capsule_local;
+        let l = (x + cap.x * scale).ceil() as i32;
+        let t = (y + cap.y * scale).ceil() as i32;
+        let r = (x + (cap.x + cap.w) * scale).ceil() as i32;
+        let b = (y + (cap.y + cap.h) * scale).ceil() as i32;
         (l, t, r, b)
     }
+}
+
+pub fn capsule_contains(x: f64, y: f64, w: f64, h: f64, scale: f64) -> bool {
+    if x < 0.0 || y < 0.0 || x >= w || y >= h || scale <= 0.0 {
+        return false;
+    }
+    let radius = (tokens::capsule_radius(h / scale) * scale).min(w * 0.5);
+    let dx = (radius - x.min(w - x)).max(0.0);
+    let dy = (radius - y.min(h - y)).max(0.0);
+    dx * dx + dy * dy <= radius * radius
 }
 
 /// Interactive elements inside the upgraded capsule header / cards.
@@ -991,6 +1003,10 @@ pub struct ReplyLayout {
 }
 
 impl ReplyLayout {
+    pub fn copy_rect(&self, show_stop: bool) -> RectF {
+        RectF { x: self.copy.x - if show_stop { 40.0 } else { 0.0 }, ..self.copy }
+    }
+
     pub fn compute(
         width: f64,
         height: f64,
@@ -1042,16 +1058,21 @@ pub fn hit_test_mode(
     width: f64,
     height: f64,
     mode: &IslandMode,
-    _hub_snap: &HubSnapshot,
+    hub_snap: &HubSnapshot,
 ) -> UpgradedHit {
-    if x < 0.0 || y < 0.0 || x >= width || y >= height {
+    if !capsule_contains(x, y, width, height, 1.0) {
         return UpgradedHit::None;
     }
     match mode {
         IslandMode::Dormant { .. } => UpgradedHit::Body,
         IslandMode::Hub => {
             let layout = HubLayout::compute(width);
-            layout.hit_test(x, y).map_or(UpgradedHit::Body, UpgradedHit::Hub)
+            match layout.hit_test(x, y) {
+                Some(hub::HubHit::Reasoning(_) | hub::HubHit::FastToggle)
+                    if !hub_snap.supports_brain_tuning || !hub_snap.connected => UpgradedHit::Body,
+                Some(hit) => UpgradedHit::Hub(hit),
+                None => UpgradedHit::Body,
+            }
         }
         IslandMode::Approving { .. } => {
             let layout = ApprovalLayout::compute(width, height);
@@ -1085,7 +1106,7 @@ pub fn hit_test_mode(
             }
             let layout =
                 ReplyLayout::compute(width, height, preview_lines.len(), all_lines.len(), *expanded);
-            if layout.copy.contains(x, y) {
+            if layout.copy_rect(*show_stop).contains(x, y) {
                 return UpgradedHit::ReplyCopy;
             }
             if let Some(exp) = layout.expand {

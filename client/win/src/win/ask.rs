@@ -597,6 +597,9 @@ pub fn capture_hotkey(
             if belongs {
                 match msg.message {
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
+                        if GetMessageExtraInfo().0 as usize == super::input::MARK || msg.lParam.0 & (1 << 30) != 0 {
+                            continue;
+                        }
                         handle_captured_key(hwnd, msg.wParam.0 as u32, msg.lParam.0);
                         continue;
                     }

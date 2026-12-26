@@ -16,7 +16,7 @@ use self::d2d::D2dSurface;
 use self::gdi::GdiSurface;
 use self::surface::{dirty_rect_for_capsule, put_dirty, IslandSurface, RenderContext};
 use super::input::MARK;
-use super::screen::{scale, Dib};
+use super::screen::{monitor_scale, scale, Dib};
 use crate::bubble::BubbleFrame;
 use crate::hand::{Outcome, Taps};
 use crate::island::approval::{ApprovalCard, ApprovalOutcome, ApprovalTracker};
@@ -32,7 +32,7 @@ use crate::island::{
 };
 use crate::wire::monotonic;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -43,10 +43,13 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_LBUTTON, VK_ESCAPE, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -55,6 +58,9 @@ const WM_ISLAND_SHOW: u32 = WM_APP + 31;
 const WM_ISLAND_WAKE: u32 = WM_APP + 32;
 const WM_ISLAND_CLOSE_HUB: u32 = WM_APP + 33;
 const WM_ISLAND_DESTROY: u32 = WM_APP + 34;
+const WM_ISLAND_STYLE: u32 = WM_APP + 35;
+const WM_ISLAND_CANCEL: u32 = WM_APP + 36;
+const INPUT_TIMER: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WAKE_TIMER: usize = 1;
 const DRAG_THRESHOLD_PX: i32 = 4;
@@ -70,21 +76,22 @@ pub struct IslandSnapshot {
     pub thinking_meta: Option<ThinkingMeta>,
     pub loudness: f64,
     pub line: String,
+    pub line_until: Option<f64>,
     pub caption: String,
     pub reply: Option<BubbleFrame>,
     pub reply_needs_fast_timer: bool,
     pub approval: Option<ApprovalCard>,
-    pub hub: HubSnapshot,
+    pub hub: Option<HubSnapshot>,
 }
 
 /// Cross-thread callbacks dispatched from the island render thread back into `ui.rs`.
 pub struct Asks {
-    pub snapshot: fn(f64) -> IslandSnapshot,
+    pub snapshot: fn(f64, bool) -> IslandSnapshot,
     pub mic_tap: fn(bool),
     pub stop: fn(),
     pub menu_at: fn(i32, i32),
     pub placed: fn(Option<[f64; 2]>),
-    pub answer_approval: fn(String, bool),
+    pub answer_approval: fn(ApprovalCard, bool),
     pub hub_action: fn(HubAction),
     pub reply_hover: fn(bool),
 }
@@ -96,7 +103,12 @@ struct IslandShared {
     dormant: AtomicBool,
     hub_open: AtomicBool,
     dragging: AtomicBool,
-    aside: AtomicBool,
+    aside: AtomicUsize,
+    near: AtomicBool,
+    margin: AtomicI32,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    stopping: AtomicBool,
+    fs_hidden: AtomicBool,
     ctrl_pass: AtomicBool,
     voice_pending: AtomicBool,
     pointer_x: AtomicI32,
@@ -118,7 +130,12 @@ fn shared() -> &'static IslandShared {
         dormant: AtomicBool::new(false),
         hub_open: AtomicBool::new(false),
         dragging: AtomicBool::new(false),
-        aside: AtomicBool::new(false),
+        aside: AtomicUsize::new(0),
+        near: AtomicBool::new(false),
+        margin: AtomicI32::new(28),
+        thread: Mutex::new(None),
+        stopping: AtomicBool::new(false),
+        fs_hidden: AtomicBool::new(false),
         ctrl_pass: AtomicBool::new(false),
         voice_pending: AtomicBool::new(false),
         pointer_x: AtomicI32::new(-10000),
@@ -139,30 +156,51 @@ fn hwnd() -> Option<HWND> {
 
 /// RAII guard that temporarily makes the Dynamic Island click-through while the agent performs an action,
 /// then restores interactivity even if the action returns an error.
-pub struct StandAsideGuard {
-    active: bool,
-}
+pub struct StandAsideGuard;
 
 impl Drop for StandAsideGuard {
     fn drop(&mut self) {
-        if self.active {
-            hand_back();
+        if shared().aside.fetch_sub(1, Ordering::AcqRel) == 1 {
+            post_style();
         }
     }
 }
 
 /// Temporarily sets `WS_EX_TRANSPARENT` on the island window so agent clicks pass straight through.
 pub fn stand_aside() -> StandAsideGuard {
-    set_ex_transparent(true);
-    shared().aside.store(true, Ordering::Release);
-    StandAsideGuard { active: true }
+    shared().aside.fetch_add(1, Ordering::AcqRel);
+    let guard = StandAsideGuard;
+    if let Some(h) = hwnd() {
+        unsafe {
+            // Apply on the HWND owner, without ever blocking a low-level hook.
+            let _ = SendMessageTimeoutW(h, WM_ISLAND_STYLE, WPARAM(0), LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 150, None);
+        }
+    }
+    guard
 }
 
-/// Restores normal mouse hit-testing on the island (unless Ctrl click-through is currently held).
-pub fn hand_back() {
-    shared().aside.store(false, Ordering::Release);
-    if !shared().ctrl_pass.load(Ordering::Relaxed) {
-        set_ex_transparent(false);
+fn passing() -> bool {
+    shared().aside.load(Ordering::Acquire) != 0 || shared().ctrl_pass.load(Ordering::Acquire)
+}
+
+fn post_style() {
+    if let Some(h) = hwnd() {
+        let _ = unsafe { PostMessageW(Some(h), WM_ISLAND_STYLE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+pub fn ctrl_changed(vk: u16, down: bool) {
+    // The LL hook runs before Windows commits the new asynchronous key state.
+    let other = if vk == 0xA2 { 0xA3 } else { 0xA2 };
+    let held = down || unsafe { GetAsyncKeyState(other) } < 0;
+    update_ctrl(held);
+}
+
+fn update_ctrl(held: bool) {
+    if shared().ctrl_pass.swap(held, Ordering::AcqRel) != held {
+        post_style();
+        refresh();
     }
 }
 
@@ -184,11 +222,11 @@ pub fn create(custom_pos: Option<[f64; 2]>, asks: Asks) {
     let _ = shared().asks.set(asks);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let _ = std::thread::Builder::new()
+    *shared().thread.lock().unwrap() = std::thread::Builder::new()
         .name("kalino-island".into())
         .spawn(move || {
             island_thread_main(ready_tx);
-        });
+        }).ok();
     let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
 }
 
@@ -207,6 +245,14 @@ pub fn shown() -> bool {
     shared().visible.load(Ordering::Relaxed) && shared().actually_shown.load(Ordering::Relaxed)
 }
 
+pub fn enabled() -> bool {
+    shared().visible.load(Ordering::Acquire)
+}
+
+pub fn suppressed() -> bool {
+    enabled() && shared().fs_hidden.load(Ordering::Acquire)
+}
+
 /// Whether the Dynamic Island is currently collapsed into the 72×8 dormant bar.
 pub fn is_dormant() -> bool {
     shared().dormant.load(Ordering::Relaxed)
@@ -223,14 +269,15 @@ pub fn wake() {
 }
 
 /// Closes the expanded Control Hub when user clicks outside the island.
-pub fn close_hub_if_open() {
+pub fn close_hub_if_open() -> bool {
     if shared().hub_open.load(Ordering::Relaxed) {
         if let Some(h) = hwnd() {
             unsafe {
-                let _ = PostMessageW(Some(h), WM_ISLAND_CLOSE_HUB, WPARAM(0), LPARAM(0));
+                return PostMessageW(Some(h), WM_ISLAND_CLOSE_HUB, WPARAM(0), LPARAM(0)).is_ok();
             }
         }
     }
+    false
 }
 
 /// Requests an asynchronous render pass on the dedicated island thread; safe from any thread.
@@ -239,8 +286,9 @@ pub fn refresh() {
         return;
     }
     if let Some(h) = hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_ISLAND_REFRESH, WPARAM(0), LPARAM(0));
+        if !shared().voice_pending.swap(true, Ordering::AcqRel)
+            && unsafe { PostMessageW(Some(h), WM_ISLAND_REFRESH, WPARAM(0), LPARAM(0)) }.is_err() {
+            shared().voice_pending.store(false, Ordering::Release);
         }
     }
 }
@@ -250,9 +298,7 @@ pub fn on_voice(level: f64) {
     if !shared().visible.load(Ordering::Relaxed) || level < SPEAKING_THRESHOLD {
         return;
     }
-    if !shared().voice_pending.swap(true, Ordering::AcqRel) {
-        refresh();
-    }
+    refresh();
 }
 
 /// Lock-free notification from the global mouse hook so the island wakes on pointer proximity
@@ -264,25 +310,17 @@ pub fn on_pointer_move(px: i32, py: i32) {
     if !sh.visible.load(Ordering::Relaxed) {
         return;
     }
-    let ctrl = unsafe { ((GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000) != 0 };
-    let prev_ctrl = sh.ctrl_pass.swap(ctrl, Ordering::Relaxed);
-    if prev_ctrl != ctrl {
-        if ctrl {
-            set_ex_transparent(true);
-        } else if !sh.aside.load(Ordering::Relaxed) {
-            set_ex_transparent(false);
-        }
-        refresh();
-        return;
+    if !super::ui::keys_watched() {
+        update_ctrl(unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 });
     }
     // Wake dormant island as soon as cursor enters proximity zone around the top bar.
     let l = sh.cap_left.load(Ordering::Relaxed);
     let t = sh.cap_top.load(Ordering::Relaxed);
     let r = sh.cap_right.load(Ordering::Relaxed);
     let b = sh.cap_bottom.load(Ordering::Relaxed);
-    let margin = (32.0 * scale()).round() as i32;
+    let margin = sh.margin.load(Ordering::Relaxed);
     let near = px >= l - margin && px <= r + margin && py >= t - margin && py <= b + margin;
-    if near && sh.dormant.load(Ordering::Relaxed) {
+    if sh.near.swap(near, Ordering::Relaxed) != near {
         refresh();
     }
 }
@@ -294,7 +332,7 @@ pub fn contains_point(px: i32, py: i32) -> bool {
     if !sh.visible.load(Ordering::Relaxed) || !sh.actually_shown.load(Ordering::Relaxed) {
         return false;
     }
-    if sh.ctrl_pass.load(Ordering::Relaxed) || sh.aside.load(Ordering::Relaxed) {
+    if passing() {
         return false;
     }
     if sh.dragging.load(Ordering::Relaxed) {
@@ -304,7 +342,8 @@ pub fn contains_point(px: i32, py: i32) -> bool {
     let t = sh.cap_top.load(Ordering::Relaxed);
     let r = sh.cap_right.load(Ordering::Relaxed);
     let b = sh.cap_bottom.load(Ordering::Relaxed);
-    px >= l && px < r && py >= t && py < b
+    crate::island::capsule_contains((px-l) as f64, (py-t) as f64, (r-l) as f64, (b-t) as f64,
+        sh.margin.load(Ordering::Relaxed) as f64 / crate::island::tokens::DORMANT_WAKE_MARGIN)
 }
 
 /// Screen pixel `(center_x, bottom_y)` of the current capsule so the Quick Text Input bar
@@ -314,7 +353,7 @@ pub fn anchor_bottom_center() -> (i32, i32) {
     let l = sh.cap_left.load(Ordering::Relaxed);
     let r = sh.cap_right.load(Ordering::Relaxed);
     let b = sh.cap_bottom.load(Ordering::Relaxed);
-    if r > l && b > 0 {
+    if shown() && r > l {
         ((l + r) / 2, b)
     } else {
         let s = scale();
@@ -327,6 +366,7 @@ pub fn anchor_bottom_center() -> (i32, i32) {
 
 /// Explicitly stops the dedicated island thread, frees COM/D2D/GDI resources, and destroys the window.
 pub fn destroy() {
+    shared().stopping.store(true, Ordering::Release);
     shared().visible.store(false, Ordering::SeqCst);
     shared().actually_shown.store(false, Ordering::SeqCst);
     shared().dragging.store(false, Ordering::SeqCst);
@@ -336,12 +376,26 @@ pub fn destroy() {
             let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_ISLAND_DESTROY, WPARAM(0), LPARAM(0));
         }
     }
+    let worker = shared().thread.lock().unwrap().take();
+    if let Some(worker) = worker {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !worker.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+        } else {
+            crate::place::log("island shutdown exceeded 500 ms");
+        }
+    }
 }
 
 // ------------------------------------------------------------------ Island thread state
 
 struct ThreadState {
     hwnd: HWND,
+    scale: f64,
+    input_timer: bool,
     surface: Box<dyn IslandSurface>,
     dib: Option<Dib>,
     spring: Spring2D,
@@ -428,7 +482,7 @@ fn work_area_for(custom_pos: Option<[f64; 2]>, s: f64) -> WorkArea {
 }
 
 /// Detects whether another application has an exclusive/borderless fullscreen window covering the primary monitor.
-fn is_fullscreen_app_active() -> bool {
+fn is_fullscreen_app_active(island_monitor: HMONITOR) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
@@ -452,6 +506,9 @@ fn is_fullscreen_app_active() -> bool {
             return false;
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if mon != island_monitor {
+            return false;
+        }
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -464,38 +521,55 @@ fn is_fullscreen_app_active() -> bool {
     }
 }
 
-fn copy_to_clipboard(text: &str) -> bool {
+fn copy_to_clipboard(owner: HWND, text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * std::mem::size_of::<u16>();
     unsafe {
-        if OpenClipboard(None).is_err() {
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else { return false };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
             return false;
         }
-        let _ = EmptyClipboard();
-        let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let ptr = GlobalLock(hmem) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                let _ = GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))).is_ok()
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        if OpenClipboard(Some(owner)).is_err() {
+            let _ = GlobalFree(Some(hmem));
+            return false;
+        }
+        let ok = EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))).is_ok();
         let _ = CloseClipboard();
+        if !ok {
+            let _ = GlobalFree(Some(hmem));
+        }
         ok
     }
 }
 
-fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND
+        || (object == OBJID_WINDOW.0 && child == 0 && window == unsafe { GetForegroundWindow() })
+    {
+        refresh();
     }
+}
+
+struct ComApartment(bool);
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
+    let _com = ComApartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
 
     let s = scale();
     let custom_pos = *shared().custom_pos.lock().unwrap();
@@ -537,7 +611,6 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
             None,
         ) else {
             let _ = ready_tx.send(());
-            CoUninitialize();
             return;
         };
         if let Err(e) = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) {
@@ -552,6 +625,8 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(ThreadState {
             hwnd,
+            scale: s,
+            input_timer: false,
             surface,
             dib: Dib::new(px_w, px_h).ok(),
             spring: Spring2D::new(IDLE_SIZE),
@@ -593,6 +668,11 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
         });
     });
 
+    let hooks = [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_LOCATIONCHANGE].map(|event| unsafe {
+        SetWinEventHook(event, event, None, Some(foreground_changed), 0, 0,
+            WINEVENT_OUTOFCONTEXT | if event == EVENT_SYSTEM_FOREGROUND { 0 } else { WINEVENT_SKIPOWNPROCESS })
+    });
+    set_ex_transparent(passing());
     let _ = ready_tx.send(());
 
     // Dedicated render + message loop:
@@ -606,7 +686,7 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
                     .as_ref()
                     .map_or((false, false, true), |st| (st.animating, st.dirty, st.exiting))
             });
-            if exiting {
+            if exiting || shared().stopping.load(Ordering::Acquire) {
                 break;
             }
             if animating || dirty {
@@ -626,20 +706,24 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
                     break;
                 }
                 if animating {
-                    let _ = DwmFlush();
+                    let before = monotonic();
+                    let flushed = DwmFlush().is_ok();
                     let now = monotonic();
                     let skip = STATE.with(|c| {
                         c.borrow()
                             .as_ref()
-                            .map_or(false, |st| now - st.last_present < MIN_FRAME_INTERVAL * 0.92)
+                            .is_some_and(|st| now - st.last_present < MIN_FRAME_INTERVAL - 0.00035)
                     });
                     if skip {
+                        if !flushed || now - before < 0.0005 {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
                         continue;
                     }
                 }
                 render_frame();
             } else {
-                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                     break;
                 }
                 let _ = TranslateMessage(&msg);
@@ -664,12 +748,19 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
         }
     }
 
-    STATE.with(|c| {
-        *c.borrow_mut() = None;
-    });
     unsafe {
-        CoUninitialize();
+        for hook in hooks {
+            if !hook.is_invalid() {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
     }
+    shared().hwnd.store(0, Ordering::Release);
+    let state = STATE.with(|c| c.borrow_mut().take());
+    drop(state);
 }
 
 fn schedule_wake_timer(h: HWND, delay_secs: Option<f64>) {
@@ -686,6 +777,19 @@ fn schedule_wake_timer(h: HWND, delay_secs: Option<f64>) {
     }
 }
 
+fn retry_frame(st: &mut ThreadState) -> bool {
+    // An unpresented layout must never receive clicks meant for the old pixels.
+    let release = cancel_press(st);
+    st.approval.clear();
+    st.prev_cap_local = None;
+    st.animating = false;
+    if shared().actually_shown.swap(false, Ordering::AcqRel) {
+        let _ = unsafe { ShowWindow(st.hwnd, SW_HIDE) };
+    }
+    schedule_wake_timer(st.hwnd, Some(0.25));
+    release
+}
+
 fn render_frame() {
     shared().voice_pending.store(false, Ordering::Release);
     if !shared().visible.load(Ordering::Relaxed) {
@@ -700,41 +804,60 @@ fn render_frame() {
     }
     let Some(asks) = shared().asks.get() else { return };
     let now = monotonic();
-    let snap = (asks.snapshot)(now);
-    let s = scale();
+    let Some(h) = hwnd() else { return };
+    let hub_open = STATE.with(|c| c.borrow().as_ref().is_some_and(|st| st.hub_open));
+    let snap = (asks.snapshot)(now, hub_open);
     let reduced = less_motion();
-    let custom_pos = *shared().custom_pos.lock().unwrap();
+    // Persisted coordinates are primary-monitor DIPs. Convert only once to the destination DPI.
+    let primary = scale();
+    let saved = *shared().custom_pos.lock().unwrap();
+    let [x,y] = saved.unwrap_or([0.0, 0.0]);
+    let monitor = unsafe { MonitorFromPoint(POINT { x: k(x, primary), y: k(y, primary) }, MONITOR_DEFAULTTONEAREST) };
+    let dpi = unsafe { GetDpiForWindow(h) };
+    let s = if dpi != 0 && unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) } == monitor {
+        dpi as f64 / 96.0
+    } else { monitor_scale(monitor) };
+    let custom_pos = saved.map(|[x,y]| [x * primary / s, y * primary / s]);
     let wa = work_area_for(custom_pos, s);
-    let fs_active = is_fullscreen_app_active();
-    let ctrl_held = unsafe { ((GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000) != 0 };
+    let fs_active = is_fullscreen_app_active(monitor);
+    let ctrl_held = if super::ui::keys_watched() { shared().ctrl_pass.load(Ordering::Acquire) }
+        else { unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 } };
+    update_ctrl(ctrl_held);
 
-    let mut approval_fire: Option<(String, bool)> = None;
+    let mut approval_fire = None;
+    let mut release_capture = false;
+    let mut reply_pause = None;
 
     STATE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let Some(st) = guard.as_mut() else { return };
         st.dirty = false;
 
-        let dt = (now - st.last_tick).clamp(0.001, 0.05);
+        let dt = if st.animating { (now - st.last_tick).clamp(0.001, 0.05) } else { MIN_FRAME_INTERVAL };
         st.last_tick = now;
         st.last_present = now;
         st.phase = (st.phase + dt) % (std::f64::consts::TAU * 64.0);
 
         // Sync Ctrl click-through state
         st.dormant.ctrl_held = ctrl_held;
-        let prev_ctrl = shared().ctrl_pass.swap(ctrl_held, Ordering::Relaxed);
-        if prev_ctrl != ctrl_held {
-            if ctrl_held {
-                set_ex_transparent(true);
-            } else if !shared().aside.load(Ordering::Relaxed) {
-                set_ex_transparent(false);
+        let changed = st.approval.card() != snap.approval.as_ref();
+        let reset_guard = changed || (st.scale != s && !st.drag_active);
+        if reset_guard {
+            release_capture = cancel_press(st);
+            st.approval.set_card(snap.approval.clone());
+            if st.approval.is_active() {
+                st.approval.start_guard(now);
+                st.hub_open = false;
             }
         }
-
-        // Sync approval card & tick 600ms hold completion
-        st.approval.set_card(snap.approval.clone());
-        if let ApprovalOutcome::Confirmed(id) = st.approval.tick(now) {
-            approval_fire = Some((id, true));
+        st.scale = s;
+        if st.approval.is_holding() {
+            if !hold_valid(st) {
+                release_capture = cancel_press(st);
+            } else if let ApprovalOutcome::Confirmed(_) = st.approval.tick(now) {
+                approval_fire = snap.approval.clone();
+                release_capture = cancel_press(st);
+            }
         }
 
         // Sync reply full text change (reset scroll & expansion when a brand new reply arrives)
@@ -766,9 +889,9 @@ fn render_frame() {
         // Check pointer proximity for dormant wake
         let px = shared().pointer_x.load(Ordering::Relaxed);
         let py = shared().pointer_y.load(Ordering::Relaxed);
-        st.dormant.pointer_near = st.pointer_inside_capsule
-            || st.drag_active
+        st.dormant.pointer_near = st.drag_active
             || st.stage.pointer_near_capsule(px, py, s);
+        shared().near.store(st.dormant.pointer_near, Ordering::Relaxed);
         st.dormant.fullscreen_app = fs_active;
 
         let is_standby = !st.approval.is_active()
@@ -806,6 +929,23 @@ fn render_frame() {
 
         // Fullscreen auto-hide (except Approval / Thinking / Acting / Hub)
         let hide_for_fs = st.dormant.hidden_by_fullscreen(&mode);
+        shared().fs_hidden.store(hide_for_fs, Ordering::Release);
+        if let Some(bf) = &snap.reply {
+            let pause = !hide_for_fs && matches!(mode, IslandMode::Replying { .. })
+                && (st.reply_expanded || st.pointer_inside_capsule);
+            if pause != bf.paused {
+                reply_pause = Some(pause);
+            }
+        }
+        let poll = !hide_for_fs && !super::ui::keys_watched() &&
+            (st.hub_open || ctrl_held || st.stage.contains_screen_pixel(px, py, s, true, false));
+        if st.input_timer != poll {
+            st.input_timer = poll;
+            unsafe {
+                if poll { SetTimer(Some(h), INPUT_TIMER, 30, None); }
+                else { let _ = KillTimer(Some(h), INPUT_TIMER); }
+            }
+        }
         let was_shown = shared().actually_shown.load(Ordering::Relaxed);
         if hide_for_fs {
             if was_shown {
@@ -815,23 +955,9 @@ fn render_frame() {
                 }
             }
             st.animating = false;
-            // Re-check fullscreen periodically when hidden by fullscreen app
-            schedule_wake_timer(st.hwnd, Some(1.0));
+            release_capture |= cancel_press(st);
+            schedule_wake_timer(st.hwnd, None);
             return;
-        } else if !was_shown {
-            shared().actually_shown.store(true, Ordering::SeqCst);
-            unsafe {
-                let _ = ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(
-                    st.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
         }
 
         // Update spring target if target changed (preserving velocity on interruption!)
@@ -874,15 +1000,6 @@ fn render_frame() {
         // Compute fixed stage & exact capsule visual rectangle
         let stage = StageGeometry::compute(custom_pos, cur_size, wa);
         st.stage = stage;
-        let (cl, ct, cr, cb) = stage.capsule_pixel_rect(s);
-        let sh = shared();
-        sh.cap_left.store(cl, Ordering::Relaxed);
-        sh.cap_top.store(ct, Ordering::Relaxed);
-        sh.cap_right.store(cr, Ordering::Relaxed);
-        sh.cap_bottom.store(cb, Ordering::Relaxed);
-        sh.dormant.store(mode.is_dormant(), Ordering::Relaxed);
-        sh.hub_open.store(st.hub_open, Ordering::Relaxed);
-
         let stage_w_px = k(STAGE_WIDTH, s).max(1);
         let stage_h_px = k(STAGE_HEIGHT, s).max(1);
         let need_dib = st
@@ -895,7 +1012,12 @@ fn render_frame() {
             st.prev_cap_local = None;
         }
         st.mode = mode;
-        st.hub_snap = snap.hub;
+        if let Some(hub) = snap.hub {
+            st.hub_snap = hub;
+        } else {
+            st.hub_snap.listening = snap.listening;
+            st.hub_snap.always = snap.always;
+        }
 
         let (_, (_, fade_in_a)) = st.crossfade.layers();
         let master_alpha = if ctrl_held { CTRL_PASS_ALPHA } else { 1.0 };
@@ -904,7 +1026,11 @@ fn render_frame() {
             && st.hovered == UpgradedHit::Body;
 
         if let Some(dib) = st.dib.as_ref() {
+            let dirty = st.prev_cap_local.map(|prev| dirty_rect_for_capsule(
+                Some(prev), st.stage.capsule_local, s, dib.w, dib.h,
+            ));
             let ctx = RenderContext {
+                dirty,
                 mode: &st.mode,
                 hub_snap: &st.hub_snap,
                 stage: st.stage,
@@ -915,23 +1041,47 @@ fn render_frame() {
                 caption_live: &cap_live,
                 hovered: st.hovered,
                 pressed: st.pressed,
-                master_alpha,
+                master_alpha: 1.0,
                 hover_hint,
                 text_fade_in: fade_in_a,
             };
             if let Err(err) = st.surface.paint(dib, &ctx) {
-                crate::place::log(&format!("island paint error: {err}"));
+                crate::place::log(&format!("island paint error: {err}, switching to GDI"));
+                st.surface = Box::new(GdiSurface);
+                if st.surface.paint(dib, &ctx).is_err() {
+                    release_capture |= retry_frame(st);
+                    return;
+                }
             }
-            let dirty_rect = dirty_rect_for_capsule(
-                st.prev_cap_local,
-                st.stage.capsule_local,
-                s,
-                dib.w,
-                dib.h,
-            );
             let at = (k(st.stage.stage_origin_dp.0, s), k(st.stage.stage_origin_dp.1, s));
-            put_dirty(st.hwnd, dib, at, Some(dirty_rect));
+            if !put_dirty(st.hwnd, dib, at, dirty, master_alpha) {
+                release_capture |= retry_frame(st);
+                return;
+            }
             st.prev_cap_local = Some(st.stage.capsule_local);
+            let (cl, ct, cr, cb) = stage.capsule_pixel_rect(s);
+            let sh = shared();
+            sh.margin.store(k(crate::island::tokens::DORMANT_WAKE_MARGIN, s), Ordering::Relaxed);
+            sh.cap_left.store(cl, Ordering::Relaxed);
+            sh.cap_top.store(ct, Ordering::Relaxed);
+            sh.cap_right.store(cr, Ordering::Relaxed);
+            sh.cap_bottom.store(cb, Ordering::Relaxed);
+            sh.dormant.store(st.mode.is_dormant(), Ordering::Relaxed);
+            sh.hub_open.store(st.hub_open, Ordering::Relaxed);
+            if !was_shown && enabled() {
+                unsafe {
+                    let _ = ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(st.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                sh.actually_shown.store(true, Ordering::Release);
+            }
+            if st.approval.is_active() && reset_guard {
+                st.approval.start_guard(monotonic());
+            }
+        } else {
+            release_capture |= retry_frame(st);
+            return;
         }
 
         // Decide whether continuous 120fps DwmFlush loop is needed, or block with zero CPU!
@@ -964,17 +1114,18 @@ fn render_frame() {
                     next_wake = Some(next_wake.map_or(sec, |cur| cur.min(sec)));
                 }
             };
-            if let Some(card) = st.approval.card() {
-                if !card.is_armed(now) {
-                    push_wake(card.arm_remaining(now) + 0.02);
-                }
+            if let Some(until) = snap.line_until {
+                push_wake(until - now);
+            }
+            if st.approval.is_active() && !st.approval.is_armed(now) {
+                push_wake(st.approval.arm_remaining(now) + 0.02);
             }
             if let Some(dorm) = st.dormant.seconds_until_dormant(now) {
                 push_wake(dorm + 0.05);
             }
             if let Some(ref bf) = snap.reply {
-                if !bf.paused && bf.remaining > 1.05 {
-                    push_wake((bf.remaining - 1.02).max(0.05));
+                if !bf.paused && bf.remaining > crate::bubble::PROGRESS_WINDOW {
+                    push_wake(bf.remaining - crate::bubble::PROGRESS_WINDOW);
                 }
             }
             if now < st.copied_until {
@@ -984,8 +1135,14 @@ fn render_frame() {
         }
     });
 
-    if let Some((id, yes)) = approval_fire {
-        (asks.answer_approval)(id, yes);
+    if release_capture {
+        release_if_owned(h);
+    }
+    if let Some(pause) = reply_pause {
+        (asks.reply_hover)(pause);
+    }
+    if let Some(card) = approval_fire {
+        (asks.answer_approval)(card, true);
     }
 }
 
@@ -997,7 +1154,7 @@ fn lparam_point(l: LPARAM) -> (i32, i32) {
 
 /// Converts client pixel `(px, py)` inside the fixed stage window into capsule-local logical dp.
 fn stage_client_to_capsule_dp(st: &ThreadState, px: i32, py: i32) -> (f64, f64) {
-    let s = scale();
+    let s = st.scale;
     let sx = px as f64 / s;
     let sy = py as f64 / s;
     (sx - st.stage.capsule_local.x, sy - st.stage.capsule_local.y)
@@ -1018,7 +1175,7 @@ fn ensure_mouse_leave(h: HWND, st: &mut ThreadState) {
 }
 
 fn menu_anchor_for(st: &ThreadState) -> (i32, i32) {
-    let s = scale();
+    let s = st.scale;
     let r = st.stage.capsule_screen;
     (
         ((r.x + r.w - 16.0) * s).round() as i32,
@@ -1031,43 +1188,206 @@ fn is_injected_agent_input() -> bool {
     unsafe { GetMessageExtraInfo().0 as usize == MARK }
 }
 
+fn cancel_press(st: &mut ThreadState) -> bool {
+    let had_press = st.drag_active || st.pressed != UpgradedHit::None || st.approval.is_holding();
+    st.drag_active = false;
+    st.drag_moved = false;
+    st.pressed = UpgradedHit::None;
+    st.approval.cancel_press();
+    shared().dragging.store(false, Ordering::Release);
+    had_press
+}
+
+fn release_if_owned(h: HWND) {
+    unsafe {
+        if GetCapture() == h {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+fn hold_valid(st: &ThreadState) -> bool {
+    let mut p = POINT::default();
+    unsafe {
+        if passing() || !shown() || GetCapture() != st.hwnd
+            || GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0
+            || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+            || GetCursorPos(&mut p).is_err() || !ScreenToClient(st.hwnd, &mut p).as_bool() {
+            return false;
+        }
+    }
+    let (x, y) = stage_client_to_capsule_dp(st, p.x, p.y);
+    let (w, h) = st.spring.value();
+    hit_test_mode(x, y, w, h, &st.mode, &st.hub_snap) == UpgradedHit::ApproveConfirm
+}
+
+// Use enqueue time for the arming boundary, dispatch time for the start of a hold.
+// Both Win32 ticks wrap every 49.7 days.
+fn input_time(now: f64, tick: u32, queued: u32) -> f64 {
+    now - tick.wrapping_sub(queued) as f64 * 0.001
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_input_and_guard_nesting() {
+        assert!((input_time(1.0, 50, u32::MAX - 49) - 0.9).abs() < 1e-9);
+        let first = stand_aside();
+        let other = stand_aside();
+        drop(first);
+        assert!(passing());
+        drop(other);
+        assert!(!passing());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = stand_aside();
+            panic!("simulated agent error");
+        });
+        assert!(!passing());
+    }
+
+    #[test]
+    fn dirty_region_covers_all_shadow_layers() {
+        use crate::island::tokens::SHADOW_LAYERS;
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let old = RectF { x: 40.0, y: 12.0, w: 460.0, h: 560.0 };
+            let new = RectF { x: 234.0, y: 12.0, w: 72.0, h: 8.0 };
+            for (a,b) in [(old,new), (new,old)] {
+                let dirty = dirty_rect_for_capsule(Some(a), b, scale, k(STAGE_WIDTH, scale), k(STAGE_HEIGHT, scale));
+                for cap in [a,b] {
+                    for (dy, spread, _) in SHADOW_LAYERS {
+                        assert!(dirty.left as f64 <= (cap.x - spread) * scale);
+                        assert!(dirty.right as f64 >= (cap.x + cap.w + spread) * scale);
+                        assert!(dirty.top as f64 <= (cap.y + dy - 0.35 * spread) * scale);
+                        assert!(dirty.bottom as f64 >= (cap.y + cap.h + dy + 1.05 * spread) * scale);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_layered_window_accepts_full_and_partial_presents() {
+        unsafe {
+            let h = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"), w!(""), WS_POPUP, 0, 0, 64, 48, None, None, None, None,
+            ).unwrap();
+            let dib = Dib::new(64,48).unwrap();
+            dib.pixels().fill(0);
+            let full = put_dirty(h, &dib, (0,0), None, 1.0);
+            let partial = put_dirty(h, &dib, (1,1), Some(RECT {
+                left: 8, top: 4, right: 60, bottom: 32
+            }), CTRL_PASS_ALPHA);
+            let hidden = !IsWindowVisible(h).as_bool();
+            DestroyWindow(h).unwrap();
+            assert!(full && partial && hidden);
+        }
+    }
+
+    #[test]
+    fn real_dibs_are_premultiplied_and_shrink_clears_old_shadow() {
+        let _com = ComApartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+        let mut d2d = D2dSurface::new().unwrap();
+        let mut gdi = GdiSurface;
+        let wa = WorkArea { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
+        for backend in [&mut d2d as &mut dyn IslandSurface, &mut gdi] {
+            for s in [1.25, 1.5, 2.0] {
+                let dib = Dib::new(k(STAGE_WIDTH, s), k(STAGE_HEIGHT, s)).unwrap();
+                let mut prev = None;
+                for (mode, size) in [
+                    (IslandMode::Hub, (460.0, 470.0)),
+                    (IslandMode::Idle { connected: true }, IDLE_SIZE),
+                    (IslandMode::Dormant { connected: true, always: true }, (72.0, 8.0))
+                ] {
+                    let stage = StageGeometry::compute(None, size, wa);
+                    let dirty = prev.map(|p| dirty_rect_for_capsule(Some(p), stage.capsule_local, s, dib.w, dib.h));
+                    let ctx = RenderContext {
+                        dirty, mode: &mode, hub_snap: &HubSnapshot::default(), stage, scale: s, phase: 0.0,
+                        wave_bars: [0.0; crate::island::spring::WAVE_BARS], caption_stable: "", caption_live: "",
+                        hovered: UpgradedHit::None, pressed: UpgradedHit::None, master_alpha: 1.0,
+                        hover_hint: false, text_fade_in: 1.0,
+                    };
+                    backend.paint(&dib, &ctx).unwrap();
+                    let _ = unsafe { GdiFlush() };
+                    let px = dib.pixels();
+                    let alpha = |x,y| px[((k(y,s)*dib.w + k(x,s))*4 + 3) as usize];
+                    assert_eq!(alpha(0.0, 0.0), 0);
+                    assert!(alpha(270.0, 16.0) > 170);
+                    assert!(alpha(270.0, 12.0 + size.1 + 20.0) > 0);
+                    assert!(px.chunks_exact(4).all(|p| p[..3].iter().all(|&v| v <= p[3])));
+                    if let Some(old) = prev {
+                        assert_eq!(alpha(270.0, old.y + old.h + 20.0), 0);
+                    }
+                    prev = Some(stage.capsule_local);
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // Hard security barrier: drop any mouse/keyboard message injected by the agent itself.
     if matches!(
         msg,
-        WM_LBUTTONDOWN
-            | WM_LBUTTONUP
-            | WM_LBUTTONDBLCLK
-            | WM_RBUTTONDOWN
-            | WM_RBUTTONUP
-            | WM_MBUTTONDOWN
-            | WM_MBUTTONUP
-            | WM_MOUSEMOVE
-            | WM_MOUSEWHEEL
-            | WM_KEYDOWN
-            | WM_SYSKEYDOWN
-    ) && is_injected_agent_input()
+        WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYFIRST..=WM_KEYLAST
+    ) && (is_injected_agent_input() || passing() || !shown())
     {
         return LRESULT(0);
     }
 
+    // ShowWindow, changes to capture/style and layered updates can synchronously reenter.
+    // Never borrow the TLS state twice across the Win32 ABI.
+    if STATE.with(|c| c.try_borrow_mut().is_err()) {
+        match msg {
+            WM_NCHITTEST => {
+                let (x,y) = lparam_point(l);
+                return LRESULT(if contains_point(x,y) { HTCLIENT as isize } else { HTTRANSPARENT as isize });
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                let _ = unsafe { PostMessageW(Some(h), WM_ISLAND_CANCEL, WPARAM(0), LPARAM(0)) };
+            }
+            WM_DPICHANGED | WM_DISPLAYCHANGE => refresh(),
+            WM_ISLAND_STYLE => post_style(),
+            _ => return unsafe { DefWindowProcW(h, msg, w, l) },
+        }
+        return LRESULT(0);
+    }
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             // Transparent stage pixels outside the real visual capsule (or when Ctrl is held)
             // return HTTRANSPARENT so clicks pass straight through to browser tabs underneath.
-            if shared().ctrl_pass.load(Ordering::Relaxed) || shared().aside.load(Ordering::Relaxed) {
+            if passing() || is_injected_agent_input() {
                 return LRESULT(HTTRANSPARENT as isize);
             }
             let (sx, sy) = lparam_point(l);
-            let inside = STATE.with(|c| {
-                c.borrow().as_ref().map_or(false, |st| {
-                    st.stage.contains_screen_pixel(sx, sy, scale(), true, false)
-                })
-            });
+            let inside = contains_point(sx, sy);
             LRESULT(if inside { HTCLIENT as isize } else { HTTRANSPARENT as isize })
         }
-        WM_ISLAND_REFRESH | WM_TIMER | WM_DISPLAYCHANGE => {
+        WM_ISLAND_STYLE => {
+            set_ex_transparent(passing());
+            if passing() {
+                STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.dirty |= cancel_press(st) || st.pointer_inside_capsule;
+                        st.pointer_inside_capsule = false;
+                        st.hovered = UpgradedHit::None;
+                    }
+                });
+                release_if_owned(h);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == INPUT_TIMER => {
+            update_ctrl(unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 });
+            if !passing() && !super::quick::is_focused() && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 } {
+                close_hub_if_open();
+            }
+            LRESULT(0)
+        }
+        WM_ISLAND_REFRESH | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.dirty = true;
@@ -1076,7 +1396,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_ISLAND_SHOW => {
-            let on = w.0 != 0;
+            let on = enabled();
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     if on {
@@ -1084,16 +1404,28 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         st.dirty = true;
                     } else {
                         shared().actually_shown.store(false, Ordering::SeqCst);
+                        shared().hub_open.store(false, Ordering::Release);
+                        shared().voice_pending.store(false, Ordering::Release);
+                        cancel_press(st);
+                        st.approval.clear();
+                        st.pointer_inside_capsule = false;
+                        st.reply_expanded = false;
+                        st.input_timer = false;
+                        let _ = unsafe { KillTimer(Some(h), INPUT_TIMER) };
                         st.hub_open = false;
                         st.animating = false;
                         st.dirty = false;
                         schedule_wake_timer(h, None);
-                        unsafe {
-                            let _ = ShowWindow(h, SW_HIDE);
-                        }
                     }
                 }
             });
+            if !on {
+                release_if_owned(h);
+                let _ = unsafe { ShowWindow(h, SW_HIDE) };
+                if let Some(asks) = shared().asks.get() {
+                    (asks.reply_hover)(false);
+                }
+            }
             LRESULT(0)
         }
         WM_ISLAND_WAKE => {
@@ -1106,6 +1438,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_ISLAND_CLOSE_HUB => {
+            shared().hub_open.store(false, Ordering::Release);
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     if st.hub_open {
@@ -1149,6 +1482,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_MOUSEMOVE => {
             let (px, py) = lparam_point(l);
+            let mut cancelled = false;
             let mut reply_hover_changed: Option<bool> = None;
             let mut drag_pos_update: Option<[f64; 2]> = None;
 
@@ -1172,7 +1506,8 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                             let raw_x = st.drag_start_origin.0 + dx as f64 / s;
                             let raw_y = st.drag_start_origin.1 + dy as f64 / s;
                             let wa = work_area_for(Some([raw_x, raw_y]), s);
-                            let cap_size = st.spring.value();
+                            let (cw, ch) = st.spring.value();
+                            let cap_size = (cw * st.scale / s, ch * st.scale / s);
                             let clamped = clamp_origin(raw_x, raw_y, cap_size.0, cap_size.1, wa);
                             drag_pos_update = Some([clamped.0, clamped.1]);
                             st.dirty = true;
@@ -1190,8 +1525,11 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 if prev_inside != inside && matches!(st.mode, IslandMode::Replying { .. }) {
                     reply_hover_changed = Some(inside || st.reply_expanded);
                 }
-                if st.approval.is_holding() && hit != UpgradedHit::ApproveConfirm {
+                if matches!(st.pressed, UpgradedHit::ApproveConfirm | UpgradedHit::ApproveDeny) && hit != st.pressed {
                     st.approval.cancel_press();
+                    st.pressed = UpgradedHit::None;
+                    cancelled = true;
+                    st.dirty = true;
                 }
                 if st.hovered != hit || prev_inside != inside {
                     st.hovered = hit;
@@ -1199,6 +1537,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 }
             });
 
+            if cancelled {
+                release_if_owned(h);
+            }
             if let Some(pos) = drag_pos_update {
                 *shared().custom_pos.lock().unwrap() = Some(pos);
             }
@@ -1218,12 +1559,16 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     st.pointer_inside_capsule = false;
                     st.hovered = UpgradedHit::None;
                     st.approval.cancel_press();
+                    st.pressed = UpgradedHit::None;
                     if was_inside && !st.reply_expanded && matches!(st.mode, IslandMode::Replying { .. }) {
                         reply_unpause = true;
                     }
                     st.dirty = true;
                 }
             });
+            if !shared().dragging.load(Ordering::Acquire) {
+                release_if_owned(h);
+            }
             if reply_unpause {
                 if let Some(asks) = shared().asks.get() {
                     (asks.reply_hover)(false);
@@ -1238,10 +1583,17 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     if let IslandMode::Replying {
                         preview_lines,
                         all_lines,
-                        expanded: true,
+                        expanded,
                         ..
                     } = &st.mode
                     {
+                        if !expanded {
+                            if delta < 0.0 && all_lines.len() > preview_lines.len() {
+                                st.reply_expanded = true;
+                                st.dirty = true;
+                            }
+                            return;
+                        }
                         let sz = st.spring.value();
                         let layout = crate::island::ReplyLayout::compute(
                             sz.0,
@@ -1263,6 +1615,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             let mut cur = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cur) };
             let now = monotonic();
+            let down_at = input_time(now, unsafe { GetTickCount() }, unsafe { GetMessageTime() } as u32);
             let mut started_drag = false;
 
             STATE.with(|c| {
@@ -1277,17 +1630,20 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         st.drag_active = true;
                         st.drag_moved = false;
                         st.drag_start_cursor = (cur.x, cur.y);
-                        st.drag_start_origin = (st.stage.capsule_screen.x, st.stage.capsule_screen.y);
+                        let ratio = st.scale / scale();
+                        st.drag_start_origin = (st.stage.capsule_screen.x * ratio, st.stage.capsule_screen.y * ratio);
                         st.pressed = UpgradedHit::None;
                         started_drag = true;
                     }
                     UpgradedHit::ApproveConfirm => {
+                        if !st.approval.is_armed(down_at) { return; }
                         st.pressed = hit;
                         let _ = st.approval.on_confirm_down(now);
                         if st.approval.is_holding() {
                             st.animating = true;
                         }
                     }
+                    UpgradedHit::ApproveDeny if !st.approval.is_armed(down_at) => return,
                     other if other != UpgradedHit::None => {
                         st.pressed = other;
                     }
@@ -1298,13 +1654,17 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             if started_drag {
                 shared().dragging.store(true, Ordering::SeqCst);
             }
-            unsafe {
-                SetCapture(h);
+            if STATE.with(|c| c.borrow().as_ref().is_some_and(|st| st.drag_active || st.pressed != UpgradedHit::None)) {
+                unsafe { SetCapture(h); }
+                if unsafe { GetCapture() } != h {
+                    STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() { cancel_press(st); }
+                    });
+                }
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let _ = unsafe { ReleaseCapture() };
             shared().dragging.store(false, Ordering::SeqCst);
             let (px, py) = lparam_point(l);
             let now = monotonic();
@@ -1315,7 +1675,8 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 Stop,
                 Menu(i32, i32),
                 SavePos(Option<[f64; 2]>),
-                Approval(String, bool),
+                Approval(ApprovalCard, bool),
+                Copy(String),
                 Hub(HubAction),
                 ReplyHover(bool),
             }
@@ -1331,12 +1692,11 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
 
                 if st.drag_active {
                     let moved = st.drag_moved;
-                    let origin = (st.stage.capsule_screen.x, st.stage.capsule_screen.y);
                     st.drag_active = false;
                     st.drag_moved = false;
                     st.dirty = true;
                     if moved {
-                        return PostAction::SavePos(Some([origin.0, origin.1]));
+                        return PostAction::SavePos(*shared().custom_pos.lock().unwrap());
                     }
                     // Double-click resets custom position; single click on standby toggles Control Hub!
                     if st.body_taps.tap(now) == Outcome::Twice && shared().custom_pos.lock().unwrap().is_some() {
@@ -1358,8 +1718,14 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 st.dirty = true;
 
                 if pressed == UpgradedHit::ApproveConfirm {
-                    match st.approval.on_confirm_up(release_hit == UpgradedHit::ApproveConfirm, now) {
-                        ApprovalOutcome::Confirmed(id) => return PostAction::Approval(id, true),
+                    let Some(card) = st.approval.card().cloned() else { return PostAction::None };
+                    if unsafe { GetCapture() } != h || unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 } {
+                        st.approval.cancel_press();
+                        return PostAction::None;
+                    }
+                    let up_at = input_time(now, unsafe { GetTickCount() }, unsafe { GetMessageTime() } as u32);
+                    match st.approval.on_confirm_up(release_hit == UpgradedHit::ApproveConfirm, up_at) {
+                        ApprovalOutcome::Confirmed(_) => return PostAction::Approval(card, true),
                         _ => return PostAction::None,
                     }
                 }
@@ -1382,17 +1748,13 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         }
                     }
                     UpgradedHit::ApproveDeny => {
+                        let Some(card) = st.approval.card().cloned() else { return PostAction::None };
                         match st.approval.on_deny_click(now) {
-                            ApprovalOutcome::Denied(id) => PostAction::Approval(id, false),
+                            ApprovalOutcome::Denied(_) => PostAction::Approval(card, false),
                             _ => PostAction::None,
                         }
                     }
-                    UpgradedHit::ReplyCopy => {
-                        if copy_to_clipboard(&st.reply_full_text) {
-                            st.copied_until = now + 1.6;
-                        }
-                        PostAction::None
-                    }
+                    UpgradedHit::ReplyCopy => PostAction::Copy(st.reply_full_text.clone()),
                     UpgradedHit::ReplyToggleExpand => {
                         st.reply_expanded = !st.reply_expanded;
                         if !st.reply_expanded {
@@ -1422,8 +1784,20 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 }
             });
 
+            // ReleaseCapture sends WM_CAPTURECHANGED synchronously. Consume the click first.
+            release_if_owned(h);
             if let Some(asks) = shared().asks.get() {
                 match action {
+                    PostAction::Copy(text) => {
+                        if copy_to_clipboard(h, &text) {
+                            STATE.with(|c| {
+                                if let Some(st) = c.borrow_mut().as_mut() {
+                                    st.copied_until = now + 1.6;
+                                    st.dirty = true;
+                                }
+                            });
+                        }
+                    }
                     PostAction::None => {}
                     PostAction::Mic(twice) => (asks.mic_tap)(twice),
                     PostAction::Stop => (asks.stop)(),
@@ -1448,17 +1822,16 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             LRESULT(0)
         }
-        WM_CAPTURECHANGED => {
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_ISLAND_CANCEL | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
             shared().dragging.store(false, Ordering::SeqCst);
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    st.drag_active = false;
-                    st.drag_moved = false;
-                    st.pressed = UpgradedHit::None;
-                    st.approval.cancel_press();
-                    st.dirty = true;
+                    st.dirty |= cancel_press(st);
                 }
             });
+            if msg != WM_CAPTURECHANGED {
+                release_if_owned(h);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(h, msg, w, l) },

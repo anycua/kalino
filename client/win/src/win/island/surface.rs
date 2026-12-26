@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// Immutable per-frame visual inputs passed to either Direct2D or GDI surface backends.
 pub struct RenderContext<'a> {
+    pub dirty: Option<RECT>,
     pub mode: &'a IslandMode,
     pub hub_snap: &'a HubSnapshot,
     pub stage: StageGeometry,
@@ -23,7 +24,7 @@ pub struct RenderContext<'a> {
     pub caption_live: &'a str,
     pub hovered: UpgradedHit,
     pub pressed: UpgradedHit,
-    /// Master opacity multiplier (e.g., `1.0` normally, `0.28` while holding Ctrl pass-through).
+    /// Content opacity. Ctrl pass-through applies to the composited window at presentation.
     pub master_alpha: f64,
     /// Subtle hover hint when resting cursor on the compact standby capsule.
     pub hover_hint: bool,
@@ -75,7 +76,7 @@ pub fn dirty_rect_for_capsule(
 
 /// Presents a premultiplied BGRA DIB to a layered window using `UpdateLayeredWindowIndirect`
 /// with an optional dirty rectangle so DWM only composites the modified capsule region.
-pub fn put_dirty(hwnd: HWND, d: &Dib, at: (i32, i32), dirty: Option<RECT>) {
+pub fn put_dirty(hwnd: HWND, d: &Dib, at: (i32, i32), dirty: Option<RECT>, opacity: f64) -> bool {
     unsafe {
         let screen = GetDC(None);
         let dst = POINT { x: at.0, y: at.1 };
@@ -84,7 +85,7 @@ pub fn put_dirty(hwnd: HWND, d: &Dib, at: (i32, i32), dirty: Option<RECT>) {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let dirty_rect = dirty.unwrap_or(RECT {
@@ -105,7 +106,8 @@ pub fn put_dirty(hwnd: HWND, d: &Dib, at: (i32, i32), dirty: Option<RECT>) {
             dwFlags: ULW_ALPHA,
             prcDirty: &dirty_rect,
         };
-        let _ = UpdateLayeredWindowIndirect(hwnd, &info);
+        let ok = UpdateLayeredWindowIndirect(hwnd, &info).as_bool();
         ReleaseDC(None, screen);
+        ok
     }
 }

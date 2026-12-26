@@ -93,7 +93,7 @@ enum UiCommand {
     Stop,
     MenuAt(i32, i32),
     Placed(Option<[f64; 2]>),
-    AnswerApproval(String, bool),
+    AnswerApproval(ApprovalCard, bool),
     HubAction(HubAction),
     ReplyHover(bool),
 }
@@ -136,6 +136,7 @@ pub struct Ui {
     mouse_hook: AtomicIsize,
     ui_thread_id: AtomicU32,
     cleaned_ui: AtomicBool,
+    cleanup_finished: AtomicBool,
     cleaned_all: AtomicBool,
 }
 
@@ -147,8 +148,11 @@ fn settings_file() -> std::path::PathBuf {
 
 /// A setting changed, and kept for the next start.
 fn set(change: impl FnOnce(&mut Settings)) {
-    let mut s = ui().settings.lock().unwrap();
-    change(&mut s);
+    let s = {
+        let mut s = ui().settings.lock().unwrap();
+        change(&mut s);
+        s.clone()
+    };
     s.save(&settings_file());
 }
 
@@ -180,6 +184,7 @@ pub fn init(
         mouse_hook: AtomicIsize::new(0),
         ui_thread_id: AtomicU32::new(0),
         cleaned_ui: AtomicBool::new(false),
+        cleanup_finished: AtomicBool::new(false),
         cleaned_all: AtomicBool::new(false),
     });
 }
@@ -242,7 +247,9 @@ fn clear_bubble() {
 /// and pops a fade-out HUD bubble when the panel is hidden. From any thread.
 pub fn show(what: &Json) {
     let Some(u) = UI.get() else { return };
+    let mut auxiliary = false;
     if let Some(line) = what.get("chat").and_then(Value::as_object) {
+        auxiliary = true;
         panel::add(line);
         if !panel::shown() {
             if let Some(text) = bubble::reply_text(line) {
@@ -251,16 +258,25 @@ pub fn show(what: &Json) {
                 island::refresh();
             }
         }
-        return;
     }
     if let Some(status) = what.get("providers").and_then(Value::as_object) {
+        auxiliary = true;
         *u.status.lock().unwrap() = status.clone(); // the core's providers: the menu & Control Hub
         island::refresh();
+    }
+    if auxiliary && !what.contains_key("ask") {
         return;
     }
     let now = monotonic();
     {
         let mut s = u.shown.lock().unwrap();
+        if let Some(ask) = what.get("ask") {
+            let next = ApprovalCard::from_value(ask, now);
+            if !matches!((&s.approval, &next), (Some(a), Some(b)) if a.same_request(b)) {
+                s.target_box = None;
+            }
+            ApprovalCard::update(&mut s.approval, next);
+        }
         if let Some(text) = what.get("caption").and_then(Value::as_str) {
             s.caption = text.to_string();
             s.caption_until = now + CAPTION_STAYS;
@@ -278,15 +294,6 @@ pub fn show(what: &Json) {
             s.ring = None;
             s.target_box = None;
             s.hud_fade_until = None;
-        }
-
-        // Handle structured inline approval card (`ask: {...}` sets, `ask: null` clears).
-        if let Some(ask_val) = what.get("ask") {
-            if ask_val.is_null() {
-                s.approval = None;
-            } else if let Some(card) = ApprovalCard::from_value(ask_val, now) {
-                s.approval = Some(card);
-            }
         }
 
         let status = what.get("status").and_then(Value::as_str).unwrap_or("");
@@ -334,7 +341,7 @@ pub fn show(what: &Json) {
         if boxed.len() == 4 && boxed[2] > 0.0 && boxed[3] > 0.0 {
             s.target_box = Some([boxed[0], boxed[1], boxed[2], boxed[3]]);
             s.box_until = if s.approval.is_some() { f64::INFINITY } else { now + BOX_STAYS };
-        } else if !what.contains_key("ask") {
+        } else if s.approval.is_none() {
             s.target_box = None;
         }
         if ring_v.len() == 2 {
@@ -423,9 +430,9 @@ fn schedule_overlay_timer(hwnd: HWND, next_ms: Option<u32>) {
     });
 }
 
-fn island_snapshot(now: f64) -> island::IslandSnapshot {
+fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
     let u = ui();
-    let (line, caption, reply, reply_needs_fast_timer, thinking, thinking_meta, approval) = {
+    let (line, line_until, caption, reply, reply_needs_fast_timer, thinking, thinking_meta, approval) = {
         let mut sh = u.shown.lock().unwrap();
         if sh.line_until.map_or(false, |t| now >= t) {
             sh.line.clear();
@@ -441,6 +448,7 @@ fn island_snapshot(now: f64) -> island::IslandSnapshot {
         let fast = sh.bubble.needs_fast_timer(now) || sh.bubble.needs_progress_animation(now);
         (
             sh.line.clone(),
+            sh.line_until,
             sh.caption.clone(),
             bf,
             fast,
@@ -461,20 +469,16 @@ fn island_snapshot(now: f64) -> island::IslandSnapshot {
         }
         None => (false, false, false, false, 0.0),
     };
-    let (mouse_guard, hotkeys) = {
-        let st = u.settings.lock().unwrap();
-        (st.mouse_guard, st.hotkeys.clone())
-    };
-    let providers = u.status.lock().unwrap().clone();
-    let hub = HubSnapshot::from_providers(
-        &providers,
-        connected,
-        always,
-        listening,
-        mouse_guard,
-        hotkeys,
-        panel::shown(),
-    );
+    let hub = hub_open.then(|| {
+        let (mouse_guard, hotkeys) = {
+            let st = u.settings.lock().unwrap();
+            (st.mouse_guard, st.hotkeys.clone())
+        };
+        let providers = u.status.lock().unwrap().clone();
+        HubSnapshot::from_providers(
+            &providers, connected, always, listening, mouse_guard, hotkeys, panel::shown(),
+        )
+    });
     island::IslandSnapshot {
         connected,
         listening,
@@ -484,6 +488,7 @@ fn island_snapshot(now: f64) -> island::IslandSnapshot {
         thinking_meta,
         loudness,
         line,
+        line_until,
         caption,
         reply,
         reply_needs_fast_timer,
@@ -533,7 +538,7 @@ fn render(hwnd: HWND) {
         let target_box = sh.target_box;
         let approval_active = sh.approval.is_some();
 
-        let (line, cap, bf, fallback_next) = if island_active {
+        let (line, cap, bf, fallback_next) = if island_active || island::suppressed() {
             // Dynamic Island owns status, captions, and reply card; overlay only draws target box & click ring.
             (String::new(), String::new(), None, None)
         } else {
@@ -996,16 +1001,16 @@ fn submit_typed(text: String) {
     }
 }
 
-fn answer_approval(id: String, yes: bool) {
+fn answer_approval(card: ApprovalCard, yes: bool) {
     {
         let mut sh = ui().shown.lock().unwrap();
-        sh.approval = None;
+        if !ApprovalCard::consume(&mut sh.approval, &card) {
+            return;
+        }
         sh.target_box = None;
     }
     if let Some(agent) = ui().agent.get() {
-        if let Value::Object(ev) = json!({"kind": "answer", "id": id, "yes": yes}) {
-            agent.inbox.post(ev);
-        }
+        agent.inbox.post(card.answer_event(yes));
     }
     post(&ui().overlay, WM_SHOWN, 0);
     island::refresh();
@@ -1278,7 +1283,7 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
         add(
             MF_STRING,
             ID_ISLAND,
-            &lang::tr(if island::shown() { "Hide top island" } else { "Show top island" }, &[]),
+            &lang::tr(if island::enabled() { "Hide top island" } else { "Show top island" }, &[]),
         );
 
         // Mouse guard submenu
@@ -1365,6 +1370,7 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
                 pt
             }
         };
+        let previous = GetForegroundWindow();
         let _ = SetForegroundWindow(hwnd);
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
@@ -1383,9 +1389,9 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
                 ui().trigger.lock().unwrap().capturing = true;
             }
             ID_RESET_TRIGGER => set_keys(vec![RIGHT_CTRL]),
-            ID_QUICK => quick::open(),
+            ID_QUICK => quick::open_from(previous),
             ID_PANEL => set_panel_shown(!panel::shown()),
-            ID_ISLAND => set_island_shown(!island::shown()),
+            ID_ISLAND => set_island_shown(!island::enabled()),
             ID_GUARD_RELAXED => set_mouse_guard(MouseGuard::Relaxed),
             ID_GUARD_CLICK_ONLY => set_mouse_guard(MouseGuard::ClickOnly),
             ID_GUARD_STRICT => set_mouse_guard(MouseGuard::Strict),
@@ -1484,7 +1490,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             } else if event == WM_LBUTTONUP {
                 // Humanized tray click: softly wake hidden/dormant island first; otherwise toggle listening.
                 if !island::shown() || island::is_dormant() {
-                    if !island::shown() {
+                    if !island::enabled() {
                         set(|s| s.island = Some(true));
                     }
                     island::wake();
@@ -1495,7 +1501,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
             }
         }
-        WM_HOTKEY => handle_hotkey(w.0 as i32),
+        WM_HOTKEY if unsafe { GetMessageExtraInfo().0 as usize } != MARK => handle_hotkey(w.0 as i32),
         WM_ISLAND_CMD => drain_island_commands(),
         WM_CLEANUP => {
             cleanup_on_ui_thread();
@@ -1552,8 +1558,14 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 fn seen_key(vk: u16, down: bool) {
+    if matches!(vk, 0x11 | 0xA2 | 0xA3) {
+        island::ctrl_changed(vk, down);
+    }
     // Allow natural typing & Microsoft Pinyin IME inside the Quick Text Input bar without triggering takeover.
-    if quick::is_focused() {
+    if quick::is_focused() || EDITING_HOTKEY.with(Cell::get) {
+        return;
+    }
+    if vk == 0x1B && down && island::close_hub_if_open() {
         return;
     }
     let u = ui();
@@ -1600,11 +1612,14 @@ fn seen_mouse(event: u32, pt: POINT) {
     let Some(agent) = u.agent.get() else { return };
     // Lock-free proximity wake & Ctrl click-through update on the dedicated island thread.
     island::on_pointer_move(pt.x, pt.y);
+    let inside = island::contains_point(pt.x, pt.y);
+    if !inside && matches!(event, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        island::close_hub_if_open();
+    }
     if quick::contains_point(pt.x, pt.y) {
         return;
     }
-    if island::contains_point(pt.x, pt.y) {
-        island::hand_back();
+    if inside {
         return; // clicking or dragging the Dynamic Island itself never counts as external user takeover
     }
     if panel::contains(pt.x, pt.y) {
@@ -1622,9 +1637,6 @@ fn seen_mouse(event: u32, pt: POINT) {
             }
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            if matches!(event, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
-                island::close_hub_if_open();
-            }
             let _ = u.motion.lock().unwrap().on_press(Some(pos), now);
             u.takeover.bump();
             fade_overlay_on_takeover();
@@ -1711,6 +1723,7 @@ fn cleanup_on_ui_thread() {
     quick::destroy();
     island::destroy();
     panel::destroy();
+    u.cleanup_finished.store(true, Ordering::Release);
 }
 
 /// Unified explicit cleanup called before every `std::process::exit()` path.
@@ -1737,8 +1750,8 @@ pub fn cleanup_before_exit() {
         unsafe {
             let _ = PostMessageW(Some(HWND(tray_raw as *mut _)), WM_CLEANUP, WPARAM(0), LPARAM(0));
         }
-        let deadline = Instant::now() + Duration::from_millis(300);
-        while !u.cleaned_ui.load(Ordering::SeqCst) && Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_millis(850);
+        while !u.cleanup_finished.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
     }

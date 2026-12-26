@@ -25,7 +25,95 @@ use kalino_agent::settings::Settings;
 use serde_json::{json, Value};
 
 #[test]
+fn approval_retransmit_replacement_revoke_and_late_dispatch() {
+    let make = |time, target: &str| ApprovalCard::from_value(
+        &json!({"id":"same", "kind":"delete", "target":target}), time,
+    ).unwrap();
+    let first = make(1.0, "one");
+    let mut live = Some(first.clone());
+    let mut tracker = ApprovalTracker::default();
+    tracker.set_card(live.clone());
+    tracker.start_guard(8.0); // Rendering was delayed, receipt time must not arm the card.
+    assert_eq!(tracker.on_confirm_down(8.39), ApprovalOutcome::BlockedByArmGuard);
+    assert_eq!(tracker.on_confirm_up(true, 9.1), ApprovalOutcome::None);
+    tracker.on_confirm_down(9.2);
+    ApprovalCard::update(&mut live, Some(make(9.4, "one")));
+    tracker.set_card(live.clone());
+    assert!(tracker.is_holding());
+    ApprovalCard::update(&mut live, Some(make(9.6, "two")));
+    tracker.set_card(live.clone());
+    assert!(!tracker.is_holding());
+    assert!(!tracker.is_armed(9.9));
+    assert_eq!(tracker.tick(10.0), ApprovalOutcome::None);
+    assert!(!ApprovalCard::consume(&mut live, &first));
+    assert_eq!(live.as_ref().unwrap().target, "two");
+    tracker.on_confirm_down(10.2);
+    tracker.cancel_press();
+    assert_eq!(tracker.tick(11.5), ApprovalOutcome::None);
+    assert_eq!(tracker.on_confirm_up(true, 11.5), ApprovalOutcome::None);
+    tracker.on_confirm_down(11.6);
+    let previous = live.clone().unwrap();
+    ApprovalCard::update(&mut live, None);
+    assert!(!ApprovalCard::consume(&mut live, &previous));
+    ApprovalCard::update(&mut live, Some(make(12.0, "two")));
+    tracker.set_card(live.clone()); // null and replacement coalesced into one frame
+    assert_eq!(tracker.tick(12.5), ApprovalOutcome::None);
+    assert!(!ApprovalCard::consume(&mut live, &previous));
+    let current = live.clone().unwrap();
+    assert!(ApprovalCard::consume(&mut live, &current));
+    assert!(!ApprovalCard::consume(&mut live, &current));
+}
+
+#[test]
+fn rounded_hits_match_stage_origin_at_fractional_and_negative_coordinates() {
+    let wa = WorkArea { left: -1800.0, top: -950.0, width: 1800.0, height: 900.0 };
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for size in [DORMANT_SIZE, IDLE_SIZE, (400.0, 178.0), (460.0, 470.0)] {
+            let st = StageGeometry::compute(Some([-1199.3, -765.4]), size, wa);
+            let (l,t,r,b) = st.capsule_pixel_rect(scale);
+            let hit = |x,y| st.contains_screen_pixel(x, y, scale, true, false);
+            assert!(!hit(l,t));
+            assert!(!hit(r-1,b-1));
+            assert!(!hit((l+r)/2,t-1));
+            assert!(hit((l+r)/2,t));
+            assert!(!hit(r,(t+b)/2));
+            assert!(hit(r-1,(t+b)/2));
+        }
+    }
+}
+
+#[test]
+fn reply_copy_never_overlaps_stop_and_offline_hub_cannot_change_model() {
+    let layout = kalino_agent::island::ReplyLayout::compute(400.0, 220.0, 4, 32, true);
+    let copy = layout.copy_rect(true);
+    let (_, stop) = stop_button_rects(400.0, 220.0);
+    assert!(copy.x + copy.w <= stop.x);
+    assert!(layout.max_scroll > 0.0);
+    let hub = HubLayout::compute(HUB_WIDTH);
+    let fast = hub.fast_btn;
+    let mut snap = HubSnapshot::default();
+    let hit = |s: &HubSnapshot| hit_test_mode(fast.x + 4.0, fast.y + 4.0, HUB_WIDTH, hub.height, &IslandMode::Hub, s);
+    assert_eq!(hit(&snap), UpgradedHit::Body);
+    snap.connected = true;
+    assert_eq!(hit(&snap), UpgradedHit::Body);
+    snap.supports_brain_tuning = true;
+    assert_eq!(hit(&snap), UpgradedHit::Hub(HubHit::FastToggle));
+}
+
+#[test]
 fn spring_physics_preserves_velocity_and_respects_less_motion() {
+    for preset in [SPRING_EXPAND, SPRING_COLLAPSE, SPRING_APPROVAL] {
+        assert!((preset.damping - 2.0 * preset.stiffness.sqrt()).abs() < 1e-10);
+        for hz in [60.0, 120.0, 240.0] {
+            let mut sp = Spring1D::new(8.0, preset);
+            sp.set_target(470.0, preset);
+            for _ in 0..(hz * 2.0) as usize {
+                sp.step(1.0 / hz, false);
+                assert!(sp.value <= 470.0);
+            }
+            assert!(sp.is_settled());
+        }
+    }
     // 1. Critically-damped expansion settles smoothly from IDLE_SIZE to HUB size
     let mut sp = Spring2D::new(IDLE_SIZE);
     sp.set_target((HUB_WIDTH, 420.0), SPRING_EXPAND);
@@ -384,6 +472,9 @@ fn thinking_meta_reply_pause_progress_and_quick_hotkey() {
 
     // Quick text input default hotkey `Ctrl+Alt+Enter` roundtrip & conflict check
     let quick_spec = HotkeySpec::parse(DEFAULT_QUICK).unwrap();
+    assert!(quick_spec.matches_combo_with_held(&[0xA2], &[kalino_agent::keys::Modifier::Alt], &[0x0D]));
+    assert!(quick_spec.matches_combo_with_held(&[0xA3, 0xA4], &[], &[0x0D]));
+    assert!(!quick_spec.matches_combo_with_held(&[0xA3], &[], &[0x0D]));
     assert_eq!(quick_spec.format(), "Ctrl+Alt+Enter");
     let cfg = HotkeyConfig::default();
     assert_eq!(cfg.conflicts(), vec![]);
