@@ -386,7 +386,7 @@ fn endpointer(judging: &Judging, log: Arc<Mutex<Vec<Value>>>) -> Result<Endpoint
 /// --open-mic each recording's turn ends when the gateway's judge says so. With --computer, another model is picked in
 /// the agent's menu meanwhile (with --pick-model, the first one too). Turns told by a Jev server (--turns jev) are not
 /// in this kalino: that is said, and nothing runs.
-pub fn live(o: Options) -> i32 {
+pub fn live(mut o: Options) -> i32 {
     if o.pick_model && o.computer.is_empty() {
         screen::print(&tr("--pick-model needs --computer: the model is picked in its menu", &[]));
         return 2;
@@ -522,13 +522,20 @@ pub fn live(o: Options) -> i32 {
         None
     };
     // heard by the ears in this process (kalino start's way), unless --qvoice names a gateway
+    if o.speech_source(said.is_some()) == SpeechSource::Embedded {
+        o.stt = match crate::providers::stt(&store, &o.stt) {
+            Ok(stt) => stt,
+            Err(e) => return fail(e.0),
+        };
+        if !o.stt.url.is_empty() { eprintln!("{}", o.stt.notice()); }
+    }
     let heard = match (o.speech_source(said.is_some()), said) {
         (SpeechSource::Disabled, _) | (_, None) => None,
         (SpeechSource::Gateway(url), Some(said)) => {
             Some(Heard { hearer: Hearer::At(url), said, opened: Mutex::default() })
         }
-        (SpeechSource::Embedded, Some(said)) => match crate::hearing::load(EARS_THREADS, &crate::hearing::Coming::default(),
-                                                 &crate::hearing::Wanted::yes()) {
+        (SpeechSource::Embedded, Some(said)) => match crate::hearing::load_with(EARS_THREADS, &crate::hearing::Coming::default(),
+                                                 &crate::hearing::Wanted::yes(), &o.local_asr, &o.stt) {
             Ok(ears) => Some(Heard { hearer: Hearer::Here(ears), said, opened: Mutex::default() }),
             Err(why) => return fail(why),
         },

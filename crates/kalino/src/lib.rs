@@ -17,6 +17,7 @@ pub mod providers;
 pub mod choose;
 pub mod menu;
 pub mod session;
+pub mod stt;
 pub mod hearing;
 pub mod start;
 pub mod live;

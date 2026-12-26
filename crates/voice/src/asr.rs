@@ -10,7 +10,9 @@
 use crate::bpe::Bpe;
 use crate::mel::{samples, Mel, HOP, N_FFT, SR};
 use crate::models::{model, Model};
-use crate::onnx::{floats, Inputs, Net};
+use crate::onnx::{floats, ExecutionBackend, Inputs, Net};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 use crate::words::{hotwords, letters, recited, sounds, unrecited};
 use ort::session::RunOptions;
 use ort::value::Tensor;
@@ -28,7 +30,6 @@ pub const CLOSE: f32 = 2.0;        // a token that leads the next best by less t
 pub const HOT_MARGIN: f32 = 5.0;   // a hotword is tried where its first token is within this many logits of the token
 pub const HOT_BONUS: f64 = 3.0;    // the log-probability a transcript with a hotword put in is given
 const PROMPTS: usize = 8;          // contexts whose prompt is kept prefilled
-const AUDIO: usize = 1024;         // the encoder's width
 
 /// Why a decode gave no text.
 #[derive(Debug, PartialEq)]
@@ -162,6 +163,8 @@ impl Kv {
 
 /// The model, loaded once and shared by every utterance.
 pub struct Qwen3Asr {
+    audio_width: usize,
+    pub metrics: bool,
     conv: Net,
     encoder: Net,
     decoder: Net,
@@ -181,15 +184,57 @@ pub fn recognizer() -> Model {
     model("recognizer")
 }
 
+#[derive(Debug)]
+pub struct ModelFiles {
+    pub conv: PathBuf,
+    pub encoder: PathBuf,
+    pub decoder: PathBuf,
+    pub vocab: PathBuf,
+    pub merges: PathBuf,
+}
+
+impl ModelFiles {
+    pub fn discover(dir: &Path) -> Result<Self, String> {
+        let find = |names: &[&str]| names.iter().map(|name| dir.join(name)).find(|p| p.is_file())
+            .ok_or_else(|| format!("{}: missing {}", dir.display(), names.join(" or ")));
+        Ok(Self {
+            conv: find(&["conv_frontend.onnx"])?,
+            encoder: find(&["encoder.int8.onnx", "encoder.onnx"])?,
+            decoder: find(&["decoder.int8.onnx", "decoder.onnx"])?,
+            vocab: find(&["tokenizer/vocab.json"])?,
+            merges: find(&["tokenizer/merges.txt"])?,
+        })
+    }
+}
+
 impl Qwen3Asr {
     pub fn load(threads: usize) -> Result<Qwen3Asr, String> {
+        Self::load_with(threads, ExecutionBackend::Cpu, ExecutionBackend::Cpu)
+    }
+
+    pub fn load_from_dir(dir: &Path, threads: usize, enc_ep: ExecutionBackend, dec_ep: ExecutionBackend) -> Result<Self, String> {
+        Self::open(ModelFiles::discover(dir)?, threads, enc_ep, dec_ep)
+    }
+
+    pub fn load_with(threads: usize, enc_ep: ExecutionBackend, dec_ep: ExecutionBackend) -> Result<Self, String> {
         let m = recognizer();
-        let net = |name: &str| Net::open(&m.file(name)?, threads);
-        let conv = net("conv_frontend.onnx")?;
-        let encoder = net("encoder.int8.onnx")?;
-        let decoder = net("decoder.int8.onnx")?;
+        Self::open(ModelFiles {
+            conv: m.file("conv_frontend.onnx")?, encoder: m.file("encoder.int8.onnx")?,
+            decoder: m.file("decoder.int8.onnx")?, vocab: m.file("tokenizer/vocab.json")?,
+            merges: m.file("tokenizer/merges.txt")?,
+        }, threads, enc_ep, dec_ep)
+    }
+
+    fn open(files: ModelFiles, threads: usize, enc_ep: ExecutionBackend, dec_ep: ExecutionBackend) -> Result<Self, String> {
+        let m = recognizer();
+        let conv = Net::open_with(&files.conv, threads, enc_ep)?;
+        let encoder = Net::open_with(&files.encoder, threads, enc_ep)?;
+        let decoder = Net::open_with(&files.decoder, threads, dec_ep)?;
+        if enc_ep != ExecutionBackend::Cpu || dec_ep != ExecutionBackend::Cpu {
+            eprintln!("ASR conv={} encoder={} decoder={}", conv.actual_backend(), encoder.actual_backend(), decoder.actual_backend());
+        }
         let layers = decoder.inputs.iter().filter(|(n, _)| n.starts_with("cache_key_")).count();
-        let tok = Bpe::open(&m.file("tokenizer/vocab.json")?, &m.file("tokenizer/merges.txt")?,
+        let tok = Bpe::open(&files.vocab, &files.merges,
                             m.entry["split"].as_str().unwrap_or(""))?;
         let size = |net: &Net, name: &str, dim: usize| {
             net.size(name, dim).ok_or_else(|| format!("the recognizer's graph does not size {name}"))
@@ -197,12 +242,14 @@ impl Qwen3Asr {
         let (heads, dim) = (size(&decoder, "cache_key_0", 2)?, size(&decoder, "cache_key_0", 3)?);
         let vocab = size(&decoder, "logits", 2)?;
         let wide = size(&conv, "conv_output", 2).or_else(|_| size(&encoder, "input_features", 2))?;
-        Ok(Qwen3Asr { conv, encoder, decoder, layers, heads, width: heads * dim, vocab, wide, tok,
+        let audio_width = decoder.size("audio_features", 2).or_else(|| encoder.size("audio_features", 2)).unwrap_or(1024);
+        let metrics = std::env::var("KALINO_VOICE_METRICS").as_deref() == Ok("1");
+        Ok(Qwen3Asr { audio_width, metrics, conv, encoder, decoder, layers, heads, width: heads * dim, vocab, wide, tok,
                       tokens: Tokens::of(&m), mel: Mel::new(BINS), prompts: Mutex::new(Vec::new()) })
     }
 
     fn nothing(&self) -> Result<Tensor<f32>, String> {
-        Tensor::from_array((vec![1usize, 1, AUDIO], vec![0f32; AUDIO])).map_err(|e| e.to_string())
+        Tensor::from_array((vec![1usize, 1, self.audio_width], vec![0f32; self.audio_width])).map_err(|e| e.to_string())
     }
 
     pub fn ids(&self, text: &str) -> Vec<u32> {
@@ -416,7 +463,9 @@ impl Spoken {
 
     fn decoding(&self, st: &mut State, x: &[f32], last: bool, stop: &Arc<RunOptions>) -> Result<String, String> {
         let m = &*self.model;
-        let audio = self.audio(st, x, stop)?;
+        let began = Instant::now();
+        let (audio, encoded) = self.audio(st, x, stop)?;
+        let decoded = Instant::now();
         let tokens = audio.shape()[1] as usize;
         let most = 16 + (12.0 * x.len() as f64 / SR as f64) as usize;
         let ids: Vec<u32> = std::iter::repeat_n(m.tokens.audio_pad, tokens).chain(self.answer.iter().copied())
@@ -468,11 +517,17 @@ impl Spoken {
         }
         let text = if cut.is_empty() { m.text(&out) } else { unrecited(&(m.text(&out) + &tail), &self.words) };
         st.draft = out;
+        if m.metrics {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            let end = Instant::now();
+            eprintln!("ASR last={last} conv_ms={:.2} enc_ms={:.2} dec_ms={:.2} total_ms={:.2}",
+                      ms(encoded - began), ms(decoded - encoded), ms(end - decoded), ms(end - began));
+        }
         Ok(text)
     }
 
-    /// The encoder's output for audio x, (1, tokens, 1024).
-    fn audio(&self, st: &mut State, x: &[f32], stop: &Arc<RunOptions>) -> Result<Tensor<f32>, String> {
+    /// Encoded audio and the instant the frontend (including mel extraction) finished.
+    fn audio(&self, st: &mut State, x: &[f32], stop: &Arc<RunOptions>) -> Result<(Tensor<f32>, Instant), String> {
         let m = &*self.model;
         for c in st.raw.len()..final_blocks(x.len()) {
             st.raw.push(m.mel.frames(x, c * BLOCK, (c + 1) * BLOCK));
@@ -515,9 +570,10 @@ impl Spoken {
         let mask = Tensor::from_array((vec![1usize, n], vec![true; n])).map_err(|e| e.to_string())?;
         let inputs: Inputs = vec![("input_features".into(), tokens.into()),
                                   ("feature_attention_mask".into(), mask.into())];
+        let encoded = Instant::now();
         m.encoder.run(inputs, Some(stop), |out| {
             let (shape, data) = floats(out, "audio_features")?;
-            Tensor::from_array((shape, data.to_vec())).map_err(|e| e.to_string())
+            Tensor::from_array((shape, data.to_vec())).map(|t| (t, encoded)).map_err(|e| e.to_string())
         })
     }
 

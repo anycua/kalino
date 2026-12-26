@@ -44,6 +44,8 @@ const LAST: Duration = Duration::from_secs(1);      // how long a client may tak
 
 /// An utterance as a recognizer hears it.
 pub trait Take: Send + Sync {
+    /// Whether a short pause warrants a speculative final decode.
+    fn on_lull(&self) -> bool { true }
     /// Add 16 kHz mono 16-bit little-endian audio.
     fn add(&self, pcm: &[u8]);
     /// Whether a partial decode would see enough new audio.
@@ -296,7 +298,9 @@ fn microphone(ws: &mut Socket, ears: &Ears, start: &Value) -> Result<(), String>
                     u.add(piece.voice);
                 }
                 if let (Some(u), Some(lull)) = (&mut utt, step.lull) {
-                    u.lull(lull);
+                    if u.take.on_lull() {
+                        u.lull(lull);
+                    }
                 }
                 (step.over, false)
             }

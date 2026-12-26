@@ -34,6 +34,8 @@ pub struct Options {
     pub gap: f64,
     // how it is heard
     pub qvoice: String,
+    pub local_asr: kalino_voice::hear::LocalAsr,
+    pub stt: crate::stt::Config,
     pub fast: Option<bool>,
     pub reasoning: Option<String>,
     pub context: String,
@@ -121,7 +123,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             text: String::new(), voice: Vec::new(), then: Vec::new(), gap: 1.5,
-            qvoice: String::new(), fast: None, reasoning: None,
+            qvoice: String::new(), local_asr: Default::default(), stt: Default::default(), fast: None, reasoning: None,
             context: String::new(), hotwords: Vec::new(), open_mic: false,
             mic: String::new(), mic_clips: Vec::new(), turns: "local".into(), jev: "http://127.0.0.1:18773".into(),
             // the developer's own, in the checkout kalino live is run from

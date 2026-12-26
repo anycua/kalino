@@ -174,7 +174,11 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
             return Ok(2);
         }
     };
-    behind(asked, &key, &out, agent, engine)
+    let mut asked = asked.clone();
+    if asked.session.speech_source(!asked.no_mic) == crate::session::SpeechSource::Embedded {
+        asked.session.stt = crate::providers::stt(&providers_file(), &asked.session.stt)?;
+    }
+    behind(&asked, &key, &out, agent, engine)
 }
 
 /// What the agent is started with besides this process's environment: in a typed session, that it is one, so it asks
@@ -191,7 +195,7 @@ fn behind(asked: &Asked, key: &str, out: &Path, agent: Arc<own::Agent>, engine: 
     let starting = agent.clone();
     let up = Behind::start("start-behind", move || starting.start());
     let ears = (asked.session.speech_source(!asked.no_mic) == crate::session::SpeechSource::Embedded)
-        .then(|| Loading::start(asked.threads.max(1) as usize));
+        .then(|| Loading::start(asked.threads.max(1) as usize, asked.session.local_asr.clone(), asked.session.stt.clone()));
     let code = with_agent(asked, key, out, &agent, &up, ears.as_ref(), engine);
     agent.stop();
     up.finished(Duration::from_secs(30));        // one that came up after it was stopped: stopped now
@@ -213,10 +217,10 @@ struct Loading {
 
 impl Loading {
     /// Begun at once: what the cache has is loaded meanwhile; what it lacks is fetched once they are wanted.
-    fn start(threads: usize) -> Loading {
+    fn start(threads: usize, local: kalino_voice::hear::LocalAsr, stt: crate::stt::Config) -> Loading {
         let (coming, wanted) = (Arc::new(hearing::Coming::default()), Arc::new(hearing::Wanted::default()));
         let (told, asked) = (coming.clone(), wanted.clone());
-        Loading { behind: Behind::start("ears-behind", move || hearing::load(threads, &told, &asked)), coming, wanted }
+        Loading { behind: Behind::start("ears-behind", move || hearing::load_with(threads, &told, &asked, &local, &stt)), coming, wanted }
     }
 
     /// Not wanted: nothing more of their models is fetched, what was loaded goes now, and the thread ends once the
@@ -296,7 +300,9 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
                            else { tr("Getting the voice models (once)", &[]) };
             match loading.behind.wait(&label, &|| hearing::far(coming.now()), &|| coming.news()) {
                 Ok(ears) => {
-                    done(&tr("Speech recognition is ready, on this computer", &[]), Some(loading.behind.seconds()));
+                    let notice = if session.stt.url.is_empty() { tr("Speech recognition is ready, on this computer", &[]) }
+                                 else { session.stt.notice() };
+                    done(&notice, Some(loading.behind.seconds()));
                     Some(ears)
                 }
                 Err(why) => {                       // the session goes on typed, as with no microphone found

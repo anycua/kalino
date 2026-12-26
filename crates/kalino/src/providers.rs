@@ -119,7 +119,30 @@ pub const ELSEWHERE: [(&str, &str); 2] = [("claude", "ANTHROPIC_BASE_URL"), ("op
 /// The settings file's section where the user defines APIs of their own.
 pub const DEFINED: &str = "providers";
 /// Names in the settings file that are no provider's.
-pub const RESERVED: [&str; 2] = ["use", DEFINED];
+pub const RESERVED: [&str; 3] = ["use", DEFINED, "stt"];
+
+/// A CLI URL selects a separate endpoint. Never forward a stored endpoint's key to a new host.
+pub fn stt(store: &Path, cli: &crate::stt::Config) -> Result<crate::stt::Config, SettingsError> {
+    let mut config = cli.clone();
+    let settings = settings(store)?;
+    if let Some(section) = settings.get("stt") {
+        let section = section.as_object().ok_or_else(|| SettingsError("stt must be a JSON object".into()))?;
+        let url = section.get("url").or_else(|| section.get("base_url")).and_then(Value::as_str).unwrap_or("");
+        if config.url.is_empty() && section.get("enabled") != Some(&Value::Bool(false)) {
+            config.url = url.to_owned();
+        }
+        if !config.url.is_empty() && config.url == url {
+            if config.model.is_empty() { config.model = value(section, "model"); }
+            if config.key_env.is_empty() {
+                config.key_env = section.get("key_env").or_else(|| section.get("env_key"))
+                    .and_then(Value::as_str).unwrap_or("").to_owned();
+            }
+            config.language = section.get("language").and_then(Value::as_str).map(str::to_owned);
+        }
+    }
+    if !config.url.is_empty() { config.endpoint().map_err(SettingsError)?; }
+    Ok(config)
+}
 
 /// Where each built-in paid API is.
 pub fn official(kind: &str) -> Option<&'static str> {

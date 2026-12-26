@@ -93,6 +93,7 @@ pub fn build_parser_for(data: &Path) -> Parser {
     so.arg(&["--key-file"]).help("the --server's API key: this JSON's key field");
     so.arg(&["--no-mic"]).store_true().help("no microphone: only what is typed here");
     so.arg(&["--qvoice"]).help("use a QVoice gateway instead of loading local speech recognition");
+    speech_switches(so);
     so.arg(&["--fast"]).store_true().help("request ChatGPT priority service for this run");
     so.arg(&["--no-fast"]).store_true().help("use standard ChatGPT service for this run");
     so.arg(&["--think"]).choices(&["on", "off", "auto"]).help("as kalino live --think");
@@ -137,14 +138,41 @@ pub fn build_parser_for(data: &Path) -> Parser {
     let lp = ap.command("live", "do one thing on a real screen with a real model: every switch there is");
     live_switches(lp, &kinds, data);
 
-    let hp = ap.command("hear", "serve speech recognition (Qwen3-ASR-0.6B) on this CPU, for kalino live --qvoice");
+    let hp = ap.command("hear", "serve Qwen3-ASR for kalino live --qvoice");
+    hp.arg(&["--device"]).choices(DEVICES).help("frontend and encoder device (default cpu)");
+    hp.arg(&["--decoder-device"]).choices(DEVICES).help("decoder device (default cpu)");
+    hp.arg(&["--gpu-id"]).help("GPU index (default 0)");
+    hp.arg(&["--model-dir"]).help("local Qwen3-ASR ONNX directory");
+    hp.arg(&["--metrics"]).store_true().help("print ASR stage timings");
     hp.arg(&["--host"]).help("127.0.0.1 if left out");
     hp.arg(&["--port"]).help("8895 if left out");
     hp.arg(&["--threads"]).help("CPU threads for recognition (4 if left out)");
     ap
 }
 
+const DEVICES: &[&str] = &["cpu", "directml", "cuda"];
+
+fn speech_switches(p: &mut Parser) {
+    p.arg(&["--voice-device"]).choices(DEVICES).help("frontend and encoder device (default cpu)");
+    p.arg(&["--voice-decoder-device"]).choices(DEVICES).help("decoder device (default cpu)");
+    p.arg(&["--voice-model-dir"]).metavar("PATH").help("local Qwen3-ASR ONNX directory");
+    p.arg(&["--stt-url"]).metavar("URL").help("send completed utterances to this OpenAI-compatible transcription service");
+    p.arg(&["--stt-model"]).metavar("MODEL").help("transcription model (default whisper-1)");
+    p.arg(&["--stt-key-env"]).metavar("ENV").help("environment variable holding the transcription API key");
+}
+
+fn local_asr(ns: &Namespace) -> kalino_voice::hear::LocalAsr {
+    kalino_voice::hear::LocalAsr::parse(&text(ns, "voice_device", "cpu"), &text(ns, "voice_decoder_device", "cpu"),
+        "0", &text(ns, "voice_model_dir", ""), false).expect("device choices validated by parser")
+}
+
+fn stt(ns: &Namespace) -> crate::stt::Config {
+    crate::stt::Config { url: text(ns, "stt_url", ""), model: text(ns, "stt_model", ""),
+                         key_env: text(ns, "stt_key_env", ""), language: None }
+}
+
 fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
+    speech_switches(lp);
     lp.arg(&["text"]).nargs(Nargs::Maybe).help("what to do (typed); leave out with --voice");
     lp.arg(&["--voice"]).append()
         .help("say it instead: a recording (runs/live/voice/<voice>/<line>.wav) fed to the recognizer in real time; \
@@ -371,6 +399,7 @@ pub fn options(ns: &Namespace) -> Options {
     let d = Options::default();
     Options {
         text: text(ns, "text", &d.text), voice: list(ns, "voice", &d.voice), then: list(ns, "then", &d.then),
+        local_asr: local_asr(ns), stt: stt(ns),
         fast: fast(ns), reasoning: reasoning(ns, &d.effort),
         gap: real(ns, "gap", d.gap), qvoice: text(ns, "qvoice", &d.qvoice), context: text(ns, "context", &d.context),
         hotwords: list(ns, "hotwords", &d.hotwords), open_mic: ns.get("open_mic").is_some_and(Value::flag),
@@ -424,6 +453,7 @@ pub fn asked(ns: &Namespace) -> Asked {
         text: list(ns, "text", &[]).join(" "), think: text(ns, "think", &s.think), early: text(ns, "early", &s.early),
         ahead: number(ns, "ahead", s.ahead), hold: real(ns, "hold", s.hold), hold_by_ear: !given(ns, "hold"),
         fast: fast(ns), reasoning: reasoning(ns, &s.effort), qvoice: text(ns, "qvoice", ""),
+        local_asr: local_asr(ns), stt: stt(ns),
         effort: text(ns, "effort", &s.effort),
         dangerously_skip_approvals: list(ns, "dangerously_skip_approvals", &s.dangerously_skip_approvals),
         check_done: number(ns, "check_done", s.check_done), think_cap: number(ns, "think_cap", s.think_cap),
@@ -606,7 +636,10 @@ pub fn run(cmd: &str, ns: Namespace) -> i32 {
                 Ok(0)
             }
         }),
-        _ => Ok(crate::hearing::hear(&text(&ns, "host", ""), &text(&ns, "port", ""), &text(&ns, "threads", ""))),   // hear
+        _ => kalino_voice::hear::LocalAsr::parse(&text(&ns, "device", "cpu"), &text(&ns, "decoder_device", "cpu"),
+                &text(&ns, "gpu_id", "0"), &text(&ns, "model_dir", ""), ns.get("metrics").is_some_and(Value::flag))
+            .map_err(SettingsError).map(|local| crate::hearing::hear_with(&text(&ns, "host", ""),
+                &text(&ns, "port", ""), &text(&ns, "threads", ""), &local)),
     };
     done.unwrap_or_else(|e| {
         say(&e.0);
