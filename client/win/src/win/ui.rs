@@ -1285,7 +1285,7 @@ fn set_mouse_guard(mode: MouseGuard) {
     caption(&lang::tr("Mouse guard: {mode}", &[("mode", &label)]));
 }
 
-fn spawn_asr_switcher(backend: AsrBackend) -> bool {
+fn spawn_asr_switcher(backend: AsrBackend, allow_download: bool) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -1309,12 +1309,15 @@ fn spawn_asr_switcher(backend: AsrBackend) -> bool {
             "-File",
         ])
         .arg(&script)
-        .args(["-Mode", backend.cli_mode()])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        .args(["-Mode", backend.cli_mode()]);
+        if allow_download {
+            cmd.arg("-AllowDownload");
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
         match cmd.spawn() {
             Ok(_) => {
                 crate::place::log(&format!(
-                    "spawned {} via {shell} (-Mode {})",
+                    "spawned {} via {shell} (-Mode {}, allow_download={allow_download})",
                     script.display(),
                     backend.cli_mode()
                 ));
@@ -1328,15 +1331,21 @@ fn spawn_asr_switcher(backend: AsrBackend) -> bool {
     false
 }
 
-fn switch_asr_with_notice(backend: AsrBackend) {
+fn switch_asr_with_notice(backend: AsrBackend, allow_download: bool) {
     let zh = lang::code() == "zh";
-    let status = match (backend, zh) {
-        (AsrBackend::Qwen3Torch, true) => "正在启动 Qwen3 GPU 服务…".to_string(),
-        (AsrBackend::Qwen3Torch, false) => "Starting Qwen3 GPU service…".to_string(),
-        (_, true) => format!("正在切换语音后端：{}…", backend.label()),
-        (_, false) => format!("Switching speech backend: {}…", backend.label()),
+    let status = match (backend, allow_download, zh) {
+        (AsrBackend::XAsrStream, true, true) => "正在下载并校验 X-ASR 流式模型…".to_string(),
+        (AsrBackend::XAsrStream, true, false) => "Downloading & verifying X-ASR Streaming model…".to_string(),
+        (AsrBackend::XAsrOffline, true, true) => "正在下载并校验 X-ASR 离线模型…".to_string(),
+        (AsrBackend::XAsrOffline, true, false) => "Downloading & verifying X-ASR Offline model…".to_string(),
+        (AsrBackend::Qwen3Torch, true, true) => "正在按需下载 Qwen3-ASR-0.6B GPU 模型…".to_string(),
+        (AsrBackend::Qwen3Torch, true, false) => "Downloading Qwen3-ASR-0.6B GPU model…".to_string(),
+        (AsrBackend::Qwen3Torch, false, true) => "正在启动 Qwen3 GPU 服务…".to_string(),
+        (AsrBackend::Qwen3Torch, false, false) => "Starting Qwen3 GPU service…".to_string(),
+        (_, _, true) => format!("正在切换语音后端：{}…", backend.label()),
+        (_, _, false) => format!("Switching speech backend: {}…", backend.label()),
     };
-    if spawn_asr_switcher(backend) {
+    if spawn_asr_switcher(backend, allow_download) {
         caption(&status);
     } else {
         let fallback = if zh {
@@ -1480,6 +1489,44 @@ fn trigger_update_or_check() {
     }
 }
 
+fn confirm_asr_download(backend: AsrBackend) -> bool {
+    let zh = lang::code() == "zh";
+    let (heading, note, ok) = match (backend, zh) {
+        (AsrBackend::XAsrStream, true) => (
+            "下载 X-ASR 流式模型",
+            "本机尚未安装 X-ASR 流式 INT8 模型（约 125 MB，0 显存实时转写）。\n确认后将从 GitHub Release 下载、校验 SHA-256 并自动启用。",
+            "下载并启用",
+        ),
+        (AsrBackend::XAsrStream, false) => (
+            "Download X-ASR Streaming model",
+            "X-ASR Streaming INT8 (~125 MB, 0 VRAM) is not installed locally.\nConfirm to download from GitHub Releases with SHA-256 verification.",
+            "Download",
+        ),
+        (AsrBackend::XAsrOffline, true) => (
+            "按需下载 X-ASR 离线模型",
+            "X-ASR 离线 INT8（约 130 MB，0 显存双向高精度）未包含在安装包中。\n确认后将从 GitHub Release 单独下载、校验 SHA-256 并自动切换。",
+            "下载并切换",
+        ),
+        (AsrBackend::XAsrOffline, false) => (
+            "Download X-ASR Offline model",
+            "X-ASR Offline INT8 (~130 MB, 0 VRAM bidirectional) is an optional download.\nConfirm to download from GitHub Releases with SHA-256 verification.",
+            "Download",
+        ),
+        (AsrBackend::Qwen3Torch, true) => (
+            "按需下载 Qwen3-ASR-0.6B GPU 模型",
+            "Qwen3-ASR-0.6B INT8（约 987 MB，本机 GPU 推理）未包含在安装包中。\n确认后将开始下载并校验 SHA-256（支持断点续传与国内镜像），完成后自动切换。",
+            "下载并切换",
+        ),
+        (AsrBackend::Qwen3Torch, false) => (
+            "Download Qwen3-ASR-0.6B GPU model",
+            "Qwen3-ASR-0.6B INT8 (~987 MB, local GPU) is an optional download.\nConfirm to download with SHA-256 verification and resume support.",
+            "Download",
+        ),
+        (AsrBackend::CustomApi, _) => return true,
+    };
+    super::ask::confirm(heading, note, ok)
+}
+
 fn set_asr_backend(backend: AsrBackend) {
     let (current, has_custom_url) = {
         let st = ui().settings.lock().unwrap();
@@ -1489,11 +1536,21 @@ fn set_asr_backend(backend: AsrBackend) {
         configure_custom_stt(true);
         return;
     }
-    if current == backend {
+    let install_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let ready = crate::settings::asr_model_ready(backend, install_dir.as_deref(), &crate::settings::hf_hub_dir());
+    if current == backend && ready {
         return;
     }
+    let allow_download = if ready {
+        false
+    } else {
+        if !confirm_asr_download(backend) {
+            return;
+        }
+        true
+    };
     set(|s| s.asr_backend = backend);
-    switch_asr_with_notice(backend);
+    switch_asr_with_notice(backend, allow_download);
 }
 
 fn configure_custom_stt(activate_on_save: bool) {
@@ -1576,7 +1633,7 @@ fn configure_custom_stt(activate_on_save: bool) {
         }
     });
     if should_activate {
-        switch_asr_with_notice(AsrBackend::CustomApi);
+        switch_asr_with_notice(AsrBackend::CustomApi, false);
     } else {
         caption(if zh {
             "已保存自定义语音 API 配置"

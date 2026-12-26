@@ -85,6 +85,72 @@ impl AsrBackend {
     }
 }
 
+/// Resolves the Hugging Face hub cache directory (`HF_HUB_CACHE` / `HUGGINGFACE_HUB_CACHE` / `HF_HOME` / `~/.cache/huggingface/hub`).
+pub fn hf_hub_dir() -> std::path::PathBuf {
+    let env_path = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if let Some(p) = env_path("HF_HUB_CACHE").or_else(|| env_path("HUGGINGFACE_HUB_CACHE")) {
+        return p;
+    }
+    if let Some(hf) = env_path("HF_HOME") {
+        return hf.join("hub");
+    }
+    let cache = env_path("XDG_CACHE_HOME").unwrap_or_else(|| {
+        env_path("HOME")
+            .or_else(|| env_path("USERPROFILE"))
+            .unwrap_or_default()
+            .join(".cache")
+    });
+    cache.join("huggingface").join("hub")
+}
+
+/// Checks whether the local model files required for `backend` are already installed on disk.
+/// Never initiates any network download.
+pub fn asr_model_ready(backend: AsrBackend, install_dir: Option<&Path>, hf_hub: &Path) -> bool {
+    asr_model_ready_in(backend, install_dir, hf_hub, true)
+}
+
+pub fn asr_model_ready_in(
+    backend: AsrBackend,
+    install_dir: Option<&Path>,
+    hf_hub: &Path,
+    check_dev_fallback: bool,
+) -> bool {
+    let has_zipformer = |sub: &str| {
+        let in_install = install_dir
+            .map(|d| d.join("models").join(sub).join("tokens.txt").is_file())
+            .unwrap_or(false);
+        let in_dev = check_dev_fallback
+            && Path::new(r"D:\APP\Kalino-Dev\models").join(sub).join("tokens.txt").is_file();
+        in_install || in_dev
+    };
+    let has_qwen3_torch = || {
+        let py_ok = install_dir
+            .map(|d| d.join("qwen3-torch-venv").join("Scripts").join("python.exe").is_file())
+            .unwrap_or(false)
+            || (check_dev_fallback && Path::new(r"D:\APP\Kalino-Dev\qwen3-torch-venv\Scripts\python.exe").is_file());
+        let srv_ok = install_dir
+            .map(|d| d.join("qwen3_torch_stt_server.py").is_file())
+            .unwrap_or(false)
+            || (check_dev_fallback && Path::new(r"D:\APP\Kalino-Dev\qwen3_torch_stt_server.py").is_file());
+        py_ok && srv_ok
+    };
+    let has_qwen3_onnx = || {
+        let snap = hf_hub
+            .join("models--csukuangfj2--sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25")
+            .join("snapshots")
+            .join("68818b2313fe77bd06f6a7c5068ff3ef59d02b8a");
+        ["conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx"]
+            .iter()
+            .all(|f| snap.join(f).is_file())
+    };
+    match backend {
+        AsrBackend::XAsrStream => has_zipformer("zipformer-480ms"),
+        AsrBackend::XAsrOffline => has_zipformer("zipformer-offline"),
+        AsrBackend::Qwen3Torch => has_qwen3_torch() || has_qwen3_onnx(),
+        AsrBackend::CustomApi => true,
+    }
+}
+
 /// Masks an API key for UI display so secrets are never shown in plain text.
 pub fn mask_api_key(key: &str) -> String {
     let trimmed = key.trim();
@@ -271,5 +337,52 @@ impl Settings {
             let _ = std::fs::create_dir_all(folder);
         }
         let _ = std::fs::write(file, serde_json::to_vec_pretty(&self.json()).unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asr_model_ready_checks_each_local_backend_independently() {
+        let tmp = std::env::temp_dir().join(format!("skyvox-asr-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let install = tmp.join("app");
+        let hf = tmp.join("hf");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&hf).unwrap();
+
+        assert!(!asr_model_ready_in(AsrBackend::XAsrStream, Some(&install), &hf, false));
+        assert!(!asr_model_ready_in(AsrBackend::XAsrOffline, Some(&install), &hf, false));
+        assert!(!asr_model_ready_in(AsrBackend::Qwen3Torch, Some(&install), &hf, false));
+        assert!(asr_model_ready_in(AsrBackend::CustomApi, Some(&install), &hf, false));
+
+        // Bundled X-ASR Streaming present -> only XAsrStream ready
+        let stream_dir = install.join("models").join("zipformer-480ms");
+        std::fs::create_dir_all(&stream_dir).unwrap();
+        std::fs::write(stream_dir.join("tokens.txt"), b"a 0\n").unwrap();
+        assert!(asr_model_ready_in(AsrBackend::XAsrStream, Some(&install), &hf, false));
+        assert!(!asr_model_ready_in(AsrBackend::XAsrOffline, Some(&install), &hf, false));
+        assert!(!asr_model_ready_in(AsrBackend::Qwen3Torch, Some(&install), &hf, false));
+
+        // Optional X-ASR Offline downloaded -> XAsrOffline ready
+        let offline_dir = install.join("models").join("zipformer-offline");
+        std::fs::create_dir_all(&offline_dir).unwrap();
+        std::fs::write(offline_dir.join("tokens.txt"), b"a 0\n").unwrap();
+        assert!(asr_model_ready_in(AsrBackend::XAsrOffline, Some(&install), &hf, false));
+
+        // Optional Qwen3 ONNX cached in HF hub -> Qwen3Torch (GPU) ready
+        let snap = hf
+            .join("models--csukuangfj2--sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25")
+            .join("snapshots")
+            .join("68818b2313fe77bd06f6a7c5068ff3ef59d02b8a");
+        std::fs::create_dir_all(&snap).unwrap();
+        for f in ["conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx"] {
+            std::fs::write(snap.join(f), b"ok").unwrap();
+        }
+        assert!(asr_model_ready_in(AsrBackend::Qwen3Torch, Some(&install), &hf, false));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

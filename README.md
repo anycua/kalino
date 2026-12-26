@@ -106,7 +106,7 @@ Talking to a voice agent while watching a video on speakers usually causes two f
 
 ## Speech Engines
 
-Switch between **4 speech recognition tiers** directly inside **Control Center → More settings** without editing config files by hand:
+Switch between **4 speech recognition tiers** directly inside **Control Center → More settings** without editing config files by hand. Only **`X-ASR Streaming INT8`** is bundled in the installer; optional local models (**`X-ASR Offline INT8`** and **`Qwen3-ASR-0.6B GPU`**) are **never downloaded silently in the background** — SkyVox prompts for your confirmation when you click to use them and downloads them on demand with SHA-256 verification:
 
 | Backend | Compute &amp; Footprint | Speed (Same-Machine Measured) | Best For |
 | --- | --- | --- | --- |

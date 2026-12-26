@@ -303,6 +303,122 @@ pub fn ask(q: &Question) -> Option<String> {
     }
 }
 
+/// Obsidian particle-bordered native confirmation dialog (`OK` returns `true`, `Cancel` / Esc returns `false`).
+pub fn confirm(heading: &str, note: &str, ok_label: &str) -> bool {
+    let k = |v: f64| (v * scale()).round() as i32;
+    let (width, pad) = (k(460.0), k(16.0));
+    let note_h = if note.is_empty() { 0 } else { k(64.0) };
+    let height = k(140.0) + note_h;
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc_),
+            hInstance: instance,
+            lpszClassName: w!("SkyVoxAsk"),
+            hIcon: super::ui::app_icon_big().unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+            w!("SkyVoxAsk"),
+            &HSTRING::from("SkyVox"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            (sw - width) / 2,
+            (sh - height) / 2,
+            width,
+            height,
+            None,
+            None,
+            Some(instance),
+            None,
+        ) else {
+            return false;
+        };
+        dark_frame(hwnd);
+        let f = font(k(14.0));
+        let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, r: (i32, i32, i32, i32), id: i32| {
+            let c = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                &HSTRING::from(text),
+                WS_CHILD | WS_VISIBLE | style,
+                r.0,
+                r.1,
+                r.2,
+                r.3,
+                Some(hwnd),
+                Some(HMENU(id as isize as *mut _)),
+                Some(instance),
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+            c
+        };
+        let inner = width - pad * 2 - k(6.0);
+        child(
+            w!("STATIC"),
+            &format!("// {}", crate::island::ascii::rebrand(heading)),
+            WINDOW_STYLE(SS_NOPREFIX),
+            (pad, pad, inner, k(22.0)),
+            0,
+        );
+        if !note.is_empty() {
+            child(
+                w!("STATIC"),
+                note,
+                WINDOW_STYLE(SS_NOPREFIX),
+                (pad, pad + k(28.0), inner, note_h),
+                0,
+            );
+        }
+        let by = pad + k(38.0) + note_h;
+        let (cancel_w, ok_w, bh) = (k(92.0), k(156.0), k(32.0));
+        let btn = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
+        child(
+            w!("BUTTON"),
+            &lang::tr("Cancel", &[]),
+            btn,
+            (width - pad - cancel_w - k(6.0), by, cancel_w, bh),
+            IDCANCEL_,
+        );
+        let ok_btn = child(
+            w!("BUTTON"),
+            ok_label,
+            btn,
+            (width - pad - cancel_w - ok_w - k(14.0), by, ok_w, bh),
+            IDOK_,
+        );
+        ANSWER.with(|a| *a.borrow_mut() = None);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(ok_btn));
+        let mut msg = MSG::default();
+        while ANSWER.with(|a| a.borrow().is_none()) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_KEYDOWN {
+                if msg.wParam.0 == 13 {
+                    SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(IDOK_ as usize)), None);
+                    continue;
+                }
+                if msg.wParam.0 == 27 {
+                    SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(IDCANCEL_ as usize)), None);
+                    continue;
+                }
+            }
+            if IsDialogMessageW(hwnd, &msg).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = DeleteObject(f.into());
+        ANSWER.with(|a| a.borrow_mut().take()).flatten().is_some()
+    }
+}
+
 /// Result of the native press-to-record global hotkey dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureOutcome {
