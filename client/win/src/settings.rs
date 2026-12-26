@@ -16,10 +16,11 @@ pub struct Settings {
     pub trigger: Vec<u16>,
     /// Heard all the time or not, as the user chose; None until they have.
     pub always: Option<bool>,
-    pub panel: bool,
+    /// Whether the right-side conversation panel shows; None defaults to false (pure island mode).
+    pub panel: Option<bool>,
     /// Where the user put the panel and how big they made it; None until they have.
     pub place: Option<Place>,
-    /// Global Win32 `RegisterHotKey` shortcuts (listen, stop, panel).
+    /// Global Win32 `RegisterHotKey` shortcuts (listen, stop, panel, quick).
     pub hotkeys: HotkeyConfig,
     /// Mouse guard sensitivity policy: `"relaxed"` (default), `"click_only"`, or `"strict"`.
     pub mouse_guard: MouseGuard,
@@ -44,6 +45,7 @@ impl Settings {
             listen: HotkeyConfig::normalized_or_default(HotkeyAction::Listen, hk["listen"].as_str()),
             stop: HotkeyConfig::normalized_or_default(HotkeyAction::Stop, hk["stop"].as_str()),
             panel: HotkeyConfig::normalized_or_default(HotkeyAction::Panel, hk["panel"].as_str()),
+            quick: HotkeyConfig::normalized_or_default(HotkeyAction::Quick, hk["quick"].as_str()),
         };
         let mouse_guard = v["mouse_guard"]
             .as_str()
@@ -52,7 +54,7 @@ impl Settings {
         Settings {
             trigger: if trigger.is_empty() { vec![RIGHT_CTRL] } else { trigger },
             always: v["always_listen"].as_bool(),
-            panel: v["panel"].as_bool().unwrap_or(true),
+            panel: v["panel"].as_bool(),
             place: Place::try_from(place).ok(),
             hotkeys,
             mouse_guard,
@@ -67,7 +69,9 @@ impl Settings {
     pub fn json(&self) -> Value {
         let mut out = Json::new();
         out.insert("trigger".into(), json!(self.trigger));
-        out.insert("panel".into(), json!(self.panel));
+        if let Some(panel) = self.panel {
+            out.insert("panel".into(), json!(panel));
+        }
         if let Some(always) = self.always {
             out.insert("always_listen".into(), json!(always));
         }
@@ -86,6 +90,7 @@ impl Settings {
                 "listen": self.hotkeys.listen,
                 "stop": self.hotkeys.stop,
                 "panel": self.hotkeys.panel,
+                "quick": self.hotkeys.quick,
             }),
         );
         out.insert("mouse_guard".into(), json!(self.mouse_guard.as_str()));
@@ -95,6 +100,11 @@ impl Settings {
     /// Heard all the time, unless the user has turned it off: an agent just started is one to speak to.
     pub fn hears_always(&self) -> bool {
         self.always.unwrap_or(true)
+    }
+
+    /// Whether the right-side conversation panel is enabled (defaults to false for pure Dynamic Island mode).
+    pub fn shows_panel(&self) -> bool {
+        self.panel.unwrap_or(false)
     }
 
     /// Whether the top Dynamic Island capsule is enabled (defaults to true until hidden by the user).

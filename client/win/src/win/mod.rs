@@ -16,6 +16,7 @@ mod paint;
 mod ask;
 mod island;
 mod panel;
+mod quick;
 pub mod takeover;
 mod ui;
 
@@ -151,6 +152,7 @@ impl Desktop for WinDesktop {
     /// point, NO_POINT too.
     fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>) -> Option<Value> {
         panel::stand_aside();                    // what is under the conversation panel, where the click goes
+        let _island_aside = island::stand_aside();
         let (w, h) = screen::logical();
         let whole = if crate::controls::covers(x as f64, y as f64, reach as f64, w, h) {
             match self.focused() {
@@ -165,6 +167,7 @@ impl Desktop for WinDesktop {
 
     fn element_at(&self, x: i32, y: i32) -> Option<Value> {
         panel::stand_aside();
+        let _island_aside = island::stand_aside();
         self.controls.as_ref().map(|c| c.at(x, y))
     }
 
@@ -199,6 +202,7 @@ impl Desktop for WinDesktop {
         let gen = self.takeover.generation();
         self.takeover.check_input(gen)?;
         panel::stand_aside();                    // the agent's clicks go through the conversation panel
+        let _island_aside = island::stand_aside(); // and never accidentally hit the Dynamic Island or approval card
         let at = a.point();
         let here = || at.unwrap_or_else(Input::pointer);
         let hold = keys::combo(&a.string("hold").unwrap_or_default()).0;

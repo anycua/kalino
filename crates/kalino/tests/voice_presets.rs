@@ -5,15 +5,16 @@ use std::{fs, path::Path};
 fn presets_and_overrides() {
     let store = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../target/presets-{}.json", std::process::id()));
-    for name in ["groq", "openai", "siliconflow"] {
+    for (name, base, model) in [
+        ("groq", "https://api.groq.com/openai", "whisper-large-v3-turbo"),
+        ("openai", "https://api.openai.com", "gpt-transcribe"),
+        ("siliconflow", "https://api.siliconflow.cn", "FunAudioLLM/SenseVoiceSmall"),
+    ] {
         fs::write(&store, json!({"stt":{"preset":name}}).to_string()).unwrap();
         let mut o = Options::default();
         providers::speech(&store, &mut o).unwrap();
-        assert!(o
-            .stt
-            .endpoint()
-            .unwrap()
-            .ends_with("/v1/audio/transcriptions"));
+        assert_eq!(o.stt.endpoint().unwrap(), format!("{base}/v1/audio/transcriptions"));
+        assert_eq!(o.stt.model, model);
         assert!(!o.stt.key_env.is_empty() && !o.stt.model.is_empty());
     }
     let mut large = Options {

@@ -1445,7 +1445,9 @@ impl Shared {
                 (s.act, s.kind, s.label, s.status) = (self.now() - t, a.kind.clone(), a.label.clone(), status.clone());
             }
         }
-        let why = if reason.is_empty() { String::new() } else { format!(" ({reason})") };
+        let why = if reason.is_empty() || kalino_base::protocol::LOCAL_TOOLS.contains(&a.kind.as_str()) {
+            String::new()
+        } else { format!(" ({reason})") };
         self.log(Who::EXECUTOR, &format!("{} {status}{why}", a.action_id), status == "done", &[]);
         let returning = lock(&self.core).returning.clone();
         if (status == "done" || status == "failed") && a.kind != "wait" && a.action_id != returning {
@@ -1572,7 +1574,7 @@ impl Shared {
                 let held = self.admitted(a,false);
                 if !held.is_empty() {return ("rejected".into(),held,None);}
             }
-            let args=Value::Object(a.args.clone());
+            let args=Value::Object(step.args);
             let result=if a.kind.starts_with("cua_") {kalino_desktop::cua::execute(&a.kind,&args)}
                 else {kalino_desktop::local_tools::execute(&a.kind,&args)};
             return match result {
@@ -2953,8 +2955,12 @@ impl Live {
                         r.early += 1;
                     }
                 }
-                self.s.log(Who::CORE, &format!("dispatch {} {} {}", a.action_id, a.kind, kalino_base::py::repr_str(&a.label)),
-                           a.kind == "wait", &[("args", Value::Object(a.args.clone()))]);
+                if kalino_base::protocol::LOCAL_TOOLS.contains(&a.kind.as_str()) {
+                    self.s.log(Who::CORE, &format!("dispatch {} {}", a.action_id, a.kind), false, &[]);
+                } else {
+                    self.s.log(Who::CORE, &format!("dispatch {} {} {}", a.action_id, a.kind, kalino_base::py::repr_str(&a.label)),
+                               a.kind == "wait", &[("args", Value::Object(a.args.clone()))]);
+                }
                 let said = lx::caption(&a.kind, &a.target, &a.args, "");
                 if !returning {
                     self.s.chat("assistant", &said, "", if a.label == said { "" } else { &a.label }, "");
@@ -2970,7 +2976,7 @@ impl Live {
                             move |s| s.execute(a, on, after, more, next));
             }
             Effect::Show(show) => {
-                if !show.label.is_empty() || !show.candidates.is_empty() {
+                if show.ask.is_none() && (!show.label.is_empty() || !show.candidates.is_empty()) {
                     self.s.log(Who::OVERLAY, &format!("{}: {}", show.status, show.label), true, &[]);
                 }
                 if NOTED.contains(&show.status.as_str()) {

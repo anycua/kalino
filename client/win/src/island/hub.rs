@@ -1,0 +1,512 @@
+//! Expanded dark Control Hub (opened on click, never on hover): pure-logic state snapshot,
+//! geometry layout, hit-testing, and inbox event builders for Brain & Controls sections.
+
+use crate::hotkey::{HotkeyAction, HotkeyConfig};
+use crate::island::RectF;
+use crate::lang;
+use crate::motion::MouseGuard;
+use crate::wire::Json;
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningLevel {
+    Off,
+    Low,
+    Medium,
+    XHigh,
+}
+
+impl ReasoningLevel {
+    pub const ALL: [ReasoningLevel; 4] = [
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::Medium,
+        ReasoningLevel::XHigh,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasoningLevel::Off => "off",
+            ReasoningLevel::Low => "low",
+            ReasoningLevel::Medium => "medium",
+            ReasoningLevel::XHigh => "xhigh",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "" => ReasoningLevel::Off,
+            "low" | "minimal" => ReasoningLevel::Low,
+            "medium" | "mid" => ReasoningLevel::Medium,
+            "xhigh" | "high" | "max" => ReasoningLevel::XHigh,
+            _ => ReasoningLevel::Low,
+        }
+    }
+
+    pub fn short_label(self) -> String {
+        match self {
+            ReasoningLevel::Off => lang::tr("Off", &[]),
+            ReasoningLevel::Low => lang::tr("Low", &[]),
+            ReasoningLevel::Medium => lang::tr("Medium", &[]),
+            ReasoningLevel::XHigh => lang::tr("Extra high", &[]),
+        }
+    }
+}
+
+/// Snapshot of runtime & provider state rendered inside the Expanded Hub.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HubSnapshot {
+    pub connected: bool,
+    pub model_name: String,
+    pub provider_id: String,
+    pub account_note: String,
+    pub reasoning: ReasoningLevel,
+    pub fast: bool,
+    pub supports_brain_tuning: bool,
+    pub always: bool,
+    pub listening: bool,
+    pub mouse_guard: MouseGuard,
+    pub hotkeys: HotkeyConfig,
+    pub panel_shown: bool,
+}
+
+impl Default for HubSnapshot {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            model_name: String::new(),
+            provider_id: String::new(),
+            account_note: String::new(),
+            reasoning: ReasoningLevel::Low,
+            fast: false,
+            supports_brain_tuning: false,
+            always: true,
+            listening: false,
+            mouse_guard: MouseGuard::Relaxed,
+            hotkeys: HotkeyConfig::default(),
+            panel_shown: false,
+        }
+    }
+}
+
+impl HubSnapshot {
+    /// Derives the hub snapshot from core's `providers` status JSON plus local agent state.
+    pub fn from_providers(
+        providers: &Json,
+        connected: bool,
+        always: bool,
+        listening: bool,
+        mouse_guard: MouseGuard,
+        hotkeys: HotkeyConfig,
+        panel_shown: bool,
+    ) -> Self {
+        let st = Value::Object(providers.clone());
+        let model_name = st
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let provider_id = st
+            .get("use")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let signed_in = st
+            .get("account")
+            .and_then(|a| a.get("signed_in"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let account_note = if signed_in {
+            st.get("account")
+                .and_then(|a| a.get("email"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            st.get("note")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let reasoning_raw = st.get("reasoning").and_then(Value::as_str).unwrap_or("low");
+        let fast = st.get("speed").and_then(Value::as_str) == Some("priority");
+        // Show interactive tuning whenever ChatGPT is active & signed in, or provider exposes reasoning.
+        let supports_brain_tuning =
+            (provider_id == "chatgpt" && signed_in) || st.get("reasoning").is_some();
+
+        Self {
+            connected,
+            model_name,
+            provider_id,
+            account_note,
+            reasoning: ReasoningLevel::parse(reasoning_raw),
+            fast,
+            supports_brain_tuning,
+            always,
+            listening,
+            mouse_guard,
+            hotkeys,
+            panel_shown,
+        }
+    }
+
+    pub fn display_model(&self) -> String {
+        if !self.model_name.is_empty() {
+            self.model_name.clone()
+        } else if self.connected {
+            lang::tr("No model selected", &[])
+        } else {
+            lang::tr("Core not connected", &[])
+        }
+    }
+}
+
+/// Interactive controls inside the Expanded Hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubHit {
+    Close,
+    MoreMenu,
+    Reasoning(ReasoningLevel),
+    FastToggle,
+    AlwaysToggle,
+    MouseGuard(MouseGuard),
+    Hotkey(HotkeyAction),
+    QuickInput,
+    TogglePanel,
+    Quit,
+}
+
+/// Concrete actions dispatched from the Hub back to `ui.rs`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HubAction {
+    Close,
+    OpenMoreMenu,
+    PostInbox(Json),
+    ToggleAlways,
+    SetMouseGuard(MouseGuard),
+    EditHotkey(HotkeyAction),
+    OpenQuickInput,
+    TogglePanel,
+    Quit,
+}
+
+/// Builds the inbox event to set reasoning effort on the active provider.
+pub fn reasoning_event(provider: &str, level: ReasoningLevel) -> Json {
+    let prov = if provider.is_empty() { "chatgpt" } else { provider };
+    match json!({
+        "kind": "set",
+        "provider": prov,
+        "set": { "reasoning": level.as_str() }
+    }) {
+        Value::Object(m) => m,
+        _ => Json::new(),
+    }
+}
+
+/// Builds the inbox event to toggle Fast (priority) speed on the active provider.
+pub fn fast_event(provider: &str, enable: bool) -> Json {
+    let prov = if provider.is_empty() { "chatgpt" } else { provider };
+    match json!({
+        "kind": "set",
+        "provider": prov,
+        "set": { "speed": if enable { "priority" } else { "" } }
+    }) {
+        Value::Object(m) => m,
+        _ => Json::new(),
+    }
+}
+
+/// Translates a `HubHit` click into a concrete `HubAction`.
+pub fn action_for_hit(hit: HubHit, snap: &HubSnapshot) -> HubAction {
+    match hit {
+        HubHit::Close => HubAction::Close,
+        HubHit::MoreMenu => HubAction::OpenMoreMenu,
+        HubHit::Reasoning(level) => HubAction::PostInbox(reasoning_event(&snap.provider_id, level)),
+        HubHit::FastToggle => HubAction::PostInbox(fast_event(&snap.provider_id, !snap.fast)),
+        HubHit::AlwaysToggle => HubAction::ToggleAlways,
+        HubHit::MouseGuard(mode) => HubAction::SetMouseGuard(mode),
+        HubHit::Hotkey(action) => HubAction::EditHotkey(action),
+        HubHit::QuickInput => HubAction::OpenQuickInput,
+        HubHit::TogglePanel => HubAction::TogglePanel,
+        HubHit::Quit => HubAction::Quit,
+    }
+}
+
+/// Computed layout rectangles (capsule-local logical dp) for the Expanded Control Hub.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HubLayout {
+    pub width: f64,
+    pub height: f64,
+    pub close_btn: RectF,
+    pub more_btn: RectF,
+    pub brain_card: RectF,
+    pub reasoning_segs: [(ReasoningLevel, RectF); 4],
+    pub fast_btn: RectF,
+    pub control_card: RectF,
+    pub always_toggle: RectF,
+    pub guard_segs: [(MouseGuard, RectF); 3],
+    pub hotkey_rows: [(HotkeyAction, RectF); 4],
+    pub quick_btn: RectF,
+    pub panel_btn: RectF,
+    pub quit_btn: RectF,
+}
+
+impl HubLayout {
+    pub fn compute(width: f64) -> Self {
+        let pad = 16.0;
+        let inner_w = (width - pad * 2.0).max(240.0);
+
+        // Header bar (0..44)
+        let close_btn = RectF {
+            x: width - pad - 28.0,
+            y: 8.0,
+            w: 28.0,
+            h: 28.0,
+        };
+        let more_btn = RectF {
+            x: close_btn.x - 6.0 - 74.0,
+            y: 9.0,
+            w: 74.0,
+            h: 26.0,
+        };
+
+        // Section 1: Brain card
+        let brain_y = 48.0;
+        let brain_h = 118.0;
+        let brain_card = RectF {
+            x: pad,
+            y: brain_y,
+            w: inner_w,
+            h: brain_h,
+        };
+        let card_pad = 12.0;
+        let seg_y = brain_y + 72.0;
+        let seg_h = 30.0;
+        let fast_w = 82.0;
+        let seg_gap = 8.0;
+        let seg_total_w = inner_w - card_pad * 2.0 - fast_w - seg_gap;
+        let seg_w = seg_total_w / 4.0;
+        let reasoning_segs = [
+            (
+                ReasoningLevel::Off,
+                RectF {
+                    x: pad + card_pad,
+                    y: seg_y,
+                    w: seg_w,
+                    h: seg_h,
+                },
+            ),
+            (
+                ReasoningLevel::Low,
+                RectF {
+                    x: pad + card_pad + seg_w,
+                    y: seg_y,
+                    w: seg_w,
+                    h: seg_h,
+                },
+            ),
+            (
+                ReasoningLevel::Medium,
+                RectF {
+                    x: pad + card_pad + seg_w * 2.0,
+                    y: seg_y,
+                    w: seg_w,
+                    h: seg_h,
+                },
+            ),
+            (
+                ReasoningLevel::XHigh,
+                RectF {
+                    x: pad + card_pad + seg_w * 3.0,
+                    y: seg_y,
+                    w: seg_w,
+                    h: seg_h,
+                },
+            ),
+        ];
+        let fast_btn = RectF {
+            x: pad + inner_w - card_pad - fast_w,
+            y: seg_y,
+            w: fast_w,
+            h: seg_h,
+        };
+
+        // Section 2: Controls card (Always-listening + Mouse guard + 4 Hotkey recorder rows)
+        let ctrl_y = brain_y + brain_h + 10.0;
+        let always_toggle = RectF {
+            x: pad + card_pad,
+            y: ctrl_y + 10.0,
+            w: inner_w - card_pad * 2.0,
+            h: 32.0,
+        };
+
+        let guard_y = ctrl_y + 70.0;
+        let guard_w = (inner_w - card_pad * 2.0) / 3.0;
+        let guard_segs = [
+            (
+                MouseGuard::Relaxed,
+                RectF {
+                    x: pad + card_pad,
+                    y: guard_y,
+                    w: guard_w,
+                    h: 28.0,
+                },
+            ),
+            (
+                MouseGuard::ClickOnly,
+                RectF {
+                    x: pad + card_pad + guard_w,
+                    y: guard_y,
+                    w: guard_w,
+                    h: 28.0,
+                },
+            ),
+            (
+                MouseGuard::Strict,
+                RectF {
+                    x: pad + card_pad + guard_w * 2.0,
+                    y: guard_y,
+                    w: guard_w,
+                    h: 28.0,
+                },
+            ),
+        ];
+
+        // 2x2 grid of hotkey recorder pills
+        let hk_y0 = guard_y + 48.0;
+        let hk_gap_x = 8.0;
+        let hk_gap_y = 8.0;
+        let hk_col_w = (inner_w - card_pad * 2.0 - hk_gap_x) * 0.5;
+        let hk_row_h = 32.0;
+        let hotkey_rows = [
+            (
+                HotkeyAction::Listen,
+                RectF {
+                    x: pad + card_pad,
+                    y: hk_y0,
+                    w: hk_col_w,
+                    h: hk_row_h,
+                },
+            ),
+            (
+                HotkeyAction::Stop,
+                RectF {
+                    x: pad + card_pad + hk_col_w + hk_gap_x,
+                    y: hk_y0,
+                    w: hk_col_w,
+                    h: hk_row_h,
+                },
+            ),
+            (
+                HotkeyAction::Quick,
+                RectF {
+                    x: pad + card_pad,
+                    y: hk_y0 + hk_row_h + hk_gap_y,
+                    w: hk_col_w,
+                    h: hk_row_h,
+                },
+            ),
+            (
+                HotkeyAction::Panel,
+                RectF {
+                    x: pad + card_pad + hk_col_w + hk_gap_x,
+                    y: hk_y0 + hk_row_h + hk_gap_y,
+                    w: hk_col_w,
+                    h: hk_row_h,
+                },
+            ),
+        ];
+        let ctrl_h = (hk_y0 + hk_row_h * 2.0 + hk_gap_y + 12.0) - ctrl_y;
+        let control_card = RectF {
+            x: pad,
+            y: ctrl_y,
+            w: inner_w,
+            h: ctrl_h,
+        };
+
+        // Footer quick actions row
+        let foot_y = ctrl_y + ctrl_h + 12.0;
+        let foot_h = 34.0;
+        let foot_gap = 8.0;
+        let quit_w = 78.0;
+        let rem_w = (inner_w - quit_w - foot_gap * 2.0) * 0.5;
+        let quick_btn = RectF {
+            x: pad,
+            y: foot_y,
+            w: rem_w,
+            h: foot_h,
+        };
+        let panel_btn = RectF {
+            x: pad + rem_w + foot_gap,
+            y: foot_y,
+            w: rem_w,
+            h: foot_h,
+        };
+        let quit_btn = RectF {
+            x: pad + inner_w - quit_w,
+            y: foot_y,
+            w: quit_w,
+            h: foot_h,
+        };
+
+        let height = foot_y + foot_h + 16.0;
+        Self {
+            width,
+            height,
+            close_btn,
+            more_btn,
+            brain_card,
+            reasoning_segs,
+            fast_btn,
+            control_card,
+            always_toggle,
+            guard_segs,
+            hotkey_rows,
+            quick_btn,
+            panel_btn,
+            quit_btn,
+        }
+    }
+
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<HubHit> {
+        if self.close_btn.contains(x, y) {
+            return Some(HubHit::Close);
+        }
+        if self.more_btn.contains(x, y) {
+            return Some(HubHit::MoreMenu);
+        }
+        for (lvl, r) in self.reasoning_segs {
+            if r.contains(x, y) {
+                return Some(HubHit::Reasoning(lvl));
+            }
+        }
+        if self.fast_btn.contains(x, y) {
+            return Some(HubHit::FastToggle);
+        }
+        if self.always_toggle.contains(x, y) {
+            return Some(HubHit::AlwaysToggle);
+        }
+        for (mode, r) in self.guard_segs {
+            if r.contains(x, y) {
+                return Some(HubHit::MouseGuard(mode));
+            }
+        }
+        for (act, r) in self.hotkey_rows {
+            if r.contains(x, y) {
+                return Some(HubHit::Hotkey(act));
+            }
+        }
+        if self.quick_btn.contains(x, y) {
+            return Some(HubHit::QuickInput);
+        }
+        if self.panel_btn.contains(x, y) {
+            return Some(HubHit::TogglePanel);
+        }
+        if self.quit_btn.contains(x, y) {
+            return Some(HubHit::Quit);
+        }
+        None
+    }
+}

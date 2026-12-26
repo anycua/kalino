@@ -11,14 +11,19 @@ use super::input::{Input, MARK};
 use super::island;
 use super::paint::{lettered, put, text_width, Gdi};
 use super::panel;
+use super::quick;
 use super::screen::{pixels, scale, Dib};
 use super::takeover::Takeover;
 use crate::agent::Agent;
 use crate::bubble::{self, BubbleState};
-use crate::canvas::{fill, lay, tint_alpha};
+use crate::canvas::{fill, lay, stroke, tint_alpha};
 use crate::chat::Letters;
 use crate::hand::{CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
 use crate::hotkey::{HotkeyAction, HotkeyConfig, HotkeySpec};
+use crate::island::approval::ApprovalCard;
+use crate::island::hub::{HubAction, HubSnapshot};
+use crate::island::tokens::{ACCENT_APPROVE, ACCENT_THINK};
+use crate::island::ThinkingMeta;
 use crate::keys;
 use crate::lang;
 use crate::model_menu::{self, Act, Entry};
@@ -29,6 +34,7 @@ use crate::tray::{Look, TrayMark};
 use crate::wire::{epoch, monotonic, Json};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -50,14 +56,16 @@ const WM_CAPTURED: u32 = WM_APP + 5;
 const WM_SHOWN: u32 = WM_APP + 6;
 const WM_VOICE: u32 = WM_APP + 7;       // the user speaks
 const WM_CLEANUP: u32 = WM_APP + 8;     // run explicit UI-thread cleanup before process exit
+const WM_ISLAND_CMD: u32 = WM_APP + 9;  // marshalled actions from the dedicated island render thread
 
 const MOVE: usize = 1;                  // the tray window's timer: the mark may look different
 const OVERLAY_TIMER: usize = 1;
-const OVERLAY_IDLE_MS: u32 = 250;
-const OVERLAY_FADE_MS: u32 = 33;
+const OVERLAY_ANIM_MS: u32 = 16;
 
 const LINE_STAYS: f64 = 3.0;            // seconds a status line stays, but for acting and choosing
-const RING_STAYS: f64 = 1.5;
+const RING_STAYS: f64 = 0.70;           // click expansion ripple duration
+const BOX_STAYS: f64 = 1.60;            // target frame highlight duration
+const TAKEOVER_FADE_SECS: f64 = 0.08;   // 80ms smooth HUD fade-out when user takes over
 const CAPTION_STAYS: f64 = 4.0;         // seconds the subtitle stays after the last words came
 
 // Tray menu IDs
@@ -69,21 +77,40 @@ const ID_RESET_TRIGGER: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_PANEL: usize = 7;
 const ID_ISLAND: usize = 8;
+const ID_QUICK: usize = 9;
 const ID_GUARD_RELAXED: usize = 10;
 const ID_GUARD_CLICK_ONLY: usize = 11;
 const ID_GUARD_STRICT: usize = 12;
 const ID_HK_LISTEN: usize = 20;
 const ID_HK_STOP: usize = 21;
 const ID_HK_PANEL: usize = 22;
-const ID_HK_RESET: usize = 23;
+const ID_HK_QUICK: usize = 23;
+const ID_HK_RESET: usize = 24;
 const FIRST_ACT: usize = 100;           // the menu ids of the model part's choices, from here up
+
+enum UiCommand {
+    MicTap(bool),
+    Stop,
+    MenuAt(i32, i32),
+    Placed(Option<[f64; 2]>),
+    AnswerApproval(String, bool),
+    HubAction(HubAction),
+    ReplyHover(bool),
+}
 
 #[derive(Default)]
 struct Shown {
     line: String,
     line_until: Option<f64>,            // None: stays
+    thinking: bool,
+    thinking_meta: Option<ThinkingMeta>,
+    approval: Option<ApprovalCard>,
     ring: Option<(f64, f64)>,
+    ring_started: f64,
     ring_until: f64,
+    target_box: Option<[f64; 4]>,
+    box_until: f64,
+    hud_fade_until: Option<f64>,
     caption: String,
     caption_until: f64,
     bubble: BubbleState,
@@ -96,6 +123,7 @@ pub struct Ui {
     hotkeys_shared: Arc<RegisteredHotkeys>,
     agent: OnceLock<Arc<Agent>>,
     shown: Mutex<Shown>,
+    commands: Mutex<VecDeque<UiCommand>>,
     trigger: Mutex<TriggerKey>,
     clicks: Mutex<Taps>,                // on the tray icon
     hotkey_taps: Mutex<Taps>,           // on the global listen hotkey
@@ -139,6 +167,7 @@ pub fn init(
         hotkeys_shared,
         agent: OnceLock::new(),
         shown: Mutex::new(Shown::default()),
+        commands: Mutex::new(VecDeque::new()),
         trigger: Mutex::new(trigger),
         clicks: Mutex::new(Taps::default()),
         hotkey_taps: Mutex::new(Taps::default()),
@@ -169,6 +198,28 @@ fn post(to: &AtomicIsize, msg: u32, w: usize) {
         unsafe {
             let _ = PostMessageW(Some(HWND(h as *mut _)), msg, WPARAM(w), LPARAM(0));
         }
+    }
+}
+
+fn enqueue_cmd(cmd: UiCommand) {
+    let Some(u) = UI.get() else { return };
+    u.commands.lock().unwrap().push_back(cmd);
+    post(&u.tray, WM_ISLAND_CMD, 0);
+}
+
+fn fade_overlay_on_takeover() {
+    let Some(u) = UI.get() else { return };
+    let now = monotonic();
+    let had_hud = {
+        let mut s = u.shown.lock().unwrap();
+        let active = s.ring.is_some() || s.target_box.is_some();
+        if active && s.hud_fade_until.is_none() {
+            s.hud_fade_until = Some(now + TAKEOVER_FADE_SECS);
+        }
+        active
+    };
+    if had_hud {
+        post(&u.overlay, WM_SHOWN, 0);
     }
 }
 
@@ -203,7 +254,8 @@ pub fn show(what: &Json) {
         return;
     }
     if let Some(status) = what.get("providers").and_then(Value::as_object) {
-        *u.status.lock().unwrap() = status.clone(); // the core's providers: the menu's alone
+        *u.status.lock().unwrap() = status.clone(); // the core's providers: the menu & Control Hub
+        island::refresh();
         return;
     }
     let now = monotonic();
@@ -220,10 +272,42 @@ pub fn show(what: &Json) {
             }
         } else if what.is_empty() {
             s.caption.clear();
+            s.thinking = false;
+            s.thinking_meta = None;
+            s.approval = None;
+            s.ring = None;
+            s.target_box = None;
+            s.hud_fade_until = None;
         }
+
+        // Handle structured inline approval card (`ask: {...}` sets, `ask: null` clears).
+        if let Some(ask_val) = what.get("ask") {
+            if ask_val.is_null() {
+                s.approval = None;
+            } else if let Some(card) = ApprovalCard::from_value(ask_val, now) {
+                s.approval = Some(card);
+            }
+        }
+
         let status = what.get("status").and_then(Value::as_str).unwrap_or("");
         let label = what.get("label").and_then(Value::as_str).unwrap_or("");
         let state = what.get("state").and_then(Value::as_str).unwrap_or("");
+
+        // Thinking state with structured meta (`effort`, `fast`, `step`).
+        if state == "Thinking" {
+            s.thinking = true;
+            if let Some(meta_val) = what.get("meta") {
+                s.thinking_meta = ThinkingMeta::from_value(meta_val);
+            }
+        } else if !state.is_empty() || what.is_empty() {
+            s.thinking = false;
+            if let Some(meta_val) = what.get("meta") {
+                s.thinking_meta = ThinkingMeta::from_value(meta_val);
+            } else if CoreState::idle(state) {
+                s.thinking_meta = None;
+            }
+        }
+
         s.line = if CoreState::idle(state) && label.is_empty() {
             String::new()
         } else {
@@ -234,7 +318,7 @@ pub fn show(what: &Json) {
                 .collect::<Vec<_>>()
                 .join(&lang::tr(": ", &[]))
         };
-        let acting = CoreState::acts(state);
+        let acting = CoreState::acts(state) || s.thinking || s.approval.is_some();
         s.line_until = if !s.line.is_empty() && !acting {
             Some(now + LINE_STAYS)
         } else {
@@ -245,15 +329,25 @@ pub fn show(what: &Json) {
                 .and_then(Value::as_array)
                 .map_or(vec![], |a| a.iter().filter_map(Value::as_f64).collect::<Vec<f64>>())
         };
-        let (ring, boxed) = (num("ring"), num("box"));
-        s.ring = if ring.len() == 2 {
-            Some((ring[0], ring[1]))
-        } else if boxed.len() == 4 {
-            Some((boxed[0] + boxed[2] / 2.0, boxed[1] + boxed[3] / 2.0))
+        let (ring_v, boxed) = (num("ring"), num("box"));
+        s.hud_fade_until = None;
+        if boxed.len() == 4 && boxed[2] > 0.0 && boxed[3] > 0.0 {
+            s.target_box = Some([boxed[0], boxed[1], boxed[2], boxed[3]]);
+            s.box_until = if s.approval.is_some() { f64::INFINITY } else { now + BOX_STAYS };
+        } else if !what.contains_key("ask") {
+            s.target_box = None;
+        }
+        if ring_v.len() == 2 {
+            s.ring = Some((ring_v[0], ring_v[1]));
+            s.ring_started = now;
+            s.ring_until = now + RING_STAYS;
+        } else if boxed.len() == 4 && s.approval.is_none() {
+            s.ring = Some((boxed[0] + boxed[2] / 2.0, boxed[1] + boxed[3] / 2.0));
+            s.ring_started = now;
+            s.ring_until = now + RING_STAYS;
         } else {
-            None
-        };
-        s.ring_until = now + RING_STAYS;
+            s.ring = None;
+        }
     }
     post(&u.overlay, WM_SHOWN, 0);
     island::refresh();
@@ -267,16 +361,34 @@ fn caption(text: &str) {
 
 // ------------------------------------------------------------------ drawing
 
-/// A ring of `radius` and `width` pixels round (cx, cy), in system blue.
-fn ring(canvas: &mut [u8], cw: i32, ch: i32, cx: f64, cy: f64, radius: f64, width: f64) {
+/// An expanding anti-aliased click ripple ring round `(cx, cy)` with configurable color and alpha.
+fn ring(
+    canvas: &mut [u8],
+    cw: i32,
+    ch: i32,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    width: f64,
+    col: (u8, u8, u8),
+    alpha: f64,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        return;
+    }
     let reach = (radius + width) as i32 + 2;
     for y in (cy as i32 - reach).max(0)..(cy as i32 + reach).min(ch) {
         for x in (cx as i32 - reach).max(0)..(cx as i32 + reach).min(cw) {
             let d = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt();
-            let a = (width / 2.0 + 0.5 - (d - radius).abs()).clamp(0.0, 1.0);
+            let a = (width / 2.0 + 0.5 - (d - radius).abs()).clamp(0.0, 1.0) * alpha;
             if a > 0.0 {
                 let o = ((y * cw + x) * 4) as usize;
-                canvas[o..o + 4].copy_from_slice(&[(255.0 * a) as u8, (122.0 * a) as u8, 0, (255.0 * a) as u8]);
+                let inv = 1.0 - a;
+                canvas[o] = (col.2 as f64 * a + canvas[o] as f64 * inv).round() as u8;
+                canvas[o + 1] = (col.1 as f64 * a + canvas[o + 1] as f64 * inv).round() as u8;
+                canvas[o + 2] = (col.0 as f64 * a + canvas[o + 2] as f64 * inv).round() as u8;
+                canvas[o + 3] = (255.0 * a + canvas[o + 3] as f64 * inv).round() as u8;
             }
         }
     }
@@ -284,18 +396,28 @@ fn ring(canvas: &mut [u8], cw: i32, ch: i32, cx: f64, cy: f64, radius: f64, widt
 
 thread_local! {
     static CANVAS: RefCell<Option<Dib>> = const { RefCell::new(None) };
-    static OVERLAY_CADENCE: Cell<u32> = const { Cell::new(OVERLAY_IDLE_MS) };
+    static OVERLAY_TIMER_MS: Cell<Option<u32>> = const { Cell::new(None) };
+    static OVERLAY_WAS_EMPTY: Cell<bool> = const { Cell::new(true) };
     static HOTKEYS: RefCell<Option<HotkeyManager>> = const { RefCell::new(None) };
     static EDITING_HOTKEY: Cell<bool> = const { Cell::new(false) };
 }
 
-fn set_overlay_cadence(hwnd: HWND, fast: bool) {
-    let target = if fast { OVERLAY_FADE_MS } else { OVERLAY_IDLE_MS };
-    OVERLAY_CADENCE.with(|cur| {
-        if cur.get() != target {
-            cur.set(target);
-            unsafe {
-                SetTimer(Some(hwnd), OVERLAY_TIMER, target, None);
+/// Event-driven overlay timer: stops the timer completely (`None`) when the screen HUD is empty,
+/// eliminating idle full-screen repaints and saving ~16MB/frame of memory bandwidth.
+fn schedule_overlay_timer(hwnd: HWND, next_ms: Option<u32>) {
+    OVERLAY_TIMER_MS.with(|cur| {
+        if cur.get() == next_ms {
+            return;
+        }
+        cur.set(next_ms);
+        unsafe {
+            match next_ms {
+                Some(ms) => {
+                    SetTimer(Some(hwnd), OVERLAY_TIMER, ms.max(16), None);
+                }
+                None => {
+                    let _ = KillTimer(Some(hwnd), OVERLAY_TIMER);
+                }
             }
         }
     });
@@ -303,7 +425,7 @@ fn set_overlay_cadence(hwnd: HWND, fast: bool) {
 
 fn island_snapshot(now: f64) -> island::IslandSnapshot {
     let u = ui();
-    let (line, caption, reply, reply_needs_fast_timer) = {
+    let (line, caption, reply, reply_needs_fast_timer, thinking, thinking_meta, approval) = {
         let mut sh = u.shown.lock().unwrap();
         if sh.line_until.map_or(false, |t| now >= t) {
             sh.line.clear();
@@ -316,8 +438,16 @@ fn island_snapshot(now: f64) -> island::IslandSnapshot {
             sh.bubble.clear();
         }
         let bf = sh.bubble.sample(now);
-        let fast = sh.bubble.needs_fast_timer(now);
-        (sh.line.clone(), sh.caption.clone(), bf, fast)
+        let fast = sh.bubble.needs_fast_timer(now) || sh.bubble.needs_progress_animation(now);
+        (
+            sh.line.clone(),
+            sh.caption.clone(),
+            bf,
+            fast,
+            sh.thinking,
+            sh.thinking_meta.clone(),
+            sh.approval.clone(),
+        )
     };
     let (connected, listening, always, acting, loudness) = match u.agent.get() {
         Some(agent) => {
@@ -331,34 +461,81 @@ fn island_snapshot(now: f64) -> island::IslandSnapshot {
         }
         None => (false, false, false, false, 0.0),
     };
+    let (mouse_guard, hotkeys) = {
+        let st = u.settings.lock().unwrap();
+        (st.mouse_guard, st.hotkeys.clone())
+    };
+    let providers = u.status.lock().unwrap().clone();
+    let hub = HubSnapshot::from_providers(
+        &providers,
+        connected,
+        always,
+        listening,
+        mouse_guard,
+        hotkeys,
+        panel::shown(),
+    );
     island::IslandSnapshot {
         connected,
         listening,
         always,
         acting,
+        thinking,
+        thinking_meta,
         loudness,
         line,
         caption,
         reply,
         reply_needs_fast_timer,
+        approval,
+        hub,
     }
 }
 
-/// The overlay drawn anew as things stand; on the agent's thread.
+/// Event-driven screen-space HUD renderer (2dp rounded target frame, click ripple ring,
+/// amber approval highlight, 80ms takeover fade-out; completely silent with timer killed when idle).
 fn render(hwnd: HWND) {
     let u = ui();
     let now = monotonic();
     let (w, h) = pixels();
     let s = scale();
     let island_active = island::shown();
-    let (line, ring_at, cap, bubble_frame, fast_timer) = {
+
+    let (line, ring_info, target_box, approval_active, hud_alpha, cap, bubble_frame, next_ms) = {
         let mut sh = u.shown.lock().unwrap();
+        let mut fade_alpha = 1.0;
+        let mut animating_hud = false;
+
+        if let Some(fade_end) = sh.hud_fade_until {
+            let rem = fade_end - now;
+            if rem <= 0.0 {
+                sh.ring = None;
+                sh.target_box = None;
+                sh.hud_fade_until = None;
+                fade_alpha = 0.0;
+            } else {
+                fade_alpha = (rem / TAKEOVER_FADE_SECS).clamp(0.0, 1.0);
+                animating_hud = true;
+            }
+        }
         if now >= sh.ring_until {
             sh.ring = None;
         }
-        if island_active {
-            // Dynamic Island owns status line, dictation caption, and reply bubble; overlay keeps only the click ring.
-            (String::new(), sh.ring, String::new(), None, false)
+        if now >= sh.box_until {
+            sh.target_box = None;
+        }
+
+        let ring_info = sh.ring.map(|(x, y)| {
+            let prog = ((now - sh.ring_started) / RING_STAYS).clamp(0.0, 1.0);
+            animating_hud = true;
+            (x, y, prog)
+        });
+        let target_box = sh.target_box;
+        let approval_active = sh.approval.is_some();
+
+        let (line, cap, bf, fallback_next) = if island_active {
+            // Dynamic Island owns status, captions, and reply card; overlay only draws target box & click ring.
+            (String::new(), String::new(), None, None)
         } else {
             if sh.line_until.map_or(false, |t| now >= t) {
                 sh.line.clear();
@@ -371,11 +548,50 @@ fn render(hwnd: HWND) {
                 sh.bubble.clear();
             }
             let bf = sh.bubble.sample(now);
-            let fast = sh.bubble.needs_fast_timer(now);
-            (sh.line.clone(), sh.ring, sh.caption.clone(), bf, fast)
+            let mut due_ms: Option<u32> = None;
+            let mut push_due = |sec: f64| {
+                if sec > 0.0 {
+                    let ms = (sec * 1000.0).ceil() as u32;
+                    due_ms = Some(due_ms.map_or(ms, |cur| cur.min(ms)));
+                }
+            };
+            if sh.bubble.needs_fast_timer(now) {
+                push_due(0.033);
+            } else if let Some(u_t) = sh.bubble.until() {
+                push_due((u_t - now - bubble::FADE_DURATION).max(0.05));
+            }
+            if let Some(lt) = sh.line_until {
+                push_due(lt - now);
+            }
+            if !sh.caption.is_empty() {
+                push_due(sh.caption_until - now);
+            }
+            (sh.line.clone(), sh.caption.clone(), bf, due_ms)
+        };
+
+        let mut next_ms = fallback_next;
+        if animating_hud {
+            next_ms = Some(OVERLAY_ANIM_MS);
+        } else if target_box.is_some() && sh.box_until.is_finite() {
+            let ms = ((sh.box_until - now).max(0.05) * 1000.0).ceil() as u32;
+            next_ms = Some(next_ms.map_or(ms, |cur| cur.min(ms)));
         }
+        (line, ring_info, target_box, approval_active, fade_alpha, cap, bf, next_ms)
     };
-    set_overlay_cadence(hwnd, fast_timer);
+
+    schedule_overlay_timer(hwnd, next_ms);
+
+    let is_empty = line.is_empty()
+        && ring_info.is_none()
+        && target_box.is_none()
+        && cap.is_empty()
+        && bubble_frame.is_none();
+
+    // Avoid reallocating/repainting a 16MB full-screen bitmap if the screen HUD was already clear.
+    if is_empty && OVERLAY_WAS_EMPTY.with(|f| f.get()) {
+        return;
+    }
+    OVERLAY_WAS_EMPTY.with(|f| f.set(is_empty));
 
     CANVAS.with(|c| {
         let mut c = c.borrow_mut();
@@ -407,7 +623,7 @@ fn render(hwnd: HWND) {
             let mut text = cap.clone();
             let mut cut = false;
             while text_width(&text, size) > w * 3 / 4 && text.chars().count() > 1 {
-                text = text.chars().skip(2).collect();     // a long sentence shows its latest words
+                text = text.chars().skip(2).collect();
                 cut = true;
             }
             if cut {
@@ -435,8 +651,24 @@ fn render(hwnd: HWND) {
                 tint_alpha(px, w, h, &words, bx + padx, by + pady, (255, 255, 255), bf.alpha);
             }
         }
-        if let Some((x, y)) = ring_at {
-            ring(px, w, h, x * s, y * s, 18.0 * s, 3.0 * s);
+
+        let hud_col = if approval_active { ACCENT_APPROVE } else { ACCENT_THINK };
+        // 2dp rounded target frame (blue during action, amber during inline approval)
+        if let Some([bx, by, bw, bh]) = target_box {
+            let rx = k(bx);
+            let ry = k(by);
+            let rw = k(bw).max(4);
+            let rh = k(bh).max(4);
+            let rad = k(6.0).min(rw / 2).min(rh / 2);
+            fill(px, w, h, (rx, ry, rw, rh), rad, hud_col, 0.08 * hud_alpha);
+            stroke(px, w, h, (rx, ry, rw, rh), rad, (2.0 * s).max(1.5), hud_col, 0.92 * hud_alpha);
+        }
+        // Expanding click ripple ring
+        if let Some((x, y, prog)) = ring_info {
+            let eased = 1.0 - (1.0 - prog).powi(3);
+            let rad = (9.0 + 17.0 * eased) * s;
+            let ring_a = (1.0 - prog).powf(1.2) * 0.92 * hud_alpha;
+            ring(px, w, h, x * s, y * s, rad, (2.4 * s).max(1.5), hud_col, ring_a);
         }
         put(hwnd, d, (0, 0));
     });
@@ -730,7 +962,7 @@ fn set_panel_shown(on: bool) {
         clear_bubble();
     }
     panel::show(on);
-    set(|s| s.panel = on);
+    set(|s| s.panel = Some(on));
     island::refresh();
 }
 
@@ -745,10 +977,115 @@ fn emergency_stop() {
     u.takeover.bump();
     u.input.release_all();
     listen(false);
+    fade_overlay_on_takeover();
     if let Some(agent) = u.agent.get() {
         agent.hand.escaped(monotonic());
     }
     caption(&lang::tr("Stopped", &[]));
+}
+
+fn submit_typed(text: String) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(agent) = ui().agent.get() {
+        if let Value::Object(ev) = json!({"kind": "typed", "text": trimmed}) {
+            agent.inbox.post(ev);
+        }
+    }
+}
+
+fn answer_approval(id: String, yes: bool) {
+    {
+        let mut sh = ui().shown.lock().unwrap();
+        sh.approval = None;
+        sh.target_box = None;
+    }
+    if let Some(agent) = ui().agent.get() {
+        if let Value::Object(ev) = json!({"kind": "answer", "id": id, "yes": yes}) {
+            agent.inbox.post(ev);
+        }
+    }
+    post(&ui().overlay, WM_SHOWN, 0);
+    island::refresh();
+}
+
+fn handle_hub_action(action: HubAction) {
+    let u = ui();
+    match action {
+        HubAction::Close => {}
+        HubAction::OpenMoreMenu => {
+            menu(HWND(u.tray.load(Ordering::Relaxed) as *mut _));
+        }
+        HubAction::PostInbox(ev) => {
+            // Optimistically mirror reasoning/speed into local provider status for instant Hub feedback.
+            if let Some(set_obj) = ev.get("set").and_then(Value::as_object) {
+                let mut st = u.status.lock().unwrap();
+                if let Some(r) = set_obj.get("reasoning").cloned() {
+                    st.insert("reasoning".into(), r);
+                }
+                if let Some(sp) = set_obj.get("speed").cloned() {
+                    st.insert("speed".into(), sp);
+                }
+            }
+            if let Some(agent) = u.agent.get() {
+                agent.inbox.post(ev);
+            }
+            island::refresh();
+        }
+        HubAction::ToggleAlways => {
+            if let Some(agent) = u.agent.get() {
+                let always = !agent.ear.always();
+                agent.ear.set_always(always);
+                agent.ear.set_listening(false);
+                chose_always(always);
+                island::refresh();
+            }
+        }
+        HubAction::SetMouseGuard(mode) => {
+            set_mouse_guard(mode);
+            island::refresh();
+        }
+        HubAction::EditHotkey(act) => {
+            edit_hotkey(act);
+            island::refresh();
+        }
+        HubAction::OpenQuickInput => {
+            quick::open();
+        }
+        HubAction::TogglePanel => {
+            set_panel_shown(!panel::shown());
+        }
+        HubAction::Quit => {
+            crate::place::log("quit from the control center");
+            cleanup_before_exit();
+            std::process::exit(0);
+        }
+    }
+}
+
+fn drain_island_commands() {
+    let cmds: Vec<UiCommand> = {
+        let mut q = ui().commands.lock().unwrap();
+        q.drain(..).collect()
+    };
+    for cmd in cmds {
+        match cmd {
+            UiCommand::MicTap(twice) => tapped(twice),
+            UiCommand::Stop => emergency_stop(),
+            UiCommand::MenuAt(x, y) => {
+                menu_at(HWND(ui().tray.load(Ordering::Relaxed) as *mut _), Some((x, y)));
+            }
+            UiCommand::Placed(pos) => set(|s| s.island_pos = pos),
+            UiCommand::AnswerApproval(id, yes) => answer_approval(id, yes),
+            UiCommand::HubAction(act) => handle_hub_action(act),
+            UiCommand::ReplyHover(paused) => {
+                ui().shown.lock().unwrap().bubble.set_paused(paused, monotonic());
+                island::refresh();
+            }
+        }
+    }
 }
 
 fn set_mouse_guard(mode: MouseGuard) {
@@ -767,6 +1104,7 @@ fn hotkey_action_title(action: HotkeyAction) -> String {
         HotkeyAction::Listen => lang::tr("Toggle listening", &[]),
         HotkeyAction::Stop => lang::tr("Emergency stop", &[]),
         HotkeyAction::Panel => lang::tr("Show or hide panel", &[]),
+        HotkeyAction::Quick => lang::tr("Quick text input", &[]),
     }
 }
 
@@ -931,6 +1269,7 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
         );
         add(MF_STRING, ID_STOP, &lang::tr("Stop what is under way", &[]));
         add(MF_SEPARATOR, 0, "");
+        add(MF_STRING, ID_QUICK, &lang::tr("Quick text input…", &[]));
         add(
             MF_STRING,
             ID_PANEL,
@@ -995,6 +1334,12 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
                 ID_HK_PANEL,
                 &HSTRING::from(item_label(HotkeyAction::Panel, "Show or hide panel: {keys}")),
             );
+            let _ = AppendMenuW(
+                hk_sub,
+                MF_STRING,
+                ID_HK_QUICK,
+                &HSTRING::from(item_label(HotkeyAction::Quick, "Quick text input: {keys}")),
+            );
             let _ = AppendMenuW(hk_sub, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(
                 hk_sub,
@@ -1038,6 +1383,7 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
                 ui().trigger.lock().unwrap().capturing = true;
             }
             ID_RESET_TRIGGER => set_keys(vec![RIGHT_CTRL]),
+            ID_QUICK => quick::open(),
             ID_PANEL => set_panel_shown(!panel::shown()),
             ID_ISLAND => set_island_shown(!island::shown()),
             ID_GUARD_RELAXED => set_mouse_guard(MouseGuard::Relaxed),
@@ -1046,6 +1392,7 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
             ID_HK_LISTEN => edit_hotkey(HotkeyAction::Listen),
             ID_HK_STOP => edit_hotkey(HotkeyAction::Stop),
             ID_HK_PANEL => edit_hotkey(HotkeyAction::Panel),
+            ID_HK_QUICK => edit_hotkey(HotkeyAction::Quick),
             ID_HK_RESET => reset_hotkeys(),
             n if n >= FIRST_ACT && n - FIRST_ACT < acts.len() => act(&agent, &acts[n - FIRST_ACT]),
             ID_QUIT => {
@@ -1122,6 +1469,7 @@ fn handle_hotkey(id: i32) {
         }
         HotkeyAction::Stop => emergency_stop(),
         HotkeyAction::Panel => set_panel_shown(!panel::shown()),
+        HotkeyAction::Quick => quick::toggle(),
     }
 }
 
@@ -1133,12 +1481,22 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let event = (l.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP {
                 menu(hwnd);
-            } else if event == WM_LBUTTONUP {               // a double click is two of these
-                let click = ui().clicks.lock().unwrap().tap(monotonic());
-                tapped(click == Outcome::Twice);
+            } else if event == WM_LBUTTONUP {
+                // Humanized tray click: softly wake hidden/dormant island first; otherwise toggle listening.
+                if !island::shown() || island::is_dormant() {
+                    if !island::shown() {
+                        set(|s| s.island = Some(true));
+                    }
+                    island::wake();
+                    post(&ui().overlay, WM_SHOWN, 0);
+                } else {
+                    let click = ui().clicks.lock().unwrap().tap(monotonic());
+                    tapped(click == Outcome::Twice);
+                }
             }
         }
         WM_HOTKEY => handle_hotkey(w.0 as i32),
+        WM_ISLAND_CMD => drain_island_commands(),
         WM_CLEANUP => {
             cleanup_on_ui_thread();
         }
@@ -1194,6 +1552,10 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 fn seen_key(vk: u16, down: bool) {
+    // Allow natural typing & Microsoft Pinyin IME inside the Quick Text Input bar without triggering takeover.
+    if quick::is_focused() {
+        return;
+    }
     let u = ui();
     let Some(agent) = u.agent.get() else { return };
     let now = monotonic();
@@ -1212,6 +1574,7 @@ fn seen_key(vk: u16, down: bool) {
                 return;                                 // a modifier alone changes nothing on the screen
             }
             u.takeover.bump();
+            fade_overlay_on_takeover();
             if vk == 0x1B {
                 agent.hand.escaped(now);
                 post(&u.tray, WM_ESCAPE, 0);
@@ -1235,7 +1598,13 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 fn seen_mouse(event: u32, pt: POINT) {
     let u = ui();
     let Some(agent) = u.agent.get() else { return };
+    // Lock-free proximity wake & Ctrl click-through update on the dedicated island thread.
+    island::on_pointer_move(pt.x, pt.y);
+    if quick::contains_point(pt.x, pt.y) {
+        return;
+    }
     if island::contains_point(pt.x, pt.y) {
+        island::hand_back();
         return; // clicking or dragging the Dynamic Island itself never counts as external user takeover
     }
     if panel::contains(pt.x, pt.y) {
@@ -1253,8 +1622,12 @@ fn seen_mouse(event: u32, pt: POINT) {
             }
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if matches!(event, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+                island::close_hub_if_open();
+            }
             let _ = u.motion.lock().unwrap().on_press(Some(pos), now);
             u.takeover.bump();
+            fade_overlay_on_takeover();
             agent.hand.moved(true);
         }
         _ => {}
@@ -1335,6 +1708,7 @@ fn cleanup_on_ui_thread() {
     CANVAS.with(|c| {
         *c.borrow_mut() = None; // drops Dib, releasing HDC and HBITMAP
     });
+    quick::destroy();
     island::destroy();
     panel::destroy();
 }
@@ -1417,7 +1791,7 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         // Windows would take it for by its size, holding back every app's notifications.
         let _ = SetPropW(overlay, w!("NonRudeHWND"), Some(HANDLE(1 as *mut _)));
         let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
-        SetTimer(Some(overlay), OVERLAY_TIMER, OVERLAY_IDLE_MS, None);
+        // Overlay is purely event-driven: no idle timer started at boot.
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
         // Register Win32 global hotkeys (never falls back to WH_KEYBOARD_LL on conflict).
@@ -1478,7 +1852,7 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
     }));
     let (shows, place, shows_island, island_pos) = {
         let s = u.settings.lock().unwrap();
-        (s.panel, s.place, s.shows_island(), s.island_pos)
+        (s.shows_panel(), s.place, s.shows_island(), s.island_pos)
     };
     panel::create(
         place,
@@ -1488,14 +1862,18 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         },
     );
     panel::show(shows);
+    quick::create(quick::Asks { submit: submit_typed });
     island::create(
         island_pos,
         island::Asks {
             snapshot: island_snapshot,
-            mic_tap: tapped,
-            stop: emergency_stop,
-            menu_at: |x, y| menu_at(HWND(ui().tray.load(Ordering::Relaxed) as *mut _), Some((x, y))),
-            placed: |pos| set(|s| s.island_pos = pos),
+            mic_tap: |twice| enqueue_cmd(UiCommand::MicTap(twice)),
+            stop: || enqueue_cmd(UiCommand::Stop),
+            menu_at: |x, y| enqueue_cmd(UiCommand::MenuAt(x, y)),
+            placed: |pos| enqueue_cmd(UiCommand::Placed(pos)),
+            answer_approval: |id, yes| enqueue_cmd(UiCommand::AnswerApproval(id, yes)),
+            hub_action: |act| enqueue_cmd(UiCommand::HubAction(act)),
+            reply_hover: |paused| enqueue_cmd(UiCommand::ReplyHover(paused)),
         },
     );
     island::show(shows_island);

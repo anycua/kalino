@@ -76,8 +76,12 @@ fn state_transitions_and_target_sizes() {
     // 5. Replying expands vertically (320..=460 x 56..=98)
     let reply_frame = BubbleFrame {
         text: "第一行回复内容\n第二行补充说明\n第三行收尾提示".into(),
+        full_text: "第一行回复内容\n第二行补充说明\n第三行收尾提示".into(),
         alpha: 1.0,
         fading: false,
+        remaining: 4.0,
+        final_progress: None,
+        paused: false,
     };
     let mut rep_inp = base_inputs();
     rep_inp.reply = Some(&reply_frame);

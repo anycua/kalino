@@ -349,13 +349,13 @@ impl Net {
 
     /// Run the session on these inputs and hand its outputs to `read`; `stop` ends the run early from elsewhere.
     pub fn run<T>(&self, inputs: Inputs<'_>, stop: Option<&Arc<RunOptions>>,
-                  read: impl FnOnce(&SessionOutputs<'_>) -> Result<T, String>) -> Result<T, String> {
+                  read: impl FnOnce(&mut SessionOutputs<'_>) -> Result<T, String>) -> Result<T, String> {
         let mut session = self.session.lock().unwrap_or_else(|p| p.into_inner());
-        let out = match stop {
+        let mut out = match stop {
             Some(ro) => session.run_with_options(inputs, &**ro),
             None => session.run(inputs),
         }.map_err(|e| e.to_string())?;
-        read(&out)
+        read(&mut out)
     }
 
     /// The size the graph gives a dimension of an input or output, if it gives one.

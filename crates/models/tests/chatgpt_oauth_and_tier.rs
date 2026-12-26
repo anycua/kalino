@@ -83,18 +83,48 @@ fn unauthorized_tier_is_not_downgraded_or_refreshed() {
 fn logout_interrupts_an_active_connection_and_retires_the_pool() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/", listener.local_addr().unwrap());
-    let client = Arc::new(ChatGPTClient::new("test", Arc::new(Grant), Arc::new(Sockets::new(&url, 1))));
+    let mut client = ChatGPTClient::new("test", Arc::new(Grant), Arc::new(Sockets::new(&url, 1)));
+    client.timeout = 5.0;
+    let client = Arc::new(client);
     let worker = client.clone();
     let request = thread::spawn(move || worker.send(&fast(), None, None));
     let (stream, _) = listener.accept().unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut ws = tungstenite::accept(stream).unwrap();
     ws.read().unwrap();
+    // Keep the peer open, and let the worker enter recv before logout.
+    thread::sleep(Duration::from_millis(60));
+    let began = std::time::Instant::now();
     client.disconnect();
+    assert!(matches!(request.join().unwrap(), Err(Error::SignIn(_))));
+    assert!(began.elapsed() < Duration::from_secs(1), "logout took {:?}", began.elapsed());
     assert!(ws.read().is_err());
-    assert!(request.join().unwrap().is_err());
     assert_eq!(client.sockets.counts(), (0, 0));
     assert!(matches!(client.send(&fast(), None, None), Err(Error::SignIn(_))));
+}
+
+#[test]
+fn logout_interrupts_tls_and_websocket_handshakes() {
+    use std::io::Read;
+    for scheme in ["wss", "ws"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("{scheme}://{}/", listener.local_addr().unwrap());
+        let mut client = ChatGPTClient::new("test", Arc::new(Grant), Arc::new(Sockets::new(&url, 1)));
+        client.timeout = 5.0;
+        let client = Arc::new(client);
+        let worker = client.clone();
+        let request = thread::spawn(move || worker.send(&fast(), None, None));
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        // Withhold ServerHello or the HTTP upgrade, keeping the peer connected.
+        assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+        thread::sleep(Duration::from_millis(60));
+        let began = std::time::Instant::now();
+        client.disconnect();
+        assert!(matches!(request.join().unwrap(), Err(Error::SignIn(_))));
+        assert!(began.elapsed() < Duration::from_secs(1), "{scheme} logout took {:?}", began.elapsed());
+        assert_eq!(client.sockets.counts(), (0, 0));
+    }
 }
 
 #[test]

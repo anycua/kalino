@@ -1,10 +1,10 @@
 //! OpenAI-compatible transcription. One take owns one completed utterance.
 use kalino_models::api::{self, Stop};
-use kalino_voice::{asr::Failed, gateway::Take};
+use kalino_voice::{asr::Failed, gateway::{Take, MAX_PCM}};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_PCM: usize = 120 * 16000 * 2;
+const MAX_RESPONSE: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
@@ -18,7 +18,8 @@ impl Config {
     pub fn endpoint(&self) -> Result<String, String> {
         let mut u = api::split(self.url.trim());
         if !matches!(u.scheme.as_str(), "http" | "https") || u.hostname().is_none()
-            || u.username().is_some() || self.url.chars().any(char::is_whitespace) {
+            || u.username().is_some() || u.port().is_err() || self.url.contains(['\\', '#'])
+            || self.url.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("STT requires an HTTP(S) URL without credentials".into());
         }
         let path = u.path.trim_end_matches('/');
@@ -29,8 +30,14 @@ impl Config {
     }
 
     pub fn notice(&self) -> String {
-        kalino_base::lang::tr("Speech audio and hotwords go to {host} after each turn.",
+        let message = if self.audio_only() { "Speech audio goes to {host} after each turn." }
+                      else { "Speech audio and hotwords go to {host} after each turn." };
+        kalino_base::lang::tr(message,
             &[("host", api::split(&self.url).hostport())])
+    }
+
+    fn audio_only(&self) -> bool {
+        api::split(&self.url).hostname().as_deref() == Some("api.siliconflow.cn")
     }
 }
 
@@ -58,6 +65,7 @@ impl OpenAiSttTake {
         let language = match config.language.as_deref().unwrap_or(language) {
             "Chinese" => "zh", "English" => "en", "auto" => "", other => other,
         };
+        let (prompt, language) = if config.audio_only() { ("", "") } else { (prompt, language) };
         Ok(Self {
             endpoint: config.endpoint()?,
             model: if config.model.is_empty() { "whisper-1".into() } else { config.model.clone() },
@@ -75,7 +83,8 @@ impl OpenAiSttTake {
         let boundary = format!("kalino{:x}", std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         let mut data = Vec::with_capacity(pcm.len() + 1024);
-        for (name, value) in [("model", &self.model), ("language", &self.language), ("prompt", &self.prompt)] {
+        let lang_field = if self.model == "gpt-transcribe" { "languages[]" } else { "language" };
+        for (name, value) in [("model", &self.model), (lang_field, &self.language), ("prompt", &self.prompt)] {
             if !value.is_empty() {
                 data.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());
             }
@@ -100,8 +109,21 @@ impl OpenAiSttTake {
         let (url, stop, timeout) = (self.endpoint.clone(), self.stop.clone(), self.timeout);
         let began = Instant::now();
         std::thread::spawn(move || {
-            let answer = api::request_under(&url, Some(&data), &headers, timeout.as_secs_f64(), 0,
-                                            "application/json", Some(&stop)).and_then(|mut a| a.bytes());
+            let answer = api::post_once_under(&url, &data, &headers, timeout.as_secs_f64(), &stop).and_then(|mut a| {
+                if !(200..300).contains(&a.status) {
+                    return Err(api::Error::Broken(format!("HTTP {}", a.status)));
+                }
+                let mut result = Vec::new();
+                let mut chunk = [0; 8192];
+                loop {
+                    let n = a.read(&mut chunk)?;
+                    if n == 0 { return Ok(result); }
+                    if result.len() + n > MAX_RESPONSE {
+                        return Err(api::Error::Broken("STT response exceeds 1 MiB".into()));
+                    }
+                    result.extend_from_slice(&chunk[..n]);
+                }
+            });
             let _ = tx.send(answer);
         });
         loop {
@@ -141,7 +163,7 @@ impl Take for OpenAiSttTake {
     fn cancel(&self, n: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 = state.0.max(n);
-        if state.1 == Some(n) { self.stop.set(); }
+        if state.1.is_some_and(|active| active <= n) { self.stop.set(); }
     }
 
     fn decode(&self, n: u64, last: bool) -> Result<String, Failed> {

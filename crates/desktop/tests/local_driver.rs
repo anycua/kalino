@@ -122,6 +122,7 @@ fn background_only() {
     let (name, p) = cua::request("cua_act", &a).unwrap();
     assert_eq!(name, "run_steps");
     assert_eq!(p["delivery_mode"], "background");
+    assert_eq!(p["foreground_fallback"], false);
     assert_eq!(
         p["steps"][0],
         json!({"click":{"element_token":"snapshot:4"}})
@@ -132,11 +133,26 @@ fn background_only() {
     a["window_id"] = json!(0);
     assert_eq!(cua::request("cua_inspect", &a).unwrap().0, "list_windows");
 }
+#[test]
+fn driver_output_redacts_passwords_images_and_error_payloads() {
+    let v = json!({"content":[{"type":"text","text":"SECRET"}],
+        "structuredContent":{"snapshot_id":"s","rows":[{"role":"Edit","index":9,
+        "is_password":true,"value":"SECRET","name":"SECRET","children":[{"text":"SECRET"}]},
+        {"type":"image","data":"SECRET"}]}});
+    let safe = cua::result(&v.to_string()).unwrap();
+    assert!(safe.contains("s:9") && !safe.contains("SECRET"));
+    for err in [json!({"error":"SECRET"}), json!({"refusal":{"detail":"SECRET"}}),
+                json!({"structuredContent":{"ok":false,"text":"SECRET"}})] {
+        assert!(!cua::result(&err.to_string()).unwrap_err().contains("SECRET"));
+    }
+}
 #[cfg(windows)]
 #[test]
 fn powershell_limits() {
     use std::time::Duration;
-    for url in ["file:///a", "javascript:evil", "https://", "https://x\nfoo"] {
+    for url in ["file:///a", "javascript:evil", "https://", "https://x\nfoo", "ms-msdt:example",
+                "shell:AppsFolder", "https://@example.com/", "https://:443/", "https://example.com\0",
+                "http://example.com\\a"] {
         assert!(local_tools::execute("open_url", &json!({"url":url})).is_err());
     }
     assert!(

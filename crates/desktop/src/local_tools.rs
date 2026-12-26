@@ -1,7 +1,7 @@
 //! Local Windows only. The engine checks consent before entering this module.
 use serde_json::Value;
 use std::{
-    io::Read,
+    io::{Read, Write},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
@@ -19,12 +19,20 @@ pub fn hidden(program: &str) -> Command {
 }
 
 pub fn bounded(cmd: &mut Command, timeout: Duration, limit: usize) -> Result<String, String> {
+    bounded_input(cmd, timeout, limit, None)
+}
+
+pub(crate) fn bounded_input(cmd: &mut Command, timeout: Duration, limit: usize, input: Option<Vec<u8>>) -> Result<String, String> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
+    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
+        // Never let a daemon that stops consuming input block the deadline.
+        thread::spawn(move || { let _ = pipe.write_all(&bytes); });
+    }
     let (tx, rx) = mpsc::channel();
     let pipes: [Box<dyn Read + Send>; 2] = [
         Box::new(child.stdout.take().unwrap()),
@@ -39,7 +47,7 @@ pub fn bounded(cmd: &mut Command, timeout: Duration, limit: usize) -> Result<Str
                 if n == 0 {
                     break;
                 }
-                out.extend_from_slice(&buf[..n.min((limit + 1).saturating_sub(out.len()))]);
+                out.extend_from_slice(&buf[..n.min(limit.saturating_add(1).saturating_sub(out.len()))]);
             }
             let cut = out.len() > limit;
             out.truncate(limit);
@@ -61,6 +69,8 @@ pub fn bounded(cmd: &mut Command, timeout: Duration, limit: usize) -> Result<Str
                 {
                     let _ = hidden("taskkill.exe")
                         .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
                         .status();
                 }
                 let _ = child.kill();
@@ -77,7 +87,7 @@ pub fn bounded(cmd: &mut Command, timeout: Duration, limit: usize) -> Result<Str
         parts[i] = s;
     }
     if status.success() {
-        Ok(parts[0].clone())
+        Ok(std::mem::take(&mut parts[0]))
     } else {
         Err(format!("{status}: {} {}", parts[1], parts[0]))
     }
@@ -100,8 +110,8 @@ pub fn execute(kind: &str, args: &Value) -> Result<String, String> {
                 .strip_prefix("https://")
                 .or_else(|| url.strip_prefix("http://"))
                 .ok_or("HTTP(S) only")?;
-            if rest.starts_with(['/', '?', '#'])
-                || rest.is_empty()
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() || authority.starts_with(':') || authority.contains('@')
                 || url.contains(['\\', '"'])
                 || url.chars().any(|c| c.is_whitespace() || c.is_control())
             {

@@ -93,7 +93,13 @@ fn settings_hotkeys_backward_compatible_and_detects_conflicts() {
     // Legacy settings without `hotkeys` field get safe defaults
     let legacy = Settings::of(&json!({"panel": false}));
     assert_eq!(legacy.hotkeys, HotkeyConfig::default());
-    assert!(!legacy.panel);
+    assert_eq!(legacy.panel, Some(false));
+    assert!(!legacy.shows_panel());
+
+    // Missing `panel` defaults to hidden (pure Dynamic Island mode)
+    let fresh = Settings::of(&json!({}));
+    assert_eq!(fresh.panel, None);
+    assert!(!fresh.shows_panel());
 
     // Invalid entry falls back to default while valid custom entries are preserved & normalized
     let custom = Settings::of(&json!({
@@ -116,6 +122,7 @@ fn settings_hotkeys_backward_compatible_and_detects_conflicts() {
         listen: "Ctrl+Alt+K".into(),
         stop: DEFAULT_STOP.into(),
         panel: "Ctrl+Alt+K".into(),
+        quick: kalino_agent::hotkey::DEFAULT_QUICK.into(),
     };
     assert_eq!(dup.conflicts(), vec![(HotkeyAction::Listen, HotkeyAction::Panel)]);
 }
@@ -293,6 +300,7 @@ fn from_key_event_builds_validates_and_checks_conflicts() {
         listen: "F8".into(),
         stop: "Pause".into(),
         panel: "Alt+Q".into(),
+        quick: "Ctrl+Alt+Enter".into(),
     };
     assert_eq!(cfg.conflict_for(HotkeyAction::Listen, f8), None);
     assert_eq!(cfg.conflict_for(HotkeyAction::Panel, f8), Some(HotkeyAction::Listen));

@@ -6,6 +6,12 @@ fn speech_only_noise() {
     }
     for t in [
         "好",
+        "对",
+        "可以",
+        "继续",
+        "不要",
+        "嗯，停！",
+        "好的。",
         "停",
         "不",
         "7",
@@ -20,6 +26,13 @@ fn speech_only_noise() {
         polished("打开,github 3.5 可以吗?", &["GitHub".into()]),
         "打开，GitHub 3.5 可以吗？"
     );
+}
+#[test]
+fn mixed_hotwords_are_bounded_before_prompting() {
+    let prompt = context(["西电，语音、识别", "GitHub", "github", "西电"]);
+    assert_eq!(hotwords(&prompt), ["西电", "语音", "识别", "GitHub"]);
+    let names = (0..100).map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(hotwords(&context(names.iter().map(String::as_str))), names[..HOT_LIMIT]);
 }
 #[test]
 fn partial_budget() {

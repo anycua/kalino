@@ -1,4 +1,4 @@
-//! The recognizer: Qwen3-ASR-0.6B as sherpa-onnx exports it.
+//! The recognizer: Qwen3-ASR with dynamic or fixed-size decoder caches.
 //!
 //! An utterance is decoded again whenever STEP seconds of new audio have come and the last decode is done; the one
 //! after the speaker has finished is the final. The front end works on BLOCK-frame blocks of log-mel features, each
@@ -8,7 +8,7 @@
 //! context's hotwords, and a recitation of the context is cut.
 
 use crate::bpe::Bpe;
-use crate::mel::{samples, Mel, HOP, N_FFT, SR};
+use crate::mel::{Mel, HOP, N_FFT, SR};
 use crate::models::{model, Model};
 use crate::onnx::{floats, ExecutionBackend, Inputs, Net};
 use std::path::{Path, PathBuf};
@@ -168,7 +168,8 @@ impl Kv {
 
 /// The model, loaded once and shared by every utterance.
 pub struct Qwen3Asr {
-    audio_width: usize,
+    empty_audio: Tensor<f32>,
+    cache_rows: Option<usize>,
     pub metrics: bool,
     conv: Net,
     encoder: Net,
@@ -245,16 +246,20 @@ impl Qwen3Asr {
             net.size(name, dim).ok_or_else(|| format!("the recognizer's graph does not size {name}"))
         };
         let (heads, dim) = (size(&decoder, "cache_key_0", 2)?, size(&decoder, "cache_key_0", 3)?);
+        let cache_rows = decoder.size("cache_key_0", 1);
         let vocab = size(&decoder, "logits", 2)?;
         let wide = size(&conv, "conv_output", 2).or_else(|_| size(&encoder, "input_features", 2))?;
-        let audio_width = decoder.size("audio_features", 2).or_else(|| encoder.size("audio_features", 2)).unwrap_or(1024);
+        let enc_width = encoder.size("audio_features", 2);
+        let dec_width = decoder.size("audio_features", 2);
+        if enc_width.zip(dec_width).is_some_and(|(a, b)| a != b) {
+            return Err("encoder and decoder audio_features widths do not match".into());
+        }
+        let audio_width = dec_width.or(enc_width).unwrap_or(1024);
+        let empty_audio = Tensor::from_array(([1usize, 1, audio_width], vec![0f32; audio_width]))
+            .map_err(|e| e.to_string())?;
         let metrics = std::env::var("KALINO_VOICE_METRICS").as_deref() == Ok("1");
-        Ok(Qwen3Asr { audio_width, metrics, conv, encoder, decoder, layers, heads, width: heads * dim, vocab, wide, tok,
+        Ok(Qwen3Asr { empty_audio, cache_rows, metrics, conv, encoder, decoder, layers, heads, width: heads * dim, vocab, wide, tok,
                       tokens: Tokens::of(&m), mel: Mel::new(BINS), prompts: Mutex::new(Vec::new()) })
-    }
-
-    fn nothing(&self) -> Result<Tensor<f32>, String> {
-        Tensor::from_array((vec![1usize, 1, self.audio_width], vec![0f32; self.audio_width])).map_err(|e| e.to_string())
     }
 
     pub fn ids(&self, text: &str) -> Vec<u32> {
@@ -294,15 +299,13 @@ impl Qwen3Asr {
     pub fn run(&self, ids: &[u32], audio: Option<&Tensor<f32>>, kv: &mut Kv, pos: usize, from: usize,
                stop: Option<&Arc<RunOptions>>) -> Result<Vec<f32>, String> {
         let n = ids.len();
+        let keep = self.cache_rows.unwrap_or(pos.max(1));
+        if self.cache_rows.is_some_and(|limit| pos + n > limit) {
+            return Err(format!("decoder cache limited to {keep} tokens; shorten the recording or context"));
+        }
+        if pos != 0 { kv.room(keep, pos); }
         let e = |e: ort::Error| e.to_string();
-        let nothing;
-        let audio = match audio {
-            Some(a) => a,
-            None => {
-                nothing = self.nothing()?;
-                &nothing
-            }
-        };
+        let audio = audio.unwrap_or(&self.empty_audio);
         let ints = |shape: Vec<usize>, v: Vec<i64>| Tensor::from_array((shape, v)).map_err(e);
         let mut inputs: Inputs = vec![
             ("input_ids".into(), ints(vec![1, n], ids.iter().map(|&i| i as i64).collect())?.into()),
@@ -310,30 +313,34 @@ impl Qwen3Asr {
             ("attention_mask".into(), ints(vec![1, n], vec![1; n])?.into()),
             ("cache_position".into(), ints(vec![n], (pos..pos + n).map(|p| p as i64).collect())?.into()),
         ];
-        let keep = pos.max(1);                 // the graph reads rows before cache_position[0] (at least one)
+        // Some exports have a fixed 1024-row cache. For prompt prefill all
+        // layers can read the same zeros, keeping the saved prompt compact.
+        let empty = if pos == 0 { vec![0f32; keep * self.width] } else { vec![] };
         let (heads, dim) = (self.heads, self.width / self.heads);
-        for i in 0..self.layers {
-            for (j, kind) in ["key", "value"].iter().enumerate() {
-                let buf = &kv.bufs[2 * i + j][..keep * self.width];
-                let t = ort::value::TensorRef::from_array_view((vec![1usize, keep, heads, dim], buf)).map_err(e)?;
-                inputs.push((format!("cache_{kind}_{i}").into(), t.into()));
-            }
+        inputs.reserve(2 * self.layers);
+        let mut names = Vec::with_capacity(2 * self.layers);
+        for (slot, buf) in kv.bufs.iter().enumerate() {
+            let prefix: &[f32] = if pos == 0 { &empty } else { &buf[..keep * self.width] };
+            let t = ort::value::TensorRef::from_array_view(([1usize, keep, heads, dim], prefix)).map_err(e)?;
+            let (kind, i) = (["key", "value"][slot % 2], slot / 2);
+            inputs.push((format!("cache_{kind}_{i}").into(), t.into()));
+            names.push(format!("{kind}_delta_{i}"));
         }
-        let width = self.width;
-        let layers = self.layers;
         let vocab = self.vocab;
-        let mut deltas: Vec<Vec<f32>> = Vec::with_capacity(2 * layers);
-        let logits = self.decoder.run(inputs, stop, |out| {
-            for i in 0..layers {
-                for kind in ["key", "value"] {
-                    deltas.push(floats(out, &format!("{kind}_delta_{i}"))?.1.to_vec());
-                }
+        // Retain the ORT outputs until the input views are released. Copy
+        // each delta directly to its destination, without per-layer staging.
+        let (logits, deltas) = self.decoder.run(inputs, stop, |out| {
+            let mut deltas: Vec<Tensor<f32>> = Vec::with_capacity(names.len());
+            for name in names {
+                deltas.push(out.remove(&name).ok_or_else(|| format!("missing {name}"))?.downcast().map_err(e)?);
             }
             let (_, all) = floats(out, "logits")?;
-            Ok(all[from * vocab..n * vocab].to_vec())
+            Ok((all.get(from * vocab..n * vocab).ok_or("short decoder logits")?.to_vec(), deltas))
         })?;
-        for (b, d) in kv.bufs.iter_mut().zip(&deltas) {
-            b[pos * width..(pos + n) * width].copy_from_slice(&d[..n * width]);
+        for (buf, delta) in kv.bufs.iter_mut().zip(deltas) {
+            let (_, data) = delta.try_extract_tensor::<f32>().map_err(e)?;
+            let dest = &mut buf[pos * self.width..(pos + n) * self.width];
+            dest.copy_from_slice(data.get(..dest.len()).ok_or("short decoder cache delta")?);
         }
         Ok(logits)
     }
@@ -346,6 +353,9 @@ impl Qwen3Asr {
         let t = self.tokens;
         let ids: Vec<u32> = [vec![t.im_start], self.ids(&format!("system\n{context}")), vec![t.im_end],
                              self.ids("\n"), vec![t.im_start], self.ids("user\n"), vec![t.audio_start]].concat();
+        if self.cache_rows.is_some_and(|limit| ids.len() >= limit) {
+            return Err("context too long for the decoder cache".into());
+        }
         let mut kv = self.kv(ids.len());
         self.run(&ids, None, &mut kv, 0, ids.len(), None)?;
         let kv = Arc::new(kv);
@@ -370,7 +380,7 @@ struct State {
 /// decode reads the audio as it stood when it began.
 pub struct Spoken {
     model: Arc<Qwen3Asr>,
-    pcm: Mutex<Vec<i16>>,
+    pcm: Mutex<Vec<u8>>,
     decoded: AtomicUsize,                // samples the last decode began with
     interval: AtomicUsize,
     prompt_len: usize,
@@ -388,7 +398,7 @@ pub const KEPT: u64 = u64::MAX;
 impl Spoken {
     pub fn new(model: Arc<Qwen3Asr>, context: &str, language: &str) -> Result<Spoken, String> {
         let (prompt_len, prefix) = model.prompt(context)?;
-        let mut kv = model.kv(prompt_len + 256);
+        let mut kv = model.kv(model.cache_rows.unwrap_or(prompt_len + 256));
         for (mine, theirs) in kv.bufs.iter_mut().zip(&prefix.bufs) {
             mine[..prompt_len * model.width].copy_from_slice(&theirs[..prompt_len * model.width]);
         }
@@ -416,11 +426,11 @@ impl Spoken {
     /// Add 16 kHz mono 16-bit little-endian audio.
     pub fn add(&self, pcm: &[u8]) {
         let mut all = self.pcm.lock().unwrap();
-        all.extend(samples(pcm));
+        all.extend_from_slice(pcm);
     }
 
     pub fn samples(&self) -> usize {
-        self.pcm.lock().unwrap().len()
+        self.pcm.lock().unwrap().len() / 2
     }
 
     /// Whether a partial decode would see enough new audio.
@@ -460,7 +470,8 @@ impl Spoken {
         if self.voided(n) {                      // asked after `running` is set: a cancel meanwhile found one or the other
             return Err(Failed::Cancelled);
         }
-        let x: Vec<f32> = self.pcm.lock().unwrap().iter().map(|&s| s as f32 / 32768.0).collect();
+        let x: Vec<f32> = self.pcm.lock().unwrap().as_chunks::<2>().0.iter()
+            .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0).collect();
         self.decoded.store(x.len(), Ordering::SeqCst);
         if x.len() < N_FFT {
             return Ok(if last { self.model.text(&st.draft) } else { String::new() });
@@ -479,30 +490,37 @@ impl Spoken {
             .collect();
         let start = self.prompt_len;
         let at = start + ids.len();              // the position of the transcript's first token
-        st.kv.room(at + st.draft.len().max(most) + 8, start);
-        let draft: Vec<u32> = st.draft[..st.draft.len().min(most)].to_vec();
+        if m.cache_rows.is_none() {
+            st.kv.room(at + st.draft.len().max(most) + 8, start);
+        }
+        // A previous partial can occupy more cache than is left after new audio.
+        let draft_limit = m.cache_rows.map_or(most, |rows| rows.saturating_sub(at).min(most));
+        let draft = &st.draft[..st.draft.len().min(draft_limit)];
         let fixed = if last || (x.len() as f64) < UNFIXED * SR as f64 {
             0
         } else {
-            m.tok.whole(&draft, draft.len().saturating_sub(ROLLBACK))
+            m.tok.whole(draft, draft.len().saturating_sub(ROLLBACK))
         };
         // rows[k] scores token k; the draft goes in a batch of its own: beside the audio's its scores are coarser still
         // (settled)
         let mut rows = vec![m.run(&ids, Some(&audio), &mut st.kv, start, ids.len() - 1, Some(stop))?];
         if !draft.is_empty() {
-            rows.extend(m.run(&draft, None, &mut st.kv, at, 0, Some(stop))?.chunks(m.vocab).map(<[f32]>::to_vec));
+            rows.extend(m.run(draft, None, &mut st.kv, at, 0, Some(stop))?.chunks(m.vocab).map(<[f32]>::to_vec));
         }
         let mut alone = |k: usize| m.run(&[draft[k - 1]], None, &mut st.kv, at + k - 1, 0, Some(stop));
-        let kept = settled(&draft, &mut rows, fixed, if last { Some(&mut alone) } else { None })?;
+        let kept = settled(draft, &mut rows, fixed, if last { Some(&mut alone) } else { None })?;
         let mut out: Vec<u32> = draft[..kept].to_vec();
         rows.truncate(kept + 1);
         let mut next = argmax(rows.last().unwrap());
         let t = m.tokens;
-        while next != t.im_end && next != t.eot && out.len() < most && recited(&m.text(&out), &self.words).is_empty() {
+        let rescore = last && !self.hot.is_empty();
+        if !rescore { rows.clear(); }
+        while next != t.im_end && next != t.eot && out.len() < most &&
+            (self.words.len() < crate::words::ECHO || recited(&m.text(&out), &self.words).is_empty()) {
             out.push(next);
             let row = m.run(&[next], None, &mut st.kv, at + out.len() - 1, 0, Some(stop))?;
             next = argmax(&row);
-            rows.push(row);
+            if rescore { rows.push(row); }
         }
         let text = m.text(&out);
         let cut = recited(&text, &self.words);
@@ -519,10 +537,11 @@ impl Spoken {
             out.truncate(kept);
             rows.truncate(kept + 1);
         }
-        if last && !self.hot.is_empty() {
+        if rescore {
             out = self.hotwords(st, out, &rows, at, stop)?;
         }
-        let text = if cut.is_empty() { m.text(&out) } else { unrecited(&(m.text(&out) + &tail), &self.words) };
+        let text = if !cut.is_empty() { unrecited(&(m.text(&out) + &tail), &self.words) }
+                   else if rescore { m.text(&out) } else { text };
         st.draft = out;
         if m.metrics {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
@@ -557,7 +576,7 @@ impl Spoken {
                 Ok(data[..conv_tokens(n) * shape[2]].to_vec())
             })
         };
-        let mut parts: Vec<f32> = Vec::new();
+        let mut parts = Vec::with_capacity(conv_tokens(frames) * m.wide);
         for c in 0..st.raw.len() {
             let raw = &st.raw[c];
             if c < st.convs.len() {
@@ -583,8 +602,12 @@ impl Spoken {
                                   ("feature_attention_mask".into(), mask.into())];
         let encoded = Instant::now();
         m.encoder.run(inputs, Some(stop), |out| {
-            let (shape, data) = floats(out, "audio_features")?;
-            Tensor::from_array((shape, data.to_vec())).map(|t| (t, encoded)).map_err(|e| e.to_string())
+            let audio: Tensor<f32> = out.remove("audio_features").ok_or("no output audio_features")?
+                .downcast().map_err(|e| e.to_string())?;
+            if audio.shape().len() != 3 || audio.shape()[2] != m.empty_audio.shape()[2] {
+                return Err("unexpected encoder audio_features shape".into());
+            }
+            Ok((audio, encoded))
         })
     }
 
@@ -615,6 +638,7 @@ impl Spoken {
                         continue;
                     }
                     let alt: Vec<u32> = out[..k].iter().chain(h).chain(&out[j..]).copied().collect();
+                    if m.cache_rows.is_some_and(|limit| at + alt.len() > limit) { continue; }
                     if alts.iter().any(|(a, _)| *a == alt) || letters(&m.text(&alt)) == written {
                         continue;
                     }

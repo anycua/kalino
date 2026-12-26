@@ -658,7 +658,10 @@ impl Sockets {
                 p.waiting -= 1;                         // and look at `stop` again
             }
         }
-        self.dial(token, timeout).inspect_err(|_| self.give(None, false, false))
+        self.dial(token, timeout).map_err(|e| {
+            self.give(None, false, false);
+            if lock(&self.pool).retired { Error::SignIn("ChatGPT signed out".into()) } else { e }
+        })
     }
 
     /// One opened in the background for a request about to come, when none is open or being opened: the first
@@ -692,7 +695,13 @@ impl Sockets {
     fn dial(&self, token: &str, timeout: f64) -> Result<Socket, Error> {
         let http = self.url.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
         let way = api::way(&http)?;
-        let conn = api::dial(&way, timeout)?;
+        let conn = api::dial_watched(&way, timeout, |tcp| {
+            let mut pool = lock(&self.pool);
+            if pool.retired { return false; }
+            pool.active.retain(|tcp| tcp.strong_count() != 0);
+            pool.active.push(Arc::downgrade(tcp));
+            true
+        })?;
         let mut ask = self.url.as_str().into_client_request()
             .map_err(|e| api::Error::Address(format!("{}: {e}", self.url)))?;
         let headers = ask.headers_mut();
@@ -809,14 +818,7 @@ impl ChatGPTClient {
         ask.insert("type".into(), json!("response.create"));
         ask.extend(body.clone());
         let out = (|| -> Result<Exchange, Error> {
-            // Logout must also interrupt a worker blocked in read(), not just close idle sockets.
-            let stream = Arc::new(s.ws.get_ref().tcp().try_clone().map_err(|e| api::Error::Broken(e.to_string()))?);
-            {
-                let mut pool = lock(&self.sockets.pool);
-                if pool.retired { return Err(Error::SignIn("ChatGPT signed out".into())); }
-                pool.active.retain(|tcp| tcp.strong_count() != 0);
-                pool.active.push(Arc::downgrade(&stream));
-            }
+            if lock(&self.sockets.pool).retired { return Err(Error::SignIn("ChatGPT signed out".into())); }
             s.ws.get_ref().set_timeout(self.timeout);
             if s.ws.send(Message::text(values::dumps(&Value::Object(ask)))).is_err() {
                 return Ok(Exchange::Closed);
@@ -875,6 +877,9 @@ impl ChatGPTClient {
             }
         })();
         self.sockets.give(Some(s), keep, apart);
+        if lock(&self.sockets.pool).retired {
+            return Err(Error::SignIn("ChatGPT signed out".into()));
+        }
         if output {
             if let Err(Error::Api(api::Error::Api(e))) = out {
                 return Ok(Exchange::FailedAfterOutput(e));
@@ -1041,13 +1046,14 @@ impl Client for ChatGPTClient {
     }
 
     fn disconnect(&self) {
-        {
+        let active = {
             let mut pool = lock(&self.sockets.pool);
             pool.retired = true;
-            for stream in pool.active.drain(..).filter_map(|tcp| tcp.upgrade()) {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
             self.sockets.turn.notify_all();
+            std::mem::take(&mut pool.active)
+        };
+        for stream in active.into_iter().filter_map(|tcp| tcp.upgrade()) {
+            api::interrupt(&stream);
         }
         self.sockets.clear();
     }

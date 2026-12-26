@@ -52,19 +52,21 @@ fn spaced(text: &str, marks: &str) -> usize {
 /// The context that names these words to the recognizer, the first HOT_LIMIT of them; empty for none.
 pub fn context<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
     let mut kept: Vec<&str> = Vec::new();
-    for w in words.into_iter().map(str::trim).filter(|w| !w.is_empty()) {
+    for w in words.into_iter().flat_map(|s| s.split(|c| marks().commas.contains(c)))
+        .map(str::trim).filter(|w| !w.is_empty()) {
         if !kept.iter().any(|s| s.eq_ignore_ascii_case(w)) {
             kept.push(w);
+            if kept.len() == HOT_LIMIT { break; }
         }
     }
-    kept.truncate(HOT_LIMIT);
     if kept.is_empty() { String::new() } else { format!("{}{}", marks().label, kept.join(", ")) }
 }
 
 /// The words a context of `context`'s form names; none for any other context.
 pub fn hotwords(context: &str) -> Vec<String> {
     let Some(rest) = context.strip_prefix(marks().label.as_str()) else { return Vec::new() };
-    rest.split(|c| marks().commas.contains(c)).map(str::trim).filter(|w| !w.is_empty()).map(String::from).collect()
+    rest.split(|c| marks().commas.contains(c)).map(str::trim).filter(|w| !w.is_empty())
+        .take(HOT_LIMIT).map(String::from).collect()
 }
 
 /// Where the text recites its context, as (start, end) byte spans to cut: runs of ECHO or more of the hotwords back

@@ -30,6 +30,13 @@ fn closed_by_default() {
         "Invoke-WebRequest x",
         "Set-Date",
         "Get-Process $(x)",
+        "Get-Process | more",
+        "Get-Process &",
+        "Get-`Process",
+        "Get-Date 2>&1",
+        "Get-Location\r\nGet-Date",
+        "Get-Date ",
+        "Get-Date\0",
     ] {
         assert!(!refuse(&shell(c), None, false, &[]).is_empty());
     }
@@ -175,5 +182,31 @@ fn approval_is_one_shot() {
             .any(|e| matches!(e,Effect::Show(s) if s.ask==Some(Value::Null))));
         assert_eq!(out.iter().any(|e|matches!(e,Effect::Dispatch(d) if d.action.window=="win" && !d.action.yes.is_empty() && d.action.args["command"]=="Write-Output hello")),yes);
         assert!(core.inline_answer(5.0.into(), &id, true).is_empty());
+    }
+}
+
+#[test]
+fn approvals_expire_on_focus_control_or_bridge_change() {
+    let mut changes = vec![
+        Event::FocusChanged(FocusChanged { t: 4.into(), app: "other".into(), window: "other".into() }),
+        Event::Link(Link { t: 4.into(), name: "bridge".into(), up: false, lease: 0 }),
+        Event::Link(Link { t: 4.into(), name: "bridge".into(), up: true, lease: 42 }),
+    ];
+    changes.extend(["pause", "stop", "cancel", "halt", "resume"].map(|kind| {
+        Event::Control(Control { t: 4.into(), kind: kind.into(), seq: 1 })
+    }));
+    for event in changes {
+        let (mut core, id) = asked();
+        let effects = core.handle(&event);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Show(s) if s.ask == Some(Value::Null))), "{event:?}");
+        assert!(core.inline_answer(5.into(), &id, true).is_empty());
+    }
+}
+
+#[test]
+fn speech_commands_survive_both_filters() {
+    for command in ["对。", "好。", "可以。", "继续。", "停。", "不要。"] {
+        assert!(!kalino_voice::words::filler(command));
+        assert!(!kalino_base::lexicon::says_nothing(command));
     }
 }

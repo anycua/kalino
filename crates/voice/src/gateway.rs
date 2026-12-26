@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use tungstenite::{Bytes, Message, WebSocket};
 
 pub const PORT: u16 = 8895;
+pub const MAX_PCM: usize = 120 * crate::mel::SR * 2;
 const POLL: Duration = Duration::from_millis(20);   // how long a read waits before a finished partial is sent
 const LAST: Duration = Duration::from_secs(1);      // how long a client may take to close once it was told
 
@@ -135,7 +136,11 @@ impl Utterance {
             Some(c) if !c.is_empty() => c.to_string(),
             _ => words::context(named),
         };
-        let take = recognizer(&context, start["language"].as_str().unwrap_or("Chinese"))?;
+        let language = start["language"].as_str().unwrap_or("Chinese");
+        if context.len() > 4096 || language.len() > 64 {
+            return Err("speech context or language too long".into());
+        }
+        let take = recognizer(&context, language)?;
         let (done, came) = mpsc::channel();
         Ok(Utterance { take, done: Some(done), came, n: 0, running: false, lull: false, whole: None,
                        shown: String::new() })
@@ -151,9 +156,9 @@ impl Utterance {
         });
     }
 
-    fn add(&mut self, pcm: &[u8]) {
+    fn add(&mut self, pcm: &[u8], allow_partial: bool) {
         self.take.add(pcm);
-        if !self.running && !self.lull && self.take.due() {
+        if allow_partial && !self.running && !self.lull && self.take.due() {
             self.decode(false);
         }
     }
@@ -232,14 +237,20 @@ impl Drop for Utterance {
 /// One utterance: start, audio, finish.
 fn utterance(ws: &mut Socket, ears: &Ears, start: &Value) -> Result<(), String> {
     let mut utt = Utterance::begin(ears, start)?;
+    let mut bytes = 0;
     send(ws, json!({"type": "ready"}))?;
     loop {
         if let Some(news) = utt.news()? {
             send(ws, news)?;
         }
         match read(ws)? {
-            Got::Audio(b) => utt.add(&b),
+            Got::Audio(b) => {
+                bytes += b.len();
+                if bytes > MAX_PCM { return Err("audio exceeds 120 seconds".into()); }
+                utt.add(&b, true);
+            }
             Got::Said(m) if m["type"] == "finish" => {
+                if bytes % 2 != 0 { return Err("incomplete PCM16 sample".into()); }
                 let text = utt.last()?;
                 return send(ws, json!({"type": "final", "text": text}));
             }
@@ -264,7 +275,8 @@ fn over(o: &Over) -> Value {
 fn microphone(ws: &mut Socket, ears: &Ears, start: &Value) -> Result<(), String> {
     // Final-only services submit each utterance once. Preserve their full
     // silence tail so a hesitation cannot trigger a second cloud request.
-    let (pause,hold) = if ears.recognizer.is_some() && !Utterance::begin(ears,start)?.take.on_lull() {
+    let mut first = ears.recognizer.as_ref().map(|_| Utterance::begin(ears, start)).transpose()?;
+    let (pause, hold) = if first.as_ref().is_some_and(|u| !u.take.on_lull()) {
         (6,9)
     } else {
         (PAUSE,HOLD)
@@ -287,19 +299,21 @@ fn microphone(ws: &mut Socket, ears: &Ears, start: &Value) -> Result<(), String>
                 let parted = echo.as_mut().map(|e| e.apart(&b));
                 let piece = parted.as_ref().map_or(Piece::plain(&b), |(voice, judged, signs)| Piece { judged, voice, signs });
                 let step = turns.feed(piece)?;
+                // Never launch a partial only to cancel it on this very frame.
+                let partial = step.over.is_none() && step.lull != Some(true);
                 if let Some(t) = step.began {
                     send(ws, json!({"type": "began", "at": round(t.at, 3), "now": round(t.now, 3)}))?;
                     if ears.recognizer.is_some() {
-                        match Utterance::begin(ears, start) {
+                        match first.take().map_or_else(|| Utterance::begin(ears, start), Ok) {
                             Ok(mut u) => {
-                                u.add(&t.audio);
+                                u.add(&t.audio, partial);
                                 utt = Some(u);
                             }
                             Err(e) => send(ws, json!({"type": "error", "message": e}))?,
                         }
                     }
                 } else if let Some(u) = &mut utt {
-                    u.add(piece.voice);
+                    u.add(piece.voice, partial);
                 }
                 if let (Some(u), Some(lull)) = (&mut utt, step.lull) {
                     if u.take.on_lull() {
@@ -332,6 +346,7 @@ fn judge(ws: &mut Socket, ears: &Ears) -> Result<(), String> {
     loop {
         let answer = match read(ws)? {
             Got::Audio(window) => {
+                if window.len() > MAX_PCM - audio.len() { return Err("audio exceeds 120 seconds".into()); }
                 audio.extend_from_slice(&window);
                 json!({"type": "speech", "p": judge.speech(&window)?})
             }
@@ -366,7 +381,12 @@ fn session(ws: &mut Socket, ears: &Ears) -> Result<(), String> {
 /// One client, on a connection of its own, until it goes: what serve does with each connection, for a program that
 /// hears in its own process (kalino's runtime) and gives the gateway the one connection it opens itself.
 pub fn client(stream: TcpStream, ears: Arc<Ears>) {
-    let Ok(mut ws) = tungstenite::accept(stream) else { return };
+    let timeout = Some(Duration::from_secs(10));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let config = tungstenite::protocol::WebSocketConfig::default()
+        .max_frame_size(Some(MAX_PCM)).max_message_size(Some(MAX_PCM));
+    let Ok(mut ws) = tungstenite::accept_with_config(stream, Some(config)) else { return };
     let _ = ws.get_ref().set_read_timeout(Some(POLL));
     if let Err(e) = session(&mut ws, &ears) {
         let _ = send(&mut ws, json!({"type": "error", "message": e}));

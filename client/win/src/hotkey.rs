@@ -47,6 +47,7 @@ pub const VK_OEM_7: u32 = 0xDE;
 pub const DEFAULT_LISTEN: &str = "Ctrl+Alt+Space";
 pub const DEFAULT_STOP: &str = "Ctrl+Alt+Esc";
 pub const DEFAULT_PANEL: &str = "Ctrl+Alt+K";
+pub const DEFAULT_QUICK: &str = "Ctrl+Alt+Enter";
 
 const PRIMARY_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_WIN;
 const KNOWN_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
@@ -56,16 +57,23 @@ pub enum HotkeyAction {
     Listen,
     Stop,
     Panel,
+    Quick,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 3] = [HotkeyAction::Listen, HotkeyAction::Stop, HotkeyAction::Panel];
+    pub const ALL: [HotkeyAction; 4] = [
+        HotkeyAction::Listen,
+        HotkeyAction::Stop,
+        HotkeyAction::Panel,
+        HotkeyAction::Quick,
+    ];
 
     pub fn key_name(self) -> &'static str {
         match self {
             HotkeyAction::Listen => "listen",
             HotkeyAction::Stop => "stop",
             HotkeyAction::Panel => "panel",
+            HotkeyAction::Quick => "quick",
         }
     }
 
@@ -74,6 +82,7 @@ impl HotkeyAction {
             HotkeyAction::Listen => DEFAULT_LISTEN,
             HotkeyAction::Stop => DEFAULT_STOP,
             HotkeyAction::Panel => DEFAULT_PANEL,
+            HotkeyAction::Quick => DEFAULT_QUICK,
         }
     }
 
@@ -275,6 +284,7 @@ pub struct HotkeyConfig {
     pub listen: String,
     pub stop: String,
     pub panel: String,
+    pub quick: String,
 }
 
 impl Default for HotkeyConfig {
@@ -283,6 +293,7 @@ impl Default for HotkeyConfig {
             listen: DEFAULT_LISTEN.into(),
             stop: DEFAULT_STOP.into(),
             panel: DEFAULT_PANEL.into(),
+            quick: DEFAULT_QUICK.into(),
         }
     }
 }
@@ -293,6 +304,7 @@ impl HotkeyConfig {
             HotkeyAction::Listen => &self.listen,
             HotkeyAction::Stop => &self.stop,
             HotkeyAction::Panel => &self.panel,
+            HotkeyAction::Quick => &self.quick,
         }
     }
 
@@ -302,6 +314,7 @@ impl HotkeyConfig {
             HotkeyAction::Listen => self.listen = formatted,
             HotkeyAction::Stop => self.stop = formatted,
             HotkeyAction::Panel => self.panel = formatted,
+            HotkeyAction::Quick => self.quick = formatted,
         }
     }
 

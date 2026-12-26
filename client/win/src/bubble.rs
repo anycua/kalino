@@ -193,18 +193,32 @@ fn append_ellipsis(line: &str, max_units: usize) -> String {
     result
 }
 
+/// Number of preview lines displayed inside the upgraded Dynamic Island reply card before expansion.
+pub const ISLAND_PREVIEW_LINES: usize = 4;
+/// Final countdown window (seconds) during which the reply card draws a bottom progress hairline.
+pub const PROGRESS_WINDOW: f64 = 1.0;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BubbleFrame {
     pub text: String,
+    /// Complete original assistant text (never truncated), used for one-click copy and expanded scrolling.
+    pub full_text: String,
     pub alpha: f64,
     pub fading: bool,
+    /// Remaining seconds before auto-dismiss.
+    pub remaining: f64,
+    /// Countdown progress in `0.0..=1.0` during the final `PROGRESS_WINDOW` second (None earlier or when paused).
+    pub final_progress: Option<f64>,
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct BubbleState {
     text: String,
+    full_text: String,
     shown_at: f64,
     until: f64,
+    paused_at: Option<f64>,
     active: bool,
 }
 
@@ -214,7 +228,8 @@ impl BubbleState {
     }
 
     pub fn show_with_limits(&mut self, text: &str, now: f64, max_units: usize, max_lines: usize) {
-        let lines = format_lines(text, max_units, max_lines);
+        let trimmed = text.trim();
+        let lines = format_lines(trimmed, max_units, max_lines);
         if lines.is_empty() {
             self.clear();
             return;
@@ -222,13 +237,17 @@ impl BubbleState {
         let formatted = lines.join("\n");
         let hold = hold_duration(&formatted);
         self.text = formatted;
+        self.full_text = trimmed.to_string();
         self.shown_at = now;
         self.until = now + hold;
+        self.paused_at = None;
         self.active = true;
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
+        self.full_text.clear();
+        self.paused_at = None;
         self.active = false;
     }
 
@@ -236,8 +255,34 @@ impl BubbleState {
         self.active
     }
 
+    pub fn full_text(&self) -> &str {
+        &self.full_text
+    }
+
     pub fn until(&self) -> Option<f64> {
         self.active.then_some(self.until)
+    }
+
+    /// Pauses or resumes the auto-dismiss countdown (e.g., while pointer hovers or card is expanded).
+    pub fn set_paused(&mut self, paused: bool, now: f64) {
+        if !self.active {
+            return;
+        }
+        match (self.paused_at, paused) {
+            (None, true) => {
+                self.paused_at = Some(now);
+            }
+            (Some(started), false) => {
+                let delta = (now - started).max(0.0);
+                self.until += delta;
+                self.paused_at = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
     }
 
     /// Samples current bubble frame at monotonic timestamp `now`. Clears automatically once expired.
@@ -245,33 +290,74 @@ impl BubbleState {
         if !self.active {
             return None;
         }
-        let remaining = self.until - now;
+        let effective_now = self.paused_at.unwrap_or(now);
+        let remaining = self.until - effective_now;
         if remaining <= 0.0 {
             self.clear();
             return None;
         }
-        if remaining < FADE_DURATION {
+        let paused = self.paused_at.is_some();
+        let final_progress = if !paused && remaining <= PROGRESS_WINDOW {
+            Some((remaining / PROGRESS_WINDOW).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        if !paused && remaining < FADE_DURATION {
             let alpha = (remaining / FADE_DURATION).clamp(0.0, 1.0);
             Some(BubbleFrame {
                 text: self.text.clone(),
+                full_text: self.full_text.clone(),
                 alpha,
                 fading: true,
+                remaining,
+                final_progress,
+                paused,
             })
         } else {
             Some(BubbleFrame {
                 text: self.text.clone(),
+                full_text: self.full_text.clone(),
                 alpha: 1.0,
                 fading: false,
+                remaining,
+                final_progress,
+                paused,
             })
         }
     }
 
-    /// True while fading or about to begin fading, signaling the overlay to run at 33ms cadence.
+    /// True while fading, showing the final 1s progress bar, or about to begin fading.
     pub fn needs_fast_timer(&self, now: f64) -> bool {
-        if !self.active {
+        if !self.active || self.paused_at.is_some() {
             return false;
         }
         let remaining = self.until - now;
         remaining > 0.0 && remaining <= FADE_DURATION + FAST_TIMER_LEAD
     }
+
+    /// True when the reply card is within the final 1s progress hairline or fade-out phase.
+    pub fn needs_progress_animation(&self, now: f64) -> bool {
+        if !self.active || self.paused_at.is_some() {
+            return false;
+        }
+        let remaining = self.until - now;
+        remaining > 0.0 && remaining <= PROGRESS_WINDOW
+    }
+}
+
+/// Wraps text without truncating to a max line count (for expanded scrollable reply cards).
+pub fn wrap_all_lines(text: &str, max_units: usize) -> Vec<String> {
+    if max_units == 0 {
+        return Vec::new();
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut wrapped = Vec::new();
+    for raw_para in normalized.split('\n') {
+        let para = raw_para.trim();
+        if para.is_empty() {
+            continue;
+        }
+        wrap_paragraph(para, max_units, &mut wrapped);
+    }
+    wrapped
 }

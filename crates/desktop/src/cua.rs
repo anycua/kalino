@@ -1,5 +1,5 @@
 //! No daemon startup, focus activation, arbitrary driver arguments or permission changes.
-use crate::local_tools::{bounded, hidden};
+use crate::local_tools::{bounded, bounded_input, hidden};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -13,12 +13,12 @@ pub fn available(enabled: bool) -> bool {
         )
         .is_ok_and(|s| {
             serde_json::from_str::<Value>(&s)
-                .is_ok_and(|v| v.get("error").is_none() && v["isError"] != true)
+                .is_ok_and(|v| (v.is_object() || v.is_array()) && !failed(&v))
         })
 }
 
 pub fn request(kind: &str, a: &Value) -> Result<(&'static str, Value), String> {
-    let pid = a["pid"].as_u64().ok_or("missing pid")?;
+    let pid = a["pid"].as_u64().filter(|n| u32::try_from(*n).is_ok()).ok_or("invalid pid")?;
     let window = a["window_id"].as_u64().ok_or("missing window_id")?;
     let query = a["query"].as_str().unwrap_or("");
     if kind == "cua_inspect" && window == 0 {
@@ -68,6 +68,7 @@ pub fn request(kind: &str, a: &Value) -> Result<(&'static str, Value), String> {
             }
             p["steps"] = Value::Array(steps);
             p["delivery_mode"] = json!("background");
+            p["foreground_fallback"] = json!(false);
             p["observe"] = json!({"include_screenshot":false,"max_elements":80});
             Ok(("run_steps", p))
         }
@@ -84,6 +85,9 @@ pub fn compact(v: &mut Value, snapshot: Option<&str>) {
             }
         }
         Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str) == Some("image") {
+                obj.remove("data");
+            }
             for k in [
                 "image",
                 "screenshot",
@@ -96,8 +100,7 @@ pub fn compact(v: &mut Value, snapshot: Option<&str>) {
                 obj.remove(k);
             }
             if obj.get("is_password") == Some(&Value::Bool(true)) {
-                obj.remove("value");
-                obj.remove("text");
+                obj.retain(|k, _| matches!(k.as_str(), "is_password" | "index" | "role" | "element_token"));
             }
             let id = obj
                 .get("snapshot_id")
@@ -117,17 +120,20 @@ pub fn compact(v: &mut Value, snapshot: Option<&str>) {
     }
 }
 
-pub fn execute(kind: &str, args: &Value) -> Result<String, String> {
-    let (tool, p) = request(kind, args)?;
-    let raw = bounded(
-        hidden("cua-driver.exe").args(["call", tool, &p.to_string()]),
-        Duration::from_secs(12),
-        512 * 1024,
-    )?;
+fn failed(v: &Value) -> bool {
+    v["isError"] == true || v.get("error").is_some_and(|e| !e.is_null()) || v["ok"] == false
+        || v.get("refusal").is_some_and(|e| !e.is_null())
+}
+
+pub fn result(raw: &str) -> Result<String, String> {
     let mut v: Value =
-        serde_json::from_str(&raw).map_err(|_| "invalid or oversized driver result")?;
-    if v["isError"] == true || v.get("error").is_some_and(|e| !e.is_null()) || v["ok"] == false {
-        return Err(raw.chars().take(1000).collect());
+        serde_json::from_str(raw).map_err(|_| "invalid or oversized driver result")?;
+    if failed(&v) || failed(&v["structuredContent"]) || !(v.is_object() || v.is_array()) {
+        return Err("driver refused or failed; verify state before retrying".into());
+    }
+    // An MCP envelope can repeat the whole unredacted tree as text.
+    if v["structuredContent"].is_object() || v["structuredContent"].is_array() {
+        v = v["structuredContent"].take();
     }
     compact(&mut v, None);
     let s = v.to_string();
@@ -139,4 +145,16 @@ pub fn execute(kind: &str, args: &Value) -> Result<String, String> {
     } else {
         s
     })
+}
+
+pub fn execute(kind: &str, args: &Value) -> Result<String, String> {
+    let (tool, p) = request(kind, args)?;
+    // The 0.86 CLI accepts JSON over stdin. Keep values out of process listings.
+    let raw = bounded_input(
+        hidden("cua-driver.exe").args(["call", tool]),
+        Duration::from_secs(12),
+        512 * 1024,
+        Some(serde_json::to_vec(&p).map_err(|e| e.to_string())?),
+    ).map_err(|_| "driver call failed or timed out; verify state before retrying")?;
+    result(&raw)
 }

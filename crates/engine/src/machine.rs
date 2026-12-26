@@ -454,12 +454,25 @@ impl Core {
 
     pub fn handle(&mut self, ev: &Event) -> Vec<Effect> {
         let pending = self.asked.is_some();
-        if matches!(ev, Event::Control(c) if matches!(c.kind.as_str(),"cancel"|"stop"|"halt"|"resume")) {
+        // A delayed answer must not survive a focus change or a new lease.
+        let invalidated = match ev {
+            Event::FocusChanged(e) => self.obs.as_ref().is_some_and(|o| e.window != o.focused),
+            Event::Link(e) => e.name != "model" && (!e.up || e.lease != self.lease),
+            Event::Control(c) => matches!(c.kind.as_str(), "cancel" | "stop" | "halt" | "resume" | "pause"),
+            _ => false,
+        };
+        if invalidated {
             self.asked = None;
             self.yes = None;
             self.answering = None;
+            self.after_answer = None;
+            self.ask_id.clear();
         }
         let mut out = self.handled(time(ev), matches!(ev, Event::Typed(_) | Event::Control(_)), |c| c.dispatch(ev));
+        if invalidated && pending && self.status == "stuck" && self.asked.is_none() {
+            self.status = "paused";
+            out.push(show(Overlay::PAUSED, ""));
+        }
         if pending && self.asked.is_none() { out.insert(0, clear_ask()); }
         self.timed(time(ev), &out);
         out
@@ -976,6 +989,7 @@ impl Core {
     fn no_words(&mut self, t: Num) -> Vec<Effect> {
         let was = self.speaking;
         self.speaking = false;
+        self.asked_across = false;
         self.partial = String::new();
         self.stops_heard = 0;
         if !was {
@@ -1186,7 +1200,8 @@ impl Core {
     /// not arguments from the UI. The live gate checks focus again at dispatch.
     pub fn inline_answer(&mut self, t: Num, id: &str, yes: bool) -> Vec<Effect> {
         if id.is_empty() || self.ask_id != id || self.asked.is_none() || self.status != "stuck" || self.cancelled ||
-            self.speaking || self.asked_across || self.acting.is_some() { return vec![]; }
+            self.acting.is_some() || (yes && (!self.bridge_up || self.speaking || self.asked_across)) { return vec![]; }
+        self.ask_id.clear();
         let asked = self.asked.take().unwrap();
         let mut out = vec![clear_ask()];
         if !yes || self.obs.as_ref().map(|o| &o.focused) != Some(&asked.2) {
@@ -1203,6 +1218,7 @@ impl Core {
         self.status = "working";
         self.yes = Some(asked);
         out.extend(self.send(t,step,self.version,el));
+        self.timed(t, &out);
         out
     }
 

@@ -44,11 +44,43 @@ impl Judge for Loud {
 }
 
 #[test]
-fn gateway_only_posts_after_over() {
-    let (cfg, rx, server) = mock(true);
+fn gateway_rejects_excess_context_and_incomplete_audio_before_upload() {
     let ears = Arc::new(Ears {
         judges: Box::new(|| Box::new(Loud)),
-        recognizer: Some(Box::new(move |prompt, language| Ok(Arc::new(OpenAiSttTake::new(&cfg, prompt, language)?)))),
+        recognizer: Some(Box::new(|prompt, lang| {
+            assert!(prompt.is_empty());
+            let cfg = Config { url: "http://127.0.0.1:1".into(), ..Config::default() };
+            Ok(Arc::new(OpenAiSttTake::new(&cfg, prompt, lang)?))
+        })),
+    });
+    let gateway = gateway::start(0, ears).unwrap();
+    for (context, expected) in [("西".repeat(1400), "too long"), (String::new(), "incomplete PCM16")] {
+        let tcp = TcpStream::connect(("127.0.0.1", gateway.port)).unwrap();
+        tcp.set_read_timeout(Some(WAIT)).unwrap();
+        let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{}/ws", gateway.port), tcp).unwrap();
+        ws.send(Message::text(json!({"type":"start","context":context}).to_string())).unwrap();
+        if context.is_empty() {
+            assert!(ws.read().unwrap().to_text().unwrap().contains("ready"));
+            ws.send(Message::binary(vec![0])).unwrap();
+            ws.send(Message::text(r#"{"type":"finish"}"#)).unwrap();
+        }
+        let error: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(error["type"], "error");
+        assert!(error["message"].as_str().unwrap().contains(expected));
+    }
+}
+
+#[test]
+fn gateway_only_posts_after_over() {
+    let (cfg, rx, server) = mock(true);
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = opened.clone();
+    let ears = Arc::new(Ears {
+        judges: Box::new(|| Box::new(Loud)),
+        recognizer: Some(Box::new(move |prompt, language| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Arc::new(OpenAiSttTake::new(&cfg, prompt, language)?))
+        })),
     });
     let gateway = gateway::start(0, ears).unwrap();
     let tcp = TcpStream::connect(("127.0.0.1", gateway.port)).unwrap();
@@ -83,8 +115,53 @@ fn gateway_only_posts_after_over() {
     assert_eq!(&bytes[40..44], &len.to_le_bytes());
     assert_eq!(bytes[44 + 6 * WINDOW * 2], 2);
     assert_eq!(read(&mut ws), json!({"type":"final","text":"done"}));
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1);
     ws.close(None).unwrap();
     server.join().unwrap();
+}
+
+#[test]
+fn transcription_model_fields_and_large_upload() {
+    let (mut cfg, rx, server) = mock(true);
+    cfg.model = "gpt-transcribe".into();
+    let take = OpenAiSttTake::new(&cfg, "西电", "Chinese").unwrap();
+    take.add(&vec![0; 120 * 32000]);
+    assert_eq!(take.decode(1, true).unwrap(), "done");
+    let (_, body) = rx.recv_timeout(WAIT).unwrap();
+    let fields = String::from_utf8_lossy(&body[..512]);
+    assert!(fields.contains("name=\"languages[]\"\r\n\r\nzh"));
+    assert!(!fields.contains("name=\"language\""));
+    assert!(fields.contains("西电"));
+    assert!(body.len() > 120 * 32000);
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_oversize_and_redirect_without_replaying_audio() {
+    for redirect in [true, false] {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = Config { url: format!("http://{}", server.local_addr().unwrap()), ..Default::default() };
+        let take = OpenAiSttTake::new(&cfg, "", "").unwrap().with_timeout(WAIT);
+        take.add(&[0, 0]);
+        let worker = thread::spawn(move || take.decode(1, true));
+        let (mut conn, _) = server.accept().unwrap();
+        conn.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&mut conn);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") { assert!(reader.read_line(&mut head).unwrap() > 0); }
+        let n = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).unwrap().parse().unwrap();
+        reader.read_exact(&mut vec![0; n]).unwrap();
+        if redirect {
+            write!(conn, "HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        } else {
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n").unwrap();
+            conn.write_all(&vec![b' '; 1048577]).unwrap();
+        }
+        let msg = if redirect { "307" } else { "1 MiB" };
+        assert!(matches!(worker.join().unwrap(), Err(Failed::Error(e)) if e.contains(msg)));
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
 }
 
 #[test]

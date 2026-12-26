@@ -172,7 +172,24 @@ pub struct Stop(Arc<(Mutex<Given>, Condvar)>);
 #[derive(Default)]
 struct Given {
     up: bool,
-    on: Option<TcpStream>,
+    on: Option<Arc<TcpStream>>,
+}
+
+/// Keep the original handle alive. On Windows shutdown alone can leave an
+/// already pending recv blocked until SO_RCVTIMEO. Cancel that I/O too.
+pub(crate) fn interrupt(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Both);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CancelIoEx(handle: *mut std::ffi::c_void, overlapped: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: the borrowed stream owns this handle for the whole call.
+        // Null cancels all pending operations on this retired connection.
+        unsafe { CancelIoEx(stream.as_raw_socket() as *mut _, std::ptr::null_mut()); }
+    }
 }
 
 impl Stop {
@@ -184,7 +201,7 @@ impl Stop {
         let mut g = lock(&self.0 .0);
         g.up = true;
         if let Some(conn) = g.on.take() {
-            let _ = conn.shutdown(Shutdown::Both);
+            interrupt(&conn);
         }
         self.0 .1.notify_all();
     }
@@ -205,12 +222,12 @@ impl Stop {
     }
 
     /// The request goes on this connection, which is shut when this is set; false when it is set already.
-    fn watch(&self, conn: &TcpStream) -> bool {
+    fn watch(&self, conn: &Arc<TcpStream>) -> bool {
         let mut g = lock(&self.0 .0);
         if g.up {
             return false;
         }
-        g.on = conn.try_clone().ok();
+        g.on = Some(conn.clone());
         true
     }
 
@@ -528,9 +545,20 @@ pub(crate) fn tls() -> Result<Arc<ClientConfig>, String> {
     Ok(TLS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| Arc::new(config)).clone())
 }
 
+pub(crate) struct SharedTcp(Arc<TcpStream>);
+
+impl Read for SharedTcp {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> { self.0.as_ref().read(out) }
+}
+
+impl Write for SharedTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.0.as_ref().write(buf) }
+    fn flush(&mut self) -> io::Result<()> { self.0.as_ref().flush() }
+}
+
 pub(crate) enum Pipe {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(Arc<TcpStream>),
+    Tls(Box<StreamOwned<ClientConnection, SharedTcp>>),
 }
 
 /// An open connection, with what has been read from it and not yet taken.
@@ -541,10 +569,10 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    pub(crate) fn tcp(&self) -> &TcpStream {
+    pub(crate) fn tcp(&self) -> &Arc<TcpStream> {
         match &self.pipe {
             Pipe::Plain(s) => s,
-            Pipe::Tls(t) => &t.sock,
+            Pipe::Tls(t) => &t.sock.0,
         }
     }
 
@@ -586,7 +614,7 @@ impl Conn {
         }
         let mut chunk = [0u8; 16384];
         let n = unbroken(|| match &mut self.pipe {
-            Pipe::Plain(s) => s.read(&mut chunk),
+            Pipe::Plain(s) => s.as_ref().read(&mut chunk),
             Pipe::Tls(t) => t.read(&mut chunk),
         })?;
         self.buf.extend_from_slice(&chunk[..n]);
@@ -641,14 +669,14 @@ impl Read for Conn {
 impl Write for Conn {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         unbroken(|| match &mut self.pipe {
-            Pipe::Plain(s) => s.write(data),
+            Pipe::Plain(s) => s.as_ref().write(data),
             Pipe::Tls(t) => t.write(data),
         })
     }
 
     fn flush(&mut self) -> io::Result<()> {
         unbroken(|| match &mut self.pipe {
-            Pipe::Plain(s) => s.flush(),
+            Pipe::Plain(s) => s.as_ref().flush(),
             Pipe::Tls(t) => t.flush(),
         })
     }
@@ -683,7 +711,7 @@ fn bracketed(host: &str) -> String {
 }
 
 /// HTTPS through the proxy: CONNECT to the API's host and port, the proxy's login with it.
-fn tunnel(s: &mut TcpStream, way: &Way, login: Option<&str>) -> io::Result<()> {
+fn tunnel(s: &mut SharedTcp, way: &Way, login: Option<&str>) -> io::Result<()> {
     let mut ask = format!("CONNECT {}:{} HTTP/1.1\r\n", bracketed(&way.host), way.port);
     if let Some(login) = login {
         ask += &format!("Proxy-Authorization: {login}\r\n");
@@ -712,7 +740,7 @@ fn tunnel(s: &mut TcpStream, way: &Way, login: Option<&str>) -> io::Result<()> {
 }
 
 /// TLS on a TCP connection, its handshake done.
-fn handshake(mut s: TcpStream, host: &str) -> Result<Box<StreamOwned<ClientConnection, TcpStream>>, String> {
+fn handshake(mut s: SharedTcp, host: &str) -> Result<Box<StreamOwned<ClientConnection, SharedTcp>>, String> {
     let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
     let mut conn = ClientConnection::new(tls()?, name).map_err(|e| e.to_string())?;
     while conn.is_handshaking() {
@@ -724,17 +752,24 @@ fn handshake(mut s: TcpStream, host: &str) -> Result<Box<StreamOwned<ClientConne
 /// A new connection, open: TCP, through the proxy when there is one, then TLS for HTTPS. Unreached when none can be
 /// had.
 pub(crate) fn dial(way: &Way, seconds: f64) -> Result<Conn, Error> {
+    dial_watched(way, seconds, |_| true)
+}
+
+/// Watch the original socket before a proxy or TLS peer can block the first read.
+pub(crate) fn dial_watched(way: &Way, seconds: f64, watch: impl FnOnce(&Arc<TcpStream>) -> bool) -> Result<Conn, Error> {
     let through = !way.proxy.is_empty();
     let unreached = |why: String| {
         Error::Unreached(format!("{} could not be reached{}: {why}", way.host, if through { " through the proxy" } else { "" }))
     };
     let proxy = if through { Some(proxy_of(&way.proxy).map_err(|e| unreached(e.to_string()))?) } else { None };
     let (host, port) = proxy.as_ref().map_or((way.host.as_str(), way.port), |p| (p.host.as_str(), p.port));
-    let mut s = tcp(host, port, seconds).map_err(|e| unreached(e.to_string()))?;
+    let s = Arc::new(tcp(host, port, seconds).map_err(|e| unreached(e.to_string()))?);
+    if !watch(&s) { return Err(dropped(&way.host)); }
     let _ = s.set_nodelay(true);
     let _ = s.set_read_timeout(Some(secs(seconds)));
     let _ = s.set_write_timeout(Some(secs(seconds)));
     let pipe = if way.scheme == "https" {
+        let mut s = SharedTcp(s);
         if let Some(p) = &proxy {
             tunnel(&mut s, way, p.login.as_deref()).map_err(|e| unreached(e.to_string()))?;
         }
@@ -1094,8 +1129,9 @@ impl Drop for Answer {
     }
 }
 
-/// The request's bytes as http.client writes them: the request line, Host, Accept-Encoding, Content-Length, then the
-/// headers given, in their order.
+/// Coalesce short bodies with the headers, but don't copy an entire recording.
+const INLINE_BODY: usize = 64 * 1024;
+
 fn request_bytes(method: &str, target: &str, way: &Way, headers: &[Header], data: Option<&[u8]>) -> Vec<u8> {
     let mut out = format!("{method} {target} HTTP/1.1\r\n");
     let named = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
@@ -1125,7 +1161,7 @@ fn request_bytes(method: &str, target: &str, way: &Way, headers: &[Header], data
     }
     out += "\r\n";
     let mut bytes = out.into_bytes();
-    if let Some(d) = data {
+    if let Some(d) = data.filter(|d| d.len() <= INLINE_BODY) {
         bytes.extend_from_slice(d);
     }
     bytes
@@ -1133,7 +1169,7 @@ fn request_bytes(method: &str, target: &str, way: &Way, headers: &[Header], data
 
 /// One request (GET, HEAD or POST), sent; the API's answer, whatever it says. Under `stop`, its connection is shut when that is set, and
 /// it is not sent when that was set before.
-fn send(method: &str, url: &str, data: Option<&[u8]>, headers: &[Header], seconds: f64, stop: Option<&Stop>)
+fn send(method: &str, url: &str, data: Option<&[u8]>, headers: &[Header], seconds: f64, stop: Option<&Stop>, retry_idle: bool)
         -> Result<Answer, Error> {
     let w = way(url)?;
     let u = split(url);
@@ -1162,19 +1198,23 @@ fn send(method: &str, url: &str, data: Option<&[u8]>, headers: &[Header], second
     loop {
         let kept = taken.is_some();
         let mut conn = match taken.take() {
-            Some(c) => c,
-            None => dial(&w, seconds)?,
-        };
-        if stop.is_some_and(|s| !s.watch(conn.tcp())) {
-            if kept {
-                IDLING.give(w.clone(), conn);           // never used: it serves the next request
+            Some(c) => {
+                if stop.is_some_and(|s| !s.watch(c.tcp())) {
+                    IDLING.give(w.clone(), c);
+                    return Err(dropped(&host));
+                }
+                c
             }
-            return Err(dropped(&host));
-        }
+            None => dial_watched(&w, seconds, |tcp| stop.is_none_or(|s| s.watch(tcp))).map_err(failed)?,
+        };
         conn.set_timeout(seconds);
-        if let Err(e) = conn.write_all(&bytes).and_then(|_| conn.flush()) {
+        let written = conn.write_all(&bytes).and_then(|_| {
+            if let Some(body) = data.filter(|d| d.len() > INLINE_BODY) { conn.write_all(body)?; }
+            conn.flush()
+        });
+        if let Err(e) = written {
             let timed = matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
-            if kept && !timed && !given_up() {
+            if retry_idle && kept && !timed && !given_up() {
                 continue;
             }
             return Err(failed(timeout_or_cut(e, &w.host)));
@@ -1189,7 +1229,7 @@ fn send(method: &str, url: &str, data: Option<&[u8]>, headers: &[Header], second
             },
         };
         if shut {
-            if kept && !given_up() {
+            if retry_idle && kept && !given_up() {
                 continue;
             }
             return Err(failed(Error::Cut(format!("{} closed the connection without an answer", w.host))));
@@ -1282,7 +1322,7 @@ pub fn request_under(url: &str, data: Option<&[u8]>, headers: &[Header], seconds
         }
     };
     loop {
-        let mut answer = match send(if data.is_none() { "GET" } else { "POST" }, &url, data, &sent, seconds, stop) {
+        let mut answer = match send(if data.is_none() { "GET" } else { "POST" }, &url, data, &sent, seconds, stop, true) {
             Ok(a) => a,
             Err(e) => {
                 let again = !matches!(e, Error::Address(_) | Error::Dropped(_))
@@ -1316,13 +1356,21 @@ pub fn request_under(url: &str, data: Option<&[u8]>, headers: &[Header], seconds
     }
 }
 
+/// A potentially billable upload. Never replay it, even on a stale pooled
+/// connection or a 307 redirect. The caller bounds the body for every status.
+pub fn post_once_under(url: &str, data: &[u8], headers: &[Header], seconds: f64, stop: &Stop) -> Result<Answer, Error> {
+    let mut sent = vec![("User-Agent".into(), USER_AGENT.into()), ("Accept".into(), "application/json".into())];
+    sent.extend_from_slice(headers);
+    send("POST", url, Some(data), &sent, seconds, Some(stop), false)
+}
+
 /// One request as it goes, and its answer whatever it says: no redirect followed, nothing asked again. For a file
 /// anyone may have (a voice model's weights), whose redirects lead to other hosts: following them is the caller's,
 /// for no key goes along. The answer to a HEAD has no body, whatever length it gives.
 pub fn exchange(method: &str, url: &str, headers: &[Header], seconds: f64) -> Result<Answer, Error> {
     let mut sent: Vec<Header> = vec![("User-Agent".into(), USER_AGENT.into())];
     sent.extend_from_slice(headers);
-    let mut answer = send(method, url, None, &sent, seconds, None)?;
+    let mut answer = send(method, url, None, &sent, seconds, None, true)?;
     if method == "HEAD" {
         answer.framing = Framing::Over;
     }
