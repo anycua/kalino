@@ -5,7 +5,7 @@
 //! time from the start, until they turn it off. The overlay lets every click through and is left out of the agent's
 //! own picture.
 
-use super::ask::{ask, capture_hotkey, CaptureOutcome};
+use super::ask::{ask, capture_hotkey_slot, CaptureOutcome};
 use super::hotkey::{HotkeyManager, RegisteredHotkeys};
 use super::input::{Input, MARK};
 use super::island;
@@ -20,8 +20,8 @@ use crate::canvas::{fill, lay, stroke, tint_alpha};
 use crate::chat::Letters;
 use crate::hand::{CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
 use crate::hotkey::{
-    needs_menu_suppress, HotkeyAction, HotkeyConfig, KeyEdges, Route, TalkEffect, TalkPress,
-    MOD_CONTROL,
+    suppress_for_key, HotkeyAction, HotkeyConfig, HotkeySlot, KeyEdges, Route, TalkEffect,
+    TalkPress, MOD_CONTROL,
 };
 use crate::island::approval::ApprovalCard;
 use crate::island::hub::{HubAction, HubSnapshot};
@@ -32,7 +32,7 @@ use crate::lang;
 use crate::model_menu::{self, Act, Entry};
 use crate::motion::{MotionGuard, MotionOutcome, MouseGuard};
 use crate::pose;
-use crate::settings::{AsrBackend, Settings};
+use crate::settings::{next_qwen_idle_mins, AsrBackend, QwenIdlePolicy, Settings};
 use crate::tray::{Look, TrayMark};
 use crate::wire::{epoch, monotonic, Json};
 use serde_json::{json, Value};
@@ -499,7 +499,16 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
         None => (false, false, false, false, 0.0),
     };
     let hub = hub_open.then(|| {
-        let (mouse_guard, hotkeys, asr_backend, custom_stt_url, custom_stt_model, custom_stt_key) = {
+        let (
+            mouse_guard,
+            hotkeys,
+            asr_backend,
+            custom_stt_url,
+            custom_stt_model,
+            custom_stt_key,
+            qwen_idle_policy,
+            qwen_idle_mins,
+        ) = {
             let st = u.settings.lock().unwrap();
             (
                 st.mouse_guard,
@@ -508,6 +517,8 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
                 st.custom_stt_url.clone(),
                 st.custom_stt_model.clone(),
                 st.custom_stt_key.clone(),
+                st.qwen_idle_policy,
+                st.qwen_idle_mins,
             )
         };
         let providers = u.status.lock().unwrap();
@@ -518,10 +529,17 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
         snap.custom_stt_url = custom_stt_url;
         snap.custom_stt_model = custom_stt_model;
         snap.custom_stt_key = custom_stt_key;
+        snap.qwen_idle_policy = qwen_idle_policy;
+        snap.qwen_directml = std::env::var_os("SKYVOX_QWEN_DIRECTML").is_some();
+        snap.qwen_idle_mins = qwen_idle_mins;
         snap.update_available = u.update_available.lock().unwrap().clone();
         snap.island_shown = island::enabled();
         let active = super::hotkey::bindings();
         snap.available = HotkeyAction::ALL.map(|a| hook_active() && active.get(a).is_some());
+        snap.available_alt = HotkeyAction::ALL.map(|a| {
+            snap.hotkeys.get_slot(a, HotkeySlot::Secondary).trim().is_empty()
+                || (hook_active() && active.get_slot(a, HotkeySlot::Secondary).is_some())
+        });
         snap
     });
     island::IslandSnapshot {
@@ -1203,6 +1221,14 @@ fn handle_hub_action(action: HubAction) {
             configure_custom_stt(false);
             island::refresh();
         }
+        HubAction::SetQwenIdlePolicy(policy) => {
+            set_qwen_idle_policy(policy);
+            island::refresh();
+        }
+        HubAction::CycleQwenIdleMins => {
+            cycle_qwen_idle_mins();
+            island::refresh();
+        }
         HubAction::ToggleIsland => set_island_shown(!island::enabled()),
         HubAction::CheckUpdate => trigger_update_or_check(),
         HubAction::ResetHotkeys => { reset_hotkeys(); island::refresh(); }
@@ -1230,7 +1256,11 @@ fn handle_hub_action(action: HubAction) {
             island::refresh();
         }
         HubAction::EditHotkey(act) => {
-            edit_hotkey(act);
+            edit_hotkey_slot(act, HotkeySlot::Primary);
+            island::refresh();
+        }
+        HubAction::EditHotkeyAlt(act) => {
+            edit_hotkey_slot(act, HotkeySlot::Secondary);
             island::refresh();
         }
         HubAction::OpenQuickInput => {
@@ -1535,6 +1565,65 @@ fn confirm_asr_download(backend: AsrBackend) -> bool {
     super::ask::confirm(heading, note, ok)
 }
 
+fn post_qwen_config(policy: QwenIdlePolicy, mins: u16) -> std::io::Result<bool> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    let port = std::env::var("SKYVOX_QWEN_PORT").ok()
+        .and_then(|v| v.parse::<u16>().ok()).filter(|&v| v != 0).unwrap_or(18900);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let body = json!({"idle_policy": policy.as_str(), "idle_mins": mins}).to_string();
+    write!(stream, "POST /config HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+    let mut reply = String::new();
+    stream.take(4096).read_to_string(&mut reply)?;
+    let Some((headers, payload)) = reply.split_once("\r\n\r\n") else { return Ok(false) };
+    let data: Value = serde_json::from_str(payload).unwrap_or_default();
+    Ok(headers.split_ascii_whitespace().nth(1) == Some("200")
+        && data["ok"] == true && data["idle_policy"] == policy.as_str()
+        && data["idle_mins"].as_f64() == Some(mins as f64))
+}
+
+fn notify_qwen_idle_config(policy: QwenIdlePolicy, mins: u16) {
+    // Exactly one sender drains the latest selection, even on rapid clicks.
+    static PENDING: Mutex<Option<(QwenIdlePolicy, u16)>> = Mutex::new(None);
+    if PENDING.lock().unwrap().replace((policy, mins)).is_some() { return; }
+    std::thread::spawn(|| loop {
+        let Some((policy, mins)) = *PENDING.lock().unwrap() else { break };
+        let applied = matches!(post_qwen_config(policy, mins), Ok(true));
+        let mut pending = PENDING.lock().unwrap();
+        if *pending == Some((policy, mins)) {
+            *pending = None;
+            drop(pending);
+            if applied {
+                caption(&policy.description(mins));
+            } else {
+                caption(if lang::code() == "zh" { "已保存，未能连接 PyTorch 服务或应用设置" }
+                    else { "Saved. Could not apply to the PyTorch server." });
+            }
+            break;
+        }
+    });
+}
+
+fn set_qwen_idle_policy(policy: QwenIdlePolicy) {
+    let mins = ui().settings.lock().unwrap().qwen_idle_mins;
+    set(|s| s.qwen_idle_policy = policy);
+    notify_qwen_idle_config(policy, mins);
+}
+
+fn cycle_qwen_idle_mins() {
+    let (policy, current_mins) = {
+        let st = ui().settings.lock().unwrap();
+        (st.qwen_idle_policy, st.qwen_idle_mins)
+    };
+    if policy == QwenIdlePolicy::KeepInVram { return; }
+    let next_mins = next_qwen_idle_mins(current_mins);
+    set(|s| s.qwen_idle_mins = next_mins);
+    notify_qwen_idle_config(policy, next_mins);
+}
+
 fn set_asr_backend(backend: AsrBackend) {
     let (current, has_custom_url) = {
         let st = ui().settings.lock().unwrap();
@@ -1662,6 +1751,10 @@ fn hotkey_action_title(action: HotkeyAction) -> String {
 }
 
 fn edit_hotkey(action: HotkeyAction) {
+    edit_hotkey_slot(action, HotkeySlot::Primary);
+}
+
+fn edit_hotkey_slot(action: HotkeyAction, slot: HotkeySlot) {
     if EDITING_HOTKEY.with(|flag| flag.replace(true)) {
         return;
     }
@@ -1673,32 +1766,72 @@ fn edit_hotkey(action: HotkeyAction) {
     }
     let _guard = ResetEditing;
 
+    let zh = lang::code() == "zh";
     let old_cfg = ui().settings.lock().unwrap().hotkeys.clone();
-    let current = old_cfg.parsed(action).unwrap_or_else(|_| action.default_spec());
-    let default = action.default_spec();
     let title = hotkey_action_title(action);
-    let heading = lang::tr("Global hotkey for {name}", &[("name", &title)]);
-    let note = lang::tr("Press a shortcut, or tap Right Ctrl, Right Alt or Copilot", &[]);
+    let (heading, current, default) = match slot {
+        HotkeySlot::Primary => (
+            lang::tr("Global hotkey for {name}", &[("name", &title)]),
+            Some(old_cfg.parsed(action).unwrap_or_else(|_| action.default_spec())),
+            Some(action.default_spec()),
+        ),
+        HotkeySlot::Secondary => (
+            if zh {
+                format!("{title} · 副快捷键")
+            } else {
+                format!("Secondary hotkey for {title}")
+            },
+            old_cfg.parsed_slot(action, HotkeySlot::Secondary).and_then(Result::ok),
+            None,
+        ),
+    };
+    let note = if zh {
+        "直接按组合键或单键；短时间连按同一键 2~3 次可录双击/三击（支持左右 Ctrl/Alt/Shift/Win）"
+    } else {
+        "Press a shortcut, or tap the same key 2–3x quickly for multi-tap (supports L/R Ctrl/Alt/Shift/Win)"
+    };
 
-    let spec = match capture_hotkey(&heading, &note, &current, &default) {
-        CaptureOutcome::Picked(spec) => spec,
-        CaptureOutcome::Reset => default,
+    let outcome = capture_hotkey_slot(&heading, note, current.as_ref(), default.as_ref());
+    let next_spec = match outcome {
+        CaptureOutcome::Picked(spec) => Some(spec),
+        CaptureOutcome::Reset => Some(action.default_spec()),
+        CaptureOutcome::Clear => None,
         CaptureOutcome::Cancelled => return,
     };
-    if let Some(other) = old_cfg.conflict_for(action, spec) {
-        let reason = lang::tr("already assigned to {name}", &[("name", &hotkey_action_title(other))]);
-        caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &reason)]));
-        return;
+    if let Some(spec) = next_spec {
+        if let Some((other, other_slot)) = old_cfg.conflict_for_slot(action, slot, spec) {
+            let target_name = if other == action {
+                if zh {
+                    match other_slot {
+                        HotkeySlot::Primary => "本功能的主快捷键".into(),
+                        HotkeySlot::Secondary => "本功能的副快捷键".into(),
+                    }
+                } else {
+                    match other_slot {
+                        HotkeySlot::Primary => "this action's primary hotkey".into(),
+                        HotkeySlot::Secondary => "this action's secondary hotkey".into(),
+                    }
+                }
+            } else {
+                hotkey_action_title(other)
+            };
+            let reason = lang::tr("already assigned to {name}", &[("name", &target_name)]);
+            caption(&lang::tr("Global hotkey could not be changed: {reason}", &[("reason", &reason)]));
+            return;
+        }
     }
     let mut updated = old_cfg;
-    updated.set(action, &spec);
+    updated.set_slot(action, slot, next_spec.as_ref());
     HOTKEYS.with(|hk| {
         if let Some(mgr) = hk.borrow().as_ref() {
             mgr.register_all(&updated);
         }
     });
     set(|s| s.hotkeys = updated);
-    caption(&lang::tr("Global hotkey updated: {keys}", &[("keys", &spec.format())]));
+    match next_spec {
+        Some(spec) => caption(&lang::tr("Global hotkey updated: {keys}", &[("keys", &spec.format())])),
+        None => caption(if zh { "已清除副快捷键" } else { "Secondary hotkey cleared" }),
+    }
     island::refresh();
 }
 
@@ -2026,7 +2159,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_LEGACY_KEY => seen_key((w.0 >> 1) as u16, w.0 & 1 != 0),
         WM_HUB_ESCAPE => { if !quick::is_focused() { island::close_hub_if_open(); } }
         WM_CANCEL_TALK => {
-            TALK.with(|s| s.borrow_mut().cancel());
+            if TALK.with(|s| s.borrow_mut().lost_release()) {
+                listen(false);
+            }
             ui().confirming_always.store(false, Ordering::Release);
             island::refresh();
         }
@@ -2077,6 +2212,17 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
 
 // ------------------------------------------------------------------ the user's hand
 
+thread_local! {
+    static EDGES: RefCell<KeyEdges> = const { RefCell::new(KeyEdges::new()) };
+    static HOLD_TIMER: Cell<usize> = const { Cell::new(0) };
+}
+
+fn post_shortcut(action: HotkeyAction, pressed: bool, time: u32) {
+    let hwnd = HWND(ui().tray.load(Ordering::Relaxed) as *mut _);
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_SHORTCUT,
+        WPARAM((action as usize) << 1 | pressed as usize), LPARAM(time as isize)) };
+}
+
 // Keep the hook pump independent of settings IO, modal dialogs and tray drawing.
 fn start_keyboard(keys: bool) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2090,8 +2236,24 @@ fn start_keyboard(keys: bool) -> bool {
         u.kb_hook.store(hook.0 as isize, Ordering::Release);
         u.keys_watched.store(keys, Ordering::Release);
         if tx.send(()).is_ok() {
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 { DispatchMessageW(&msg); }
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.message == WM_TIMER && msg.hwnd.is_invalid() && msg.wParam.0 == HOLD_TIMER.get() {
+                    let _ = KillTimer(None, HOLD_TIMER.replace(0));
+                    let held = EDGES.with(|edges| {
+                        let mut edges = edges.borrow_mut();
+                        let (vk, _) = edges.pending_listen()?;
+                        edges.begin_hold(super::hotkey::capture_target().is_invalid()
+                            && GetAsyncKeyState(vk as i32) < 0)
+                    });
+                    if let Some(start) = held {
+                        post_shortcut(HotkeyAction::Listen, true, start);
+                    }
+                } else {
+                    DispatchMessageW(&msg);
+                }
+            }
         }
+        if HOLD_TIMER.get() != 0 { let _ = KillTimer(None, HOLD_TIMER.replace(0)); }
         unhook(&u.kb_hook);
         u.keys_watched.store(false, Ordering::Release);
         u.keyboard_thread.store(0, Ordering::Release);
@@ -2111,8 +2273,8 @@ fn stop_keyboard(u: &Ui) {
 pub fn on_foreground_change() {
     let Some(u) = UI.get() else { return };
     let stale = super::hotkey::bindings()
-        .get(HotkeyAction::Listen)
-        .is_some_and(|spec| unsafe { GetAsyncKeyState(spec.vk as i32) >= 0 });
+        .all_for(HotkeyAction::Listen).into_iter().flatten()
+        .all(|spec| unsafe { GetAsyncKeyState(spec.vk as i32) >= 0 });
     if stale {
         post(&u.tray, WM_CANCEL_TALK, 0);
     }
@@ -2141,7 +2303,6 @@ fn suppress_modifier_menu() {
 }
 
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    thread_local! { static EDGES: RefCell<KeyEdges> = const { RefCell::new(KeyEdges::new()) }; }
     if code == HC_ACTION as i32 {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
         if k.dwExtraInfo != MARK {
@@ -2149,22 +2310,33 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let vk = super::hotkey::physical_key(k.vkCode, k.scanCode, k.flags.contains(LLKHF_EXTENDED));
             let target = super::hotkey::capture_target();
             let active_bindings = super::hotkey::bindings();
-            let (route, mods, healed_listen, mods_changed) = EDGES.with(|edges| {
+            let (route, mods, healed_listen, mods_changed, pending, suppress, multi_mod) = EDGES.with(|edges| {
                 let mut edges = edges.borrow_mut();
                 let prev_mods = edges.modifiers();
                 let mut healed_listen = false;
                 // Reconcile against live physical key state on real hardware key-downs so missed
                 // KEYUPs across lock screen / UAC / elevated windows never leave stuck modifiers.
-                if down && k.time != 0 {
+                if down && target.is_invalid() && !k.flags.contains(LLKHF_INJECTED) {
                     let healed = edges.reconcile_physical(vk, |v| unsafe {
                         GetAsyncKeyState(v as i32) < 0
                     });
                     healed_listen = healed.contains(&HotkeyAction::Listen);
                 }
-                let r = edges.route(vk, down, !target.is_invalid(), active_bindings);
+                let before = edges.modifiers();
+                let multi_mod = crate::hotkey::is_physical_modifier_vk(vk)
+                    && active_bindings.has_multitap_for(0, vk);
+                let r = edges.route_at(vk, down, k.time, !target.is_invalid(), active_bindings);
                 let next_mods = edges.modifiers();
-                (r, next_mods, healed_listen, prev_mods != next_mods)
+                let suppress = down && target.is_invalid() && suppress_for_key(vk, before)
+                    && (matches!(r, Route::Action(_, true)) || (multi_mod && before == 0));
+                (r, next_mods, healed_listen, prev_mods != next_mods, edges.pending_listen(), suppress, multi_mod)
             });
+            if pending.is_none() && HOLD_TIMER.get() != 0 {
+                let _ = unsafe { KillTimer(None, HOLD_TIMER.replace(0)) };
+            } else if pending.is_some() && HOLD_TIMER.get() == 0 {
+                HOLD_TIMER.set(unsafe { SetTimer(None, 0, crate::hotkey::TALK_HOLD_MS, None) });
+            }
+            if suppress { suppress_modifier_menu(); }
             if mods_changed || matches!(vk, 0x11 | 0xa2 | 0xa3) {
                 island::update_ctrl(mods & MOD_CONTROL != 0);
             }
@@ -2174,19 +2346,20 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             match route {
                 Route::Record(spec) => {
                     let _ = unsafe { PostMessageW(Some(target), super::hotkey::WM_RECORDED,
-                        WPARAM(spec.vk as usize), LPARAM(spec.mods as isize)) };
+                        WPARAM((spec.vk | ((spec.taps as u32 - 1) << 8)) as usize), LPARAM(spec.mods as isize)) };
                     return LRESULT(1);
                 }
                 Route::Action(action, pressed) => {
-                    if needs_menu_suppress(action, pressed, active_bindings) {
-                        suppress_modifier_menu();
-                    }
-                    let hwnd = HWND(ui().tray.load(Ordering::Relaxed) as *mut _);
-                    let _ = unsafe { PostMessageW(Some(hwnd), WM_SHORTCUT,
-                        WPARAM((action as usize) << 1 | pressed as usize), LPARAM(k.time as isize)) };
+                    post_shortcut(action, pressed, k.time);
                     return LRESULT(1);
                 }
+                Route::ModifierTap(action, start) => {
+                    post_shortcut(action, true, start);
+                    post_shortcut(action, false, k.time);
+                }
+                Route::ModifierReleased(action) => post_shortcut(action, false, k.time),
                 Route::Consume => return LRESULT(1),
+                Route::Pass if multi_mod => {} // Keep the prefix out of the legacy tap detector.
                 Route::Pass if keys_watched() => post(&ui().tray, WM_LEGACY_KEY, (vk as usize) << 1 | down as usize),
                 Route::Pass if down && vk == 0x1b => post(&ui().tray, WM_HUB_ESCAPE, 0),
                 Route::Pass => {}

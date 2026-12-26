@@ -7,7 +7,7 @@ use crate::lang;
 use crate::model_menu::{Act, Entry};
 use std::sync::Arc;
 use crate::motion::MouseGuard;
-use crate::settings::{custom_stt_summary, AsrBackend};
+use crate::settings::{custom_stt_summary, AsrBackend, QwenIdlePolicy, DEFAULT_QWEN_IDLE_MINS};
 use crate::wire::Json;
 use serde_json::{json, Value};
 
@@ -63,6 +63,7 @@ pub struct HubSnapshot {
     pub models: Arc<Vec<Entry>>,
     pub island_shown: bool,
     pub available: [bool; 5],
+    pub available_alt: [bool; 5],
     pub connected: bool,
     pub model_name: String,
     pub provider_id: String,
@@ -79,6 +80,9 @@ pub struct HubSnapshot {
     pub custom_stt_url: String,
     pub custom_stt_model: String,
     pub custom_stt_key: String,
+    pub qwen_idle_policy: QwenIdlePolicy,
+    pub qwen_directml: bool,
+    pub qwen_idle_mins: u16,
     pub update_available: Option<String>,
 }
 
@@ -89,6 +93,7 @@ impl Default for HubSnapshot {
             models: Arc::default(),
             island_shown: true,
             available: [true; 5],
+            available_alt: [true; 5],
             connected: false,
             model_name: String::new(),
             provider_id: String::new(),
@@ -105,6 +110,9 @@ impl Default for HubSnapshot {
             custom_stt_url: String::new(),
             custom_stt_model: String::new(),
             custom_stt_key: String::new(),
+            qwen_idle_policy: QwenIdlePolicy::default(),
+            qwen_directml: false,
+            qwen_idle_mins: DEFAULT_QWEN_IDLE_MINS,
             update_available: None,
         }
     }
@@ -127,7 +135,16 @@ impl HubSnapshot {
         );
         let mut seen = crate::hotkey::Bindings::default();
         snap.available = HotkeyAction::ALL.map(|a| {
-            snap.hotkeys.parsed(a).is_ok_and(|spec| seen.bind(a, spec).is_ok())
+            snap.hotkeys
+                .parsed(a)
+                .is_ok_and(|spec| seen.bind_slot(a, crate::hotkey::HotkeySlot::Primary, spec).is_ok())
+        });
+        snap.available_alt = HotkeyAction::ALL.map(|a| {
+            match snap.hotkeys.parsed_slot(a, crate::hotkey::HotkeySlot::Secondary) {
+                None => true,
+                Some(Ok(spec)) => seen.bind_slot(a, crate::hotkey::HotkeySlot::Secondary, spec).is_ok(),
+                Some(Err(_)) => false,
+            }
         });
         snap
     }
@@ -182,6 +199,7 @@ impl HubSnapshot {
             models,
             island_shown: true,
             available: [true; 5],
+            available_alt: [true; 5],
             connected,
             model_name,
             provider_id,
@@ -198,6 +216,9 @@ impl HubSnapshot {
             custom_stt_url: String::new(),
             custom_stt_model: String::new(),
             custom_stt_key: String::new(),
+            qwen_idle_policy: QwenIdlePolicy::default(),
+            qwen_directml: false,
+            qwen_idle_mins: DEFAULT_QWEN_IDLE_MINS,
             update_available: None,
         }
     }
@@ -341,9 +362,31 @@ pub struct SettingsLayout {
     pub close: RectF,
     pub viewport: RectF,
     pub asr_segs: Option<[(AsrBackend, RectF); 4]>,
+    pub qwen_idle_segs: Option<[(QwenIdlePolicy, RectF); 3]>,
+    pub hotkey_alt_btns: Option<[(HotkeyAction, RectF); 5]>,
     pub rows: Vec<SettingRow>,
     pub max_scroll: f64,
     pub offset: f64,
+}
+
+const HOTKEY_ALT_W: f64 = 126.0;
+const HOTKEY_ALT_GAP: f64 = 6.0;
+
+pub fn shortcut_text(raw: &str) -> String {
+    if raw.len() <= 17 { return raw.into(); }
+    raw.replace("Backspace", "Bksp").replace("PageDown", "PgDn")
+        .replace("PageUp", "PgUp").replace("Delete", "Del").replace("Insert", "Ins")
+        .replace("Ctrl+", "C+").replace("Alt+", "A+").replace("Shift+", "S+").replace("Win+", "W+")
+}
+
+pub fn secondary_label(raw: &str, zh: bool, warn: bool) -> String {
+    if raw.is_empty() {
+        return if zh { "+ 副键".into() } else { "+ Secondary".into() };
+    }
+    if warn {
+        return if zh { "⚠ 副键不可用".into() } else { "⚠ Unavailable".into() };
+    }
+    shortcut_text(raw)
 }
 
 impl SettingsLayout {
@@ -353,6 +396,8 @@ impl SettingsLayout {
         let viewport = RectF { x: 16.0, y: 46.0, w: (width - 32.0).max(1.0), h: (height - 60.0).max(0.0) };
         let mut rows = Vec::new();
         let mut asr_segs = None;
+        let mut qwen_idle_segs = None;
+        let mut hotkey_alt_btns = None;
         let mut y = viewport.y;
         let add = |rows: &mut Vec<SettingRow>, y: &mut f64, hit, title: String, detail: String, checked, warning, is_note, h, gap| {
             let rect = RectF { x: viewport.x, y: *y, w: viewport.w, h };
@@ -387,22 +432,91 @@ impl SettingsLayout {
                         if zh { "自定义 API ›".into() } else { "Custom API ›".into() },
                     )
                 };
+                let qwen = snap.asr_backend == crate::settings::AsrBackend::Qwen3Torch && !snap.qwen_directml;
+                let asr_info = if qwen {
+                    if zh { "Qwen3 空闲显存".into() } else { "Qwen3 idle VRAM".into() }
+                } else if snap.asr_backend == crate::settings::AsrBackend::Qwen3Torch {
+                    if zh { "DirectML · 显存管理仅适用于 PyTorch".into() }
+                    else { "DirectML · Idle controls require PyTorch".into() }
+                } else { asr_info };
                 add(&mut rows, &mut y, Some(ConfigureCustomStt), asr_info, asr_cta, false, false, true, 24.0, 4.0);
+                if qwen {
+                    let q_seg_w = viewport.w / 3.0;
+                    qwen_idle_segs = Some([
+                        (crate::settings::QwenIdlePolicy::KeepInVram, RectF { x: viewport.x, y, w: q_seg_w, h: seg_h }),
+                        (crate::settings::QwenIdlePolicy::OffloadToRam, RectF { x: viewport.x + q_seg_w, y, w: q_seg_w, h: seg_h }),
+                        (crate::settings::QwenIdlePolicy::FullUnload, RectF { x: viewport.x + q_seg_w * 2.0, y, w: q_seg_w, h: seg_h }),
+                    ]);
+                    y += seg_h + 3.0;
+                    let mins_cta = if snap.qwen_idle_policy == crate::settings::QwenIdlePolicy::KeepInVram {
+                        if zh { "不自动卸载".into() } else { "Always on".into() }
+                    } else if zh {
+                        format!("空闲 {} 分钟 ↻", snap.qwen_idle_mins)
+                    } else {
+                        format!("Idle {} min ↻", snap.qwen_idle_mins)
+                    };
+                    add(
+                        &mut rows,
+                        &mut y,
+                        (snap.qwen_idle_policy != crate::settings::QwenIdlePolicy::KeepInVram).then_some(CycleQwenIdleMins),
+                        snap.qwen_idle_policy.description(snap.qwen_idle_mins),
+                        mins_cta,
+                        false,
+                        false,
+                        true,
+                        24.0,
+                        4.0,
+                    );
+                }
                 add(&mut rows, &mut y, None, lang::tr("Global hotkeys", &[]), String::new(), false, false, false, 19.0, 2.0);
-                for action in [HotkeyAction::Listen, HotkeyAction::AlwaysListen, HotkeyAction::Stop,
-                    HotkeyAction::Quick, HotkeyAction::Panel] {
+                let hk_order = [
+                    HotkeyAction::Listen,
+                    HotkeyAction::AlwaysListen,
+                    HotkeyAction::Stop,
+                    HotkeyAction::Quick,
+                    HotkeyAction::Panel,
+                ];
+                let primary_w = (viewport.w - HOTKEY_ALT_W - HOTKEY_ALT_GAP).max(120.0);
+                let mut alt_rects = [(HotkeyAction::Listen, RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }); 5];
+                for (idx, action) in hk_order.into_iter().enumerate() {
                     let ok = snap.available[action as usize];
                     let state = if ok { lang::tr("Available", &[]) }
                         else if snap.hotkeys.parsed(action).ok().and_then(|spec| snap.hotkeys.conflict_for(action, spec)).is_some() {
                             lang::tr("Conflict", &[])
                         } else { lang::tr("Unavailable", &[]) };
-                    add(&mut rows, &mut y, Some(Hotkey(action)), hotkey_label(action),
-                        format!("{}  ·  {}", crate::island::ascii::hotkey_badge(snap.hotkeys.get(action)), state), false, !ok, false, 24.0, 3.0);
+                    let row_y = y;
+                    let row_h = 24.0;
+                    rows.push(SettingRow {
+                        rect: RectF { x: viewport.x, y: row_y, w: primary_w, h: row_h },
+                        hit: Some(Hotkey(action)),
+                        title: hotkey_label(action),
+                        detail: if ok {
+                            crate::island::ascii::hotkey_badge(&shortcut_text(snap.hotkeys.get(action)))
+                        } else {
+                            format!("[ ! ] {state}")
+                        },
+                        checked: false,
+                        warning: !ok,
+                        is_note: false,
+                    });
+                    alt_rects[idx] = (
+                        action,
+                        RectF {
+                            x: viewport.x + primary_w + HOTKEY_ALT_GAP,
+                            y: row_y,
+                            w: HOTKEY_ALT_W,
+                            h: row_h,
+                        },
+                    );
+                    y += row_h + 3.0;
                 }
+                hotkey_alt_btns = Some(alt_rects);
                 add(&mut rows, &mut y, Some(ResetHotkeys), lang::tr("Reset global hotkeys to defaults", &[]),
                     "↺".into(), false, false, false, 24.0, 4.0);
                 add(&mut rows, &mut y, None, lang::tr("Island and workspace", &[]), String::new(), false, false, false, 19.0, 2.0);
+                let workspace_y = y;
                 add(&mut rows, &mut y, Some(ToggleIsland), lang::tr("Show top island", &[]), String::new(), snap.island_shown, false, false, 25.0, 3.0);
+                if qwen { y = workspace_y; }
                 add(&mut rows, &mut y, Some(TogglePanel), lang::tr("Show chat history", &[]), String::new(), snap.panel_shown, false, false, 25.0, 3.0);
                 add(&mut rows, &mut y, Some(ResetPosition), lang::tr("Move island to top center", &[]), "↑".into(), false, false, false, 25.0, 3.0);
                 let (upd_title, upd_detail) = match &snap.update_available {
@@ -415,6 +529,7 @@ impl SettingsLayout {
                         format!("v{}  ›", env!("CARGO_PKG_VERSION")),
                     ),
                 };
+                if qwen { y = workspace_y + 28.0; }
                 add(&mut rows, &mut y, Some(CheckUpdate), upd_title, upd_detail, false, false, false, 25.0, 3.0);
             }
             HubPage::Models => {
@@ -436,7 +551,7 @@ impl SettingsLayout {
             }
             HubPage::Main => {}
         }
-        let mut layout = Self { back, close, viewport, asr_segs, rows, max_scroll: 0.0, offset: 0.0 };
+        let mut layout = Self { back, close, viewport, asr_segs, qwen_idle_segs, hotkey_alt_btns, rows, max_scroll: 0.0, offset: 0.0 };
         layout.resize(width, height, snap.nav.scroll);
         layout
     }
@@ -450,12 +565,39 @@ impl SettingsLayout {
         self.max_scroll = (content - self.viewport.h).max(0.0);
         let offset = scroll.clamp(0.0, self.max_scroll);
         let dy = self.offset - offset;
+        let primary_w = (self.viewport.w - HOTKEY_ALT_W - HOTKEY_ALT_GAP).max(120.0);
         for row in &mut self.rows {
             row.rect.y += dy;
-            row.rect.w = self.viewport.w;
+            row.rect.w = if self.qwen_idle_segs.is_some()
+                && matches!(row.hit, Some(HubHit::ToggleIsland | HubHit::TogglePanel | HubHit::ResetPosition | HubHit::CheckUpdate)) {
+                let half = (self.viewport.w - HOTKEY_ALT_GAP).max(2.0) / 2.0;
+                if matches!(row.hit, Some(HubHit::TogglePanel | HubHit::CheckUpdate)) {
+                    row.rect.x = self.viewport.x + half + HOTKEY_ALT_GAP;
+                }
+                half
+            } else if matches!(row.hit, Some(HubHit::Hotkey(_))) && self.hotkey_alt_btns.is_some() {
+                primary_w
+            } else {
+                self.viewport.w
+            };
+        }
+        if let Some(btns) = &mut self.hotkey_alt_btns {
+            for (_, r) in btns.iter_mut() {
+                r.x = self.viewport.x + primary_w + HOTKEY_ALT_GAP;
+                r.y += dy;
+                r.w = HOTKEY_ALT_W;
+            }
         }
         if let Some(segs) = &mut self.asr_segs {
             let seg_w = self.viewport.w / 4.0;
+            for (idx, (_, r)) in segs.iter_mut().enumerate() {
+                r.x = self.viewport.x + seg_w * idx as f64;
+                r.y += dy;
+                r.w = seg_w;
+            }
+        }
+        if let Some(segs) = &mut self.qwen_idle_segs {
+            let seg_w = self.viewport.w / 3.0;
             for (idx, (_, r)) in segs.iter_mut().enumerate() {
                 r.x = self.viewport.x + seg_w * idx as f64;
                 r.y += dy;
@@ -476,6 +618,20 @@ impl SettingsLayout {
                 }
             }
         }
+        if let Some(segs) = &self.qwen_idle_segs {
+            for (policy, r) in segs {
+                if r.contains(x, y) {
+                    return Some(HubHit::QwenIdlePolicy(*policy));
+                }
+            }
+        }
+        if let Some(btns) = &self.hotkey_alt_btns {
+            for (action, r) in btns {
+                if r.contains(x, y) {
+                    return Some(HubHit::HotkeyAlt(*action));
+                }
+            }
+        }
         self.rows.iter().find(|r| r.rect.contains(x, y)).and_then(|r| r.hit)
     }
 }
@@ -490,6 +646,8 @@ pub enum HubHit {
     Model(usize),
     AsrBackend(AsrBackend),
     ConfigureCustomStt,
+    QwenIdlePolicy(QwenIdlePolicy),
+    CycleQwenIdleMins,
     ResetHotkeys,
     ToggleIsland,
     ResetPosition,
@@ -499,6 +657,7 @@ pub enum HubHit {
     AlwaysToggle,
     MouseGuard(MouseGuard),
     Hotkey(HotkeyAction),
+    HotkeyAlt(HotkeyAction),
     QuickInput,
     TogglePanel,
     Quit,
@@ -511,6 +670,8 @@ pub enum HubAction {
     Navigate(HubHit),
     SetAsrBackend(AsrBackend),
     ConfigureCustomStt,
+    SetQwenIdlePolicy(QwenIdlePolicy),
+    CycleQwenIdleMins,
     ResetHotkeys,
     ToggleIsland,
     ResetPosition,
@@ -519,6 +680,7 @@ pub enum HubAction {
     ToggleAlways,
     SetMouseGuard(MouseGuard),
     EditHotkey(HotkeyAction),
+    EditHotkeyAlt(HotkeyAction),
     OpenQuickInput,
     TogglePanel,
     Quit,
@@ -557,6 +719,8 @@ pub fn action_for_hit(hit: HubHit, snap: &HubSnapshot) -> HubAction {
         HubHit::MoreMenu | HubHit::Back | HubHit::Models | HubHit::Model(_) => HubAction::Navigate(hit),
         HubHit::AsrBackend(backend) => HubAction::SetAsrBackend(backend),
         HubHit::ConfigureCustomStt => HubAction::ConfigureCustomStt,
+        HubHit::QwenIdlePolicy(policy) => HubAction::SetQwenIdlePolicy(policy),
+        HubHit::CycleQwenIdleMins => HubAction::CycleQwenIdleMins,
         HubHit::ResetHotkeys => HubAction::ResetHotkeys,
         HubHit::ToggleIsland => HubAction::ToggleIsland,
         HubHit::ResetPosition => HubAction::ResetPosition,
@@ -566,6 +730,7 @@ pub fn action_for_hit(hit: HubHit, snap: &HubSnapshot) -> HubAction {
         HubHit::AlwaysToggle => HubAction::ToggleAlways,
         HubHit::MouseGuard(mode) => HubAction::SetMouseGuard(mode),
         HubHit::Hotkey(action) => HubAction::EditHotkey(action),
+        HubHit::HotkeyAlt(action) => HubAction::EditHotkeyAlt(action),
         HubHit::QuickInput => HubAction::OpenQuickInput,
         HubHit::TogglePanel => HubAction::TogglePanel,
         HubHit::Quit => HubAction::Quit,

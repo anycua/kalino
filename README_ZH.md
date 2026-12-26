@@ -42,7 +42,7 @@
 | 核心模块 | 设计亮点与实测表现 |
 | --- | --- |
 | **120 fps Direct2D 现代 ASCII 全端界面** | 大圆角顶部灵动岛、柔化现代黑曜石控制中心、全 ASCII 对话记录侧边栏、快捷文字输入栏与 7 档 HiDPI 雕塑托盘图标；Direct2D 预热后达到 **0 Rust 堆分配 / 帧**。 |
-| **四档语音引擎 · 一键切换** | 在控制中心直接切换 **X-ASR 流式 INT8**（默认主力，0 显存）、**X-ASR 离线 INT8**（0 显存高精度）、**Qwen3-ASR-0.6B GPU**（PyTorch BF16 / ONNX `IoBinding`）与 **自定义 OpenAI 兼容 API**。 |
+| **四档语音引擎 · 一键切换** | 在控制中心直接切换 **X-ASR 流式 INT8**（0 显存）、**X-ASR 离线 INT8**（默认主力，0 显存高精度）、**Qwen3-ASR-0.6B GPU**（PyTorch BF16 / ONNX `IoBinding`）与 **自定义 OpenAI 兼容 API**。 |
 | **外放视频不误触（QPC + 四态 AEC3）** | 双路 WASAPI 共享 **QPC 硬件时钟**对齐 + **四态 AEC3 回声消除**，边外放看 B 站 / YouTube 边喊指令也不会自激或把旁白听成口令。 |
 | **高频桌面动作 &lt; 200 ms 本地秒达** | 播放/暂停、上一首/下一首、静音/调音量、上下滚屏直达 **WinRT GSMTC**、**Core Audio** 与原生输入接口，**0 次 LLM 调用**，鼠标不动、不抢焦点。 |
 | **低打扰护栏 + 鼠标防误触 + 全局热键** | 日常打开网页、切窗、滚屏与**发送消息/提交**零确认直通；仅对不可逆删除、磁盘格式化、破坏性系统命令与付款转账弹出 **600 ms 蓄力审批卡**；内置三档鼠标防误触与 5 组可录制全局热键。 |
@@ -92,7 +92,7 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
   - **舒适（Relaxed，默认）**：忽略手部轻微误碰，大幅移动鼠标或点击时立刻交还控制权。
   - **仅点击（Click Only）**：忽略鼠标移动，仅在点击或按键时接管。
   - **严格（Strict）**：鼠标一动即刻暂停执行并交还控制权。
-- **5 组可录制全局热键**（控制中心点击即可重新录制，实时检测冲突与系统占用，支持一键重置）：
+- **5 组可录制的全局热键**。每项功能可绑定主键和副键。功能键、组合键和左右 Ctrl、Alt、Shift、Win 都支持双击或三击，例如 `2x Right Ctrl`、`2x Left Shift`、`3x Left Ctrl`。松开后 380 毫秒内再按算作连击。多击修饰键在最后一次松开时确认，按住说话在最后一次按满 280 毫秒后启动。相同按键和修饰键组合只能选一种击数，避免短绑定抢先触发。
 
 | 功能 | 默认热键 | 说明 |
 | --- | --- | --- |
@@ -112,7 +112,7 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
 | --- | --- | --- | --- |
 | **`X-ASR 离线 INT8`** *(默认主力)* | 纯 Rust CPU · **~310 MB RAM** · **0 MB VRAM** | 短句 P50 **71.6 ms** · 18.2 s 长句 **635 ms** | 日常主力首选：71 ms 体感几乎瞬时、不占显存，同时基于整句双向语境一次性纠错解码，中英混排准确率显著高于流式。内置当前窗口动态热词偏置（`Edge`、`T3`、`PR`、`VS Code`、`Cursor`、`GitHub`）。 |
 | **`X-ASR 流式 INT8`** | 纯 Rust CPU · **~295–312 MB RAM** · **0 MB VRAM** | 18.2 s 长句尾延迟 **36.1 ms** · 短句 P50 **48 ms** | 追求边说边跳字的实时字幕体验，或十几秒长句极低尾延迟时按需切换。 |
-| **`Qwen3-ASR-0.6B GPU`** | 本机 GPU（官方 `PyTorch CUDA BF16` 服务或纯 Rust `ONNX DirectML/CUDA` + `IoBinding` 显存常驻 KV Cache） | 本地大模型级识别（18.2 s 长句流式尾延迟 `3,720 ms` / 批处理 `6,141 ms`） | 长段口语听写、无预设热词的复杂自由表达。切回 X-ASR 时自动清理本地 Python 服务，**100% 释放显存**。 |
+| **`Qwen3-ASR-0.6B GPU`** | 本机 GPU（官方 `PyTorch CUDA BF16` 服务或纯 Rust `ONNX DirectML/CUDA` + `IoBinding` 显存常驻 KV Cache） | 本地大模型级识别（18.2 s 长句流式尾延迟 `3,720 ms` / 批处理 `6,141 ms`） | 长段口语听写与开放词表表达。PyTorch 服务支持 **三档空闲显存管理**（`常驻显存` / `卸回内存` 归零 PyTorch 显存并 **~627 ms** 热唤醒 / `彻底卸载` 销毁 GPU Worker 归还 **100% 显存与模型内存，常驻仅 ~38 MB**），支持 `3 / 5 / 10 分钟` 空闲倒计时且点击实时生效。DirectML 回退模式不提供这三档设置。 |
 | **`自定义 OpenAI 兼容 API`** | 远程或自建 `/v1/audio/transcriptions` 接口 | 取决于所选服务商（Groq / OpenAI / 硅基流动 / 自建 Whisper 等） | 需要云端多语种模型或复用自建转写集群。直接在控制中心填写 URL、模型名与 API Key —— 界面**自动脱敏**，运行时通过**进程级环境变量**（`SKYVOX_CUSTOM_STT_KEY`）注入，绝不落盘到进程命令行。 |
 
 ### 支持的规划模型
@@ -161,11 +161,11 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
 ### 方式 A：开箱即用 Release 下载（推荐）
 
 1. 前往 [**Releases 最新版本**](https://github.com/zjc1772665101-source/SkyVox/releases/latest)，按需任选以下安装包：
-   - **一键安装程序 · 内置 X-ASR 离线模型（推荐）**：下载 **`SkyVox-v1.0.0-Setup.exe`** 双击安装。已内置 **X-ASR 离线 INT8** 模型（`models\zipformer-offline`，**71.6 ms / 0 显存双向高精度开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
-   - **轻量绿色便携包（不含模型）**：下载 **`SkyVox-v1.0.0-windows-x64.zip`**，解压至任意目录（例如 `D:\APP\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（同时也是内置自动更新器用于原地快速升级程序的轻量包，不会覆盖你已有的本地模型）。
-2. *(可选)* 对照 **`SkyVox-v1.0.0-SHA256SUMS.txt`** 核验安装包哈希：
+   - **一键安装程序 · 内置 X-ASR 离线模型（推荐）**：下载 **`SkyVox-v1.0.1-Setup.exe`** 双击安装。已内置 **X-ASR 离线 INT8** 模型（`models\zipformer-offline`，**71.6 ms / 0 显存双向高精度开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
+   - **轻量绿色便携包（不含模型）**：下载 **`SkyVox-v1.0.1-windows-x64.zip`**，解压至任意目录（例如 `%LOCALAPPDATA%\Programs\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（同时也是内置自动更新器用于原地快速升级程序的轻量包，不会覆盖你已有的本地模型）。
+2. *(可选)* 对照 **`SkyVox-v1.0.1-SHA256SUMS.txt`** 核验安装包哈希：
    ```powershell
-   Get-FileHash .\SkyVox-v1.0.0-Setup.exe -Algorithm SHA256
+   Get-FileHash .\SkyVox-v1.0.1-Setup.exe -Algorithm SHA256
    ```
 3. 运行 `.\skyvox.exe login`（或在 **顶部灵动岛 → 更多设置 → 模型与服务商** 中）登录 ChatGPT 套餐，或配置 Claude / DeepSeek / Gemini / OpenAI / 本地大模型服务。
 4. 随时在 **更多设置** 中一键切换 `X-ASR 离线` / `X-ASR 流式` / `Qwen3 GPU` / `自定义 API`，或点击 **检查更新** 体验内置的 **SHA-256 强校验一键升级**。

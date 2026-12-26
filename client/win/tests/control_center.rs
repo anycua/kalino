@@ -1,6 +1,6 @@
 use kalino_agent::hotkey::*;
 use kalino_agent::island::hub::*;
-use kalino_agent::island::tokens::HUB_WIDTH;
+use kalino_agent::island::tokens::{HUB_MAX_HEIGHT, HUB_WIDTH};
 use kalino_agent::island::{hit_test_mode, IslandMode, UpgradedHit};
 use kalino_agent::model_menu::{Act, Entry};
 use kalino_agent::motion::MouseGuard;
@@ -48,7 +48,8 @@ fn physical_and_reserved_keys_roundtrip() {
         copilot,
         HotkeySpec {
             mods: MOD_WIN | MOD_SHIFT,
-            vk: VK_F23
+            vk: VK_F23,
+            taps: 1,
         }
     );
     assert_eq!(copilot.format(), "Copilot");
@@ -350,9 +351,66 @@ fn asr_backend_settings_roundtrip_legacy_compat_and_hit_testing() {
     let legacy = Settings::of(&json!({"always_listen": true}));
     assert_eq!(legacy.asr_backend, AsrBackend::XAsrOffline);
     assert_eq!(legacy.asr_backend.cli_mode(), "xasr-offline");
+    assert_eq!(legacy.qwen_idle_policy, kalino_agent::settings::QwenIdlePolicy::OffloadToRam);
+    assert_eq!(legacy.qwen_idle_mins, 5);
     assert!(legacy.custom_stt_url.is_empty());
     assert!(legacy.custom_stt_model.is_empty());
     assert!(legacy.custom_stt_key.is_empty());
+
+    // Qwen idle policy & timeout minutes roundtrip cleanly
+    for (policy, expected) in [
+        (kalino_agent::settings::QwenIdlePolicy::KeepInVram, "keep"),
+        (kalino_agent::settings::QwenIdlePolicy::OffloadToRam, "ram"),
+        (kalino_agent::settings::QwenIdlePolicy::FullUnload, "unload"),
+    ] {
+        let mut s = legacy.clone();
+        s.qwen_idle_policy = policy;
+        s.qwen_idle_mins = 10;
+        let encoded = s.json();
+        assert_eq!(encoded["qwen_idle_policy"], expected);
+        assert_eq!(encoded["qwen_idle_mins"], 10);
+        let decoded = Settings::of(&encoded);
+        assert_eq!(decoded.qwen_idle_policy, policy);
+        assert_eq!(decoded.qwen_idle_mins, 10);
+    }
+    assert_eq!(kalino_agent::settings::next_qwen_idle_mins(3), 5);
+    assert_eq!(kalino_agent::settings::next_qwen_idle_mins(5), 10);
+    assert_eq!(kalino_agent::settings::next_qwen_idle_mins(10), 3);
+
+    // When Qwen3 GPU is not selected, Qwen idle VRAM controls stay hidden
+    let mut off_snap = HubSnapshot::default();
+    off_snap.nav.page = HubPage::More;
+    off_snap.asr_backend = AsrBackend::XAsrOffline;
+    let off_layout = SettingsLayout::compute(HUB_WIDTH, HUB_MAX_HEIGHT, &off_snap);
+    assert!(off_layout.qwen_idle_segs.is_none());
+    assert!(off_layout.rows.iter().all(|r| r.hit != Some(HubHit::CycleQwenIdleMins)));
+
+    // When Qwen3 GPU is selected in More settings, Qwen idle VRAM controls appear and hit-test cleanly
+    let mut q_snap = HubSnapshot::default();
+    q_snap.nav.page = HubPage::More;
+    q_snap.asr_backend = AsrBackend::Qwen3Torch;
+    let q_layout = SettingsLayout::compute(HUB_WIDTH, HUB_MAX_HEIGHT, &q_snap);
+    let regular = SettingsLayout::compute(HUB_WIDTH, HubLayout::compute(HUB_WIDTH).height, &q_snap);
+    assert_eq!(regular.max_scroll, 0.0);
+    for row in &regular.rows {
+        if let Some(hit) = row.hit {
+            let r = row.rect;
+            assert_eq!(regular.hit_test(r.x + r.w / 2.0, r.y + r.h / 2.0), Some(hit));
+        }
+    }
+    assert_eq!(secondary_label("2x Right Shift", false, false), "2x Right Shift");
+    assert!(secondary_label("3x Ctrl+Alt+Shift+Win+Backspace", false, false).len() <= 17);
+    let q_segs = q_layout.qwen_idle_segs.expect("Qwen idle VRAM picker visible when Qwen3 selected");
+    for (policy, r) in q_segs {
+        let hit = q_layout.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5);
+        assert_eq!(hit, Some(HubHit::QwenIdlePolicy(policy)));
+        assert_eq!(action_for_hit(hit.unwrap(), &q_snap), HubAction::SetQwenIdlePolicy(policy));
+    }
+    let mins_row = q_layout.rows.iter().find(|r| r.hit == Some(HubHit::CycleQwenIdleMins)).expect("idle mins row");
+    assert_eq!(
+        q_layout.hit_test(mins_row.rect.x + 12.0, mins_row.rect.y + mins_row.rect.h * 0.5),
+        Some(HubHit::CycleQwenIdleMins)
+    );
 
     // All 4 ASR backends roundtrip cleanly through JSON
     for (backend, expected) in [
@@ -428,6 +486,31 @@ fn asr_backend_settings_roundtrip_legacy_compat_and_hit_testing() {
         action_for_hit(HubHit::ConfigureCustomStt, &snap),
         HubAction::ConfigureCustomStt
     );
+
+    // Every global hotkey row exposes a separate secondary-hotkey capsule beside the primary row
+    let alt_btns = layout
+        .hotkey_alt_btns
+        .expect("More page must include secondary hotkey buttons");
+    assert_eq!(alt_btns.len(), 5);
+    for (act, alt_rect) in alt_btns {
+        let primary_row = layout
+            .rows
+            .iter()
+            .find(|r| r.hit == Some(HubHit::Hotkey(act)))
+            .expect("primary hotkey row");
+        assert!(
+            primary_row.rect.x + primary_row.rect.w < alt_rect.x,
+            "primary row must not overlap secondary capsule"
+        );
+        assert_eq!(
+            layout.hit_test(alt_rect.x + alt_rect.w * 0.5, alt_rect.y + alt_rect.h * 0.5),
+            Some(HubHit::HotkeyAlt(act))
+        );
+        assert_eq!(
+            action_for_hit(HubHit::HotkeyAlt(act), &snap),
+            HubAction::EditHotkeyAlt(act)
+        );
+    }
 }
 
 #[test]

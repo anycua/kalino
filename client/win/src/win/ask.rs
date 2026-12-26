@@ -7,8 +7,11 @@ use super::paint::{font, font_weight};
 use super::screen::scale;
 use super::hotkey::{physical_key, set_capture_target, WM_RECORDED};
 use crate::canvas::Rgb;
-use crate::hotkey::{format_modifiers, is_modifier_vk, HotkeyError, HotkeySpec, VK_ESCAPE,
-    MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_WIN, VK_RCONTROL, VK_RMENU};
+use crate::hotkey::{
+    format_modifiers, format_vk_name, is_modifier_vk, is_physical_modifier_vk, HotkeyError,
+    HotkeySpec, MAX_HOTKEY_TAPS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_ESCAPE, VK_RCONTROL,
+    VK_RMENU,
+};
 use crate::island::ascii::{generate_shell_particles, lerp_rgb};
 use crate::island::tokens::{
     ACCENT_NEBULA, ACCENT_NEBULA_DEEP, ACCENT_NEBULA_SOFT,
@@ -26,7 +29,7 @@ use windows::Win32::UI::Controls::{SetWindowTheme, DRAWITEMSTRUCT, ODS_SELECTED,
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    SetFocus,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -424,6 +427,7 @@ pub fn confirm(heading: &str, note: &str, ok_label: &str) -> bool {
 pub enum CaptureOutcome {
     Picked(HotkeySpec),
     Reset,
+    Clear,
     Cancelled,
 }
 
@@ -435,7 +439,8 @@ enum CaptureTone {
 }
 
 struct CaptureState {
-    current: HotkeySpec,
+    current: Option<HotkeySpec>,
+    allow_clear: bool,
     picked: Option<HotkeySpec>,
     tone: CaptureTone,
     box_rect: RECT,
@@ -498,25 +503,31 @@ fn describe_capture_error(err: &HotkeyError) -> String {
     }
 }
 
-unsafe fn read_modifiers(lparam: isize) -> (bool, bool, bool, bool) {
-    let down = |k: VIRTUAL_KEY| ((GetKeyState(k.0 as i32) as u16) & 0x8000) != 0;
-    let ctrl = down(VK_CONTROL);
-    let alt = down(VK_MENU) || (((lparam as usize) >> 29) & 1) != 0;
-    let shift = down(VK_SHIFT);
-    let win = down(VK_LWIN) || down(VK_RWIN);
-    (ctrl, alt, shift, win)
-}
-
-fn handle_captured_key(hwnd: HWND, vk: u32, (ctrl, alt, shift, win): (bool, bool, bool, bool)) {
+fn handle_captured_key(hwnd: HWND, spec: HotkeySpec) {
+    let HotkeySpec { vk, mods: mods_bits, taps } = spec;
+    let (ctrl, alt, shift, win) = (mods_bits & MOD_CONTROL != 0, mods_bits & MOD_ALT != 0,
+        mods_bits & MOD_SHIFT != 0, mods_bits & MOD_WIN != 0);
     // Bare Esc cancels and closes the dialog immediately.
     if vk == VK_ESCAPE && !ctrl && !alt && !shift && !win {
         finish_capture(hwnd, CaptureOutcome::Cancelled);
         return;
     }
+    let zh = lang::code() == "zh";
     if is_modifier_vk(vk) && (ctrl || alt || shift || win) {
         let mods = format_modifiers(ctrl, alt, shift, win);
         let hint = if matches!(vk, VK_RCONTROL | VK_RMENU) {
-            lang::tr("Release to record this key, or keep holding and press another key", &[])
+            if zh {
+                "松开可录单键，连按 2~3 次录双击/三击，或按住加其他主键".into()
+            } else {
+                "Release to record solo, tap 2–3x for multi-tap, or hold + press a key".into()
+            }
+        } else if is_physical_modifier_vk(vk) {
+            let name = format_vk_name(vk).unwrap_or(mods.clone());
+            if zh {
+                format!("按住 {mods} 加主键，或快速连按 {name} 2~3 次录为双击/三击")
+            } else {
+                format!("Hold {mods} + key, or tap {name} 2–3x quickly for multi-tap")
+            }
         } else {
             lang::tr("Keep holding {mods} and press a main key", &[("mods", &mods)])
         };
@@ -538,7 +549,29 @@ fn handle_captured_key(hwnd: HWND, vk: u32, (ctrl, alt, shift, win): (bool, bool
         return;
     }
 
-    match HotkeySpec::from_key_event(vk, ctrl, alt, shift, win) {
+    // Solo left/shift/win modifiers cannot be bound on 1 tap, so guide the user to tap a second time for 2x.
+    if taps == 1 && mods_bits == 0 && is_physical_modifier_vk(vk) && !matches!(vk, VK_RCONTROL | VK_RMENU) {
+        let key_name = format_vk_name(vk).unwrap_or_else(|| "key".into());
+        let hint = if zh {
+            format!("再快速按一次 {key_name} 即可录为双击（2x {key_name}）")
+        } else {
+            format!("Tap {key_name} once more quickly to record 2x {key_name}")
+        };
+        CAPTURE.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                if st.tone == CaptureTone::Error {
+                    st.tone = if st.picked.is_some() { CaptureTone::Ready } else { CaptureTone::Prompt };
+                }
+            }
+        });
+        set_ctrl_text(hwnd, CAPTURE_STATUS, &hint);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+        return;
+    }
+
+    match HotkeySpec::from_key_event_taps(vk, ctrl, alt, shift, win, taps) {
         Ok(spec) => {
             let formatted = spec.format();
             CAPTURE.with(|c| {
@@ -548,11 +581,18 @@ fn handle_captured_key(hwnd: HWND, vk: u32, (ctrl, alt, shift, win): (bool, bool
                 }
             });
             set_ctrl_text(hwnd, CAPTURE_BOX, &crate::island::ascii::hotkey_badge(&formatted));
-            set_ctrl_text(
-                hwnd,
-                CAPTURE_STATUS,
-                &lang::tr("Recorded: {keys} — click Save to apply", &[("keys", &formatted)]),
-            );
+            let status = if taps < MAX_HOTKEY_TAPS {
+                if zh {
+                    format!("已录制：{formatted} — 短按连敲可升至 {}x，或点击保存", taps + 1)
+                } else {
+                    format!("Recorded: {formatted} — tap again for {}x, or click Save", taps + 1)
+                }
+            } else if zh {
+                format!("已录制：{formatted} — 点击保存生效")
+            } else {
+                format!("Recorded: {formatted} — click Save to apply")
+            };
+            set_ctrl_text(hwnd, CAPTURE_STATUS, &status);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, true);
             }
@@ -583,9 +623,11 @@ unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
             LRESULT(0)
         }
         WM_RECORDED => {
-            let m = l.0 as u32;
-            handle_captured_key(hwnd, w.0 as u32,
-                (m & MOD_CONTROL != 0, m & MOD_ALT != 0, m & MOD_SHIFT != 0, m & MOD_WIN != 0));
+            handle_captured_key(hwnd, HotkeySpec {
+                vk: w.0 as u32 & 0xff,
+                mods: l.0 as u32,
+                taps: ((w.0 >> 8) & 3) as u8 + 1,
+            });
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -595,7 +637,7 @@ unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                     let chosen = CAPTURE.with(|c| {
                         c.borrow()
                             .as_ref()
-                            .map(|st| st.picked.unwrap_or(st.current))
+                            .and_then(|st| st.picked.or(st.current))
                     });
                     if let Some(spec) = chosen {
                         finish_capture(hwnd, CaptureOutcome::Picked(spec));
@@ -603,7 +645,10 @@ unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                         finish_capture(hwnd, CaptureOutcome::Cancelled);
                     }
                 }
-                IDRESET_ => finish_capture(hwnd, CaptureOutcome::Reset),
+                IDRESET_ => {
+                    let allow_clear = CAPTURE.with(|c| c.borrow().as_ref().is_some_and(|st| st.allow_clear));
+                    finish_capture(hwnd, if allow_clear { CaptureOutcome::Clear } else { CaptureOutcome::Reset });
+                }
                 IDCANCEL_ => finish_capture(hwnd, CaptureOutcome::Cancelled),
                 _ => {}
             }
@@ -710,15 +755,15 @@ unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
 /// Shows a native modal press-to-record hotkey dialog. Intercepts `WM_KEYDOWN` and `WM_SYSKEYDOWN`
 /// (including `Alt+...`) directly in its own message loop so keys never trigger system menu beeps
 /// or accidentally activate dialog buttons.
-pub fn capture_hotkey(
+pub fn capture_hotkey_slot(
     heading: &str,
     note: &str,
-    current: &HotkeySpec,
-    default: &HotkeySpec,
+    current: Option<&HotkeySpec>,
+    default: Option<&HotkeySpec>,
 ) -> CaptureOutcome {
     let k = |v: f64| (v * scale()).round() as i32;
     let pad = k(18.0);
-    let client_w = k(450.0);
+    let client_w = k(500.0);
     let inner = client_w - pad * 2;
     let heading_h = k(24.0);
     let note_h = if note.is_empty() { 0 } else { k(34.0) };
@@ -769,7 +814,8 @@ pub fn capture_hotkey(
 
         CAPTURE.with(|c| {
             *c.borrow_mut() = Some(CaptureState {
-                current: *current,
+                current: current.copied(),
+                allow_clear: default.is_none(),
                 picked: None,
                 tone: CaptureTone::Prompt,
                 box_rect,
@@ -843,9 +889,14 @@ pub fn capture_hotkey(
         }
 
         let inset = k(4.0).max(3);
+        let zh = lang::code() == "zh";
+        let current_label = match current {
+            Some(spec) => crate::island::ascii::hotkey_badge(&spec.format()),
+            None => if zh { "[ 未设置 — 请按键录制 ]".into() } else { "[ Unset — press a key ]".into() },
+        };
         child(
             w!("STATIC"),
-            &crate::island::ascii::hotkey_badge(&current.format()),
+            &current_label,
             WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE),
             (
                 box_rect.left + inset,
@@ -857,10 +908,17 @@ pub fn capture_hotkey(
             f_key,
         );
 
-        let initial_status = lang::tr(
-            "Press any shortcut now (Esc to cancel). Default: {keys}",
-            &[("keys", &default.format())],
-        );
+        let initial_status = match default {
+            Some(def) => lang::tr(
+                "Press any shortcut now (Esc to cancel). Default: {keys}",
+                &[("keys", &def.format())],
+            ),
+            None => if zh {
+                "直接按下快捷键（短时间内连按 2~3 次可录双击/三击，Esc 取消）".into()
+            } else {
+                "Press any shortcut (tap 2–3x quickly for multi-tap; Esc to cancel)".into()
+            },
+        };
         child(
             w!("STATIC"),
             &initial_status,
@@ -873,9 +931,16 @@ pub fn capture_hotkey(
         let reset_w = k(108.0);
         let btn_w = k(88.0);
         let btn_gap = k(10.0);
+        let reset_label = if default.is_some() {
+            lang::tr("Default", &[])
+        } else if zh {
+            "清除副键".into()
+        } else {
+            "Clear".into()
+        };
         child(
             w!("BUTTON"),
-            &lang::tr("Default", &[]),
+            &reset_label,
             WINDOW_STYLE(BS_OWNERDRAW as u32),
             (pad, btn_top, reset_w, btn_h),
             IDRESET_,
@@ -903,25 +968,34 @@ pub fn capture_hotkey(
         let _ = SetFocus(Some(hwnd));
 
         let mut msg = MSG::default();
-        while CAPTURE.with(|c| c.borrow().as_ref().map_or(false, |st| st.outcome.is_none()))
-            && GetMessageW(&mut msg, None, 0, 0).as_bool()
-        {
+        let mut fallback = crate::hotkey::KeyEdges::new();
+        while CAPTURE.with(|c| c.borrow().as_ref().is_some_and(|st| st.outcome.is_none())) {
+            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                if msg.message == WM_QUIT { PostQuitMessage(msg.wParam.0 as i32); }
+                finish_capture(hwnd, CaptureOutcome::Cancelled);
+                break;
+            }
             let belongs = msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd).as_bool();
             if belongs {
                 match msg.message {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => {
-                        if GetMessageExtraInfo().0 as usize == super::input::MARK || msg.lParam.0 & (1 << 30) != 0 {
+                    WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                        // The low-level hook owns both edges when installed. Only use
+                        // window messages as a fallback, never count both sources.
+                        let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                        if super::ui::hook_active() || GetMessageExtraInfo().0 as usize == super::input::MARK
+                            || (down && msg.lParam.0 & (1 << 30) != 0) {
                             continue;
                         }
                         let vk = physical_key(msg.wParam.0 as u32, (msg.lParam.0 >> 16) as u32,
                             msg.lParam.0 & (1 << 24) != 0);
-                        handle_captured_key(hwnd, vk, read_modifiers(msg.lParam.0));
+                        if let crate::hotkey::Route::Record(spec) = fallback.route_at(
+                            vk, down, msg.time, true, crate::hotkey::Bindings::default(),
+                        ) {
+                            handle_captured_key(hwnd, spec);
+                        }
                         continue;
                     }
-                    WM_KEYUP | WM_SYSKEYUP | WM_SYSCHAR | WM_CHAR => {
-                        // Swallow key-up and character messages to prevent system menu focus, beeps, or accidental button clicks.
-                        continue;
-                    }
+                    WM_SYSCHAR | WM_CHAR => continue,
                     _ => {}
                 }
             }

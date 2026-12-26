@@ -11,7 +11,7 @@ exclude = ["voice", "agent"]
 # reports it. The crates built on their own have none of their own; the voice reads this one (crates/voice/build.rs),
 # for kalino-hear --version and the folder ONNX Runtime is unpacked into. A test finds it written nowhere else.
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 
 # A debug build (the tests') with its dependencies optimized: decoding and encoding pictures in them is many times
 # faster, and the crates' own code stays as the debugger reads it. The dependencies build once more, then not again.

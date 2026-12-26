@@ -1,9 +1,9 @@
 ; SkyVox Windows 11 x64 Installer Script (Inno Setup 6)
 ; Build example (with bundled X-ASR Offline model):
-;   ISCC.exe /DMyAppVersion=1.0.0 /DPayloadDir="path\to\payload" /DXAsrModelDir="path\to\zipformer-offline" /DOutputDir="path\to\out" SkyVox-Setup.iss
+;   ISCC.exe /DMyAppVersion=1.0.1 /DPayloadDir="path\to\payload" /DXAsrModelDir="path\to\zipformer-offline" /DOutputDir="path\to\out" SkyVox-Setup.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 
 #ifndef PayloadDir

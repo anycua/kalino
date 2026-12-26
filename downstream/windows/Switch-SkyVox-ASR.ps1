@@ -41,9 +41,12 @@ $logDir = Join-Path $env:LOCALAPPDATA 'SkyVox'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $logFile = Join-Path $logDir "skyvox-$Mode.log"
 
+$runtimeDirs = @($root)
+if ($env:SKYVOX_RUNTIME_DIR) { $runtimeDirs += $env:SKYVOX_RUNTIME_DIR }
 function Resolve-ModelDir([string]$sub) {
-    foreach ($base in @("$root\models\$sub", "D:\APP\Kalino-Dev\models\$sub")) {
-        if (Test-Path (Join-Path $base 'tokens.txt')) { return $base }
+    foreach ($dir in $runtimeDirs) {
+        $base = Join-Path $dir "models\$sub"
+        if (Test-Path -LiteralPath (Join-Path $base 'tokens.txt') -PathType Leaf) { return $base }
     }
     return $null
 }
@@ -64,15 +67,23 @@ function Test-Qwen3OnnxCached {
     return $true
 }
 
-function Test-Qwen3TorchAvailable {
-    $py = if (Test-Path "$root\qwen3-torch-venv\Scripts\python.exe") { "$root\qwen3-torch-venv\Scripts\python.exe" }
-          elseif (Test-Path 'D:\APP\Kalino-Dev\qwen3-torch-venv\Scripts\python.exe') { 'D:\APP\Kalino-Dev\qwen3-torch-venv\Scripts\python.exe' }
-          else { $null }
-    $srv = if (Test-Path "$root\qwen3_torch_stt_server.py") { "$root\qwen3_torch_stt_server.py" }
-           elseif (Test-Path 'D:\APP\Kalino-Dev\qwen3_torch_stt_server.py') { 'D:\APP\Kalino-Dev\qwen3_torch_stt_server.py' }
-           else { $null }
-    return ($null -ne $py -and $null -ne $srv)
+function Resolve-RuntimeFile([string]$relative) {
+    foreach ($dir in $runtimeDirs) {
+        $file = Join-Path $dir $relative
+        if (Test-Path -LiteralPath $file -PathType Leaf) { return (Get-Item -LiteralPath $file).FullName }
+    }
 }
+$py = Resolve-RuntimeFile 'qwen3-torch-venv\Scripts\python.exe'
+$srv = Resolve-RuntimeFile 'qwen3_torch_stt_server.py'
+$modelConfig = Resolve-RuntimeFile 'models\Qwen3-ASR-0.6B\config.json'
+$qwenPort = 18900
+if ($env:SKYVOX_QWEN_PORT -and [int]::TryParse($env:SKYVOX_QWEN_PORT, [ref]$qwenPort)) {
+    if ($qwenPort -lt 1 -or $qwenPort -gt 65535) { $qwenPort = 18900 }
+} else { $qwenPort = 18900 }
+$env:SKYVOX_QWEN_PORT = "$qwenPort"
+$env:SKYVOX_QWEN_DIRECTML = $null
+$env:SKYVOX_QWEN_INSTANCE = $null
+$qwenUrl = "http://127.0.0.1:$qwenPort"
 
 function Download-ReleaseModel([string]$assetName, [string]$targetSubDir) {
     $ErrorActionPreference = 'Stop'
@@ -185,7 +196,7 @@ switch ($Mode) {
         }
     }
     'qwen3-torch' {
-        if (Test-Qwen3TorchAvailable) {
+        if ($py -and $srv -and $modelConfig) {
             $qwenUseTorch = $true
         } elseif ((Test-Qwen3OnnxCached) -or $AllowDownload) {
             $qwenUseTorch = $false
@@ -204,14 +215,25 @@ switch ($Mode) {
     }
 }
 
-# Stop existing SkyVox / legacy processes cleanly
+# Scope shutdown to this installation. A second portable copy can have the same file names.
+$ownedServers = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $srv -and $_.CommandLine -and $_.CommandLine.IndexOf($srv, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+if ($qwenUseTorch) {
+    $listeners = Get-NetTCPConnection -LocalPort $qwenPort -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -in @('0.0.0.0', '127.0.0.1', '::') }
+    foreach ($listener in $listeners) {
+        if ($listener.OwningProcess -notin $ownedServers.ProcessId) {
+            "[SkyVox] Qwen3 port $qwenPort is already in use" | Out-File -FilePath $logFile -Append
+            exit 1
+        }
+    }
+}
 Get-Process -Name 'skyvox', 'skyvox-agent', 'skyvox-hear', 'kalino', 'kalino-agent', 'kalino-hear' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and (Split-Path -Parent $_.Path) -eq $root } |
     Stop-Process -Force -ErrorAction SilentlyContinue
-
-# Stop any local PyTorch Qwen3 STT server to release 100% VRAM
-Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like '*qwen3_torch_stt_server.py*' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+foreach ($server in $ownedServers) {
+    Stop-Process -Id $server.ProcessId -Force -ErrorAction SilentlyContinue
+}
 
 Start-Sleep -Milliseconds 450
 
@@ -232,34 +254,43 @@ try {
         }
         'qwen3-torch' {
             if ($qwenUseTorch) {
-                $py = if (Test-Path "$root\qwen3-torch-venv\Scripts\python.exe") {
-                    "$root\qwen3-torch-venv\Scripts\python.exe"
-                } else {
-                    'D:\APP\Kalino-Dev\qwen3-torch-venv\Scripts\python.exe'
+                $idlePolicy = switch (([string]$settings.qwen_idle_policy).Trim().ToLowerInvariant()) {
+                    { $_ -in @('keep','vram','resident') } { 'keep' }
+                    { $_ -in @('unload','evict','full') } { 'unload' }
+                    default { 'ram' }
                 }
-                $srv = if (Test-Path "$root\qwen3_torch_stt_server.py") {
-                    "$root\qwen3_torch_stt_server.py"
-                } else {
-                    'D:\APP\Kalino-Dev\qwen3_torch_stt_server.py'
-                }
+                $idleMins = 5
+                if (-not [int]::TryParse([string]$settings.qwen_idle_mins, [ref]$idleMins) -or $idleMins -lt 1 -or $idleMins -gt 120) { $idleMins = 5 }
                 $srvLog = Join-Path $logDir 'skyvox-qwen3-torch-server.log'
-                $qwenProc = Start-Process -FilePath $py -ArgumentList @($srv, '--port', '18900', '--use-context') -WindowStyle Hidden -PassThru -RedirectStandardOutput $srvLog -RedirectStandardError ($srvLog + '.err')
+                $modelDir = Split-Path -Parent $modelConfig
+                $instance = [Guid]::NewGuid().ToString('N')
+                $env:SKYVOX_QWEN_INSTANCE = $instance
+                $serverArgs = @(('"' + $srv + '"'), '--port', "$qwenPort", '--use-context', '--model-dir', ('"' + $modelDir + '"'), '--idle-policy', $idlePolicy, '--idle-mins', "$idleMins")
+                $qwenProc = Start-Process -FilePath $py -ArgumentList $serverArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $srvLog -RedirectStandardError ($srvLog + '.err') -ErrorAction Stop
                 $ready = $false
-                for ($i = 0; $i -lt 120; $i++) {
-                    Start-Sleep -Milliseconds 500
-                    if ($qwenProc.HasExited) { break }
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                while ($timer.Elapsed.TotalSeconds -lt 95 -and -not $qwenProc.HasExited) {
+                    Start-Sleep -Milliseconds 300
                     try {
-                        $r = Invoke-WebRequest -Uri 'http://127.0.0.1:18900/health' -TimeoutSec 2 -UseBasicParsing
-                        if ($r.StatusCode -eq 200) { $ready = $true; break }
+                        $r = Invoke-RestMethod -Uri "$qwenUrl/health" -TimeoutSec 2 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+                        if ($r.ok -eq $true -and $r.instance -ceq $instance -and $r.state -eq 'gpu' -and -not $qwenProc.HasExited) {
+                            $ready = $true
+                            break
+                        }
                     } catch {}
                 }
                 if (-not $ready) {
-                    "[SkyVox] qwen3-torch server failed to become healthy within 60s" | Out-File -FilePath $logFile -Append
+                    "[SkyVox] Qwen3 startup failed or timed out. See $srvLog.err" | Out-File -FilePath $logFile -Append
                     exit 1
                 }
-                & $exe start --voice-preset qwen3-torch --hotwords $Hotwords *>> $logFile
+                if ($qwenPort -eq 18900) {
+                    & $exe start --voice-preset qwen3-torch --hotwords $Hotwords *>> $logFile
+                } else {
+                    & $exe start --stt-url "$qwenUrl/v1" --stt-model 'Qwen/Qwen3-ASR-0.6B' --hotwords $Hotwords *>> $logFile
+                }
             } else {
-                # Pure Rust ONNX DirectML GPU path (no Python/CUDA setup needed; downloads only after explicit -AllowDownload)
+                # DirectML has no Python supervisor or live idle controls.
+                $env:SKYVOX_QWEN_DIRECTML = '1'
                 & $exe start --voice-preset qwen3-0.6b --voice-device directml --hotwords $Hotwords *>> $logFile
             }
         }
@@ -292,7 +323,18 @@ try {
     }
 } finally {
     Remove-Item Env:\SKYVOX_CUSTOM_STT_KEY -ErrorAction SilentlyContinue
-    if ($qwenProc -and -not $qwenProc.HasExited) {
-        Stop-Process -Id $qwenProc.Id -Force -ErrorAction SilentlyContinue
+    if ($qwenProc) {
+        try {
+            if (-not $qwenProc.HasExited) {
+                if ($PSVersionTable.PSVersion.Major -ge 7) { $qwenProc.Kill($true) }
+                else {
+                    Get-CimInstance Win32_Process -Filter "ParentProcessId=$($qwenProc.Id) AND Name='python.exe'" |
+                        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($srv) } |
+                        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                    $qwenProc.Kill()
+                }
+                [void]$qwenProc.WaitForExit(3000)
+            }
+        } finally { $qwenProc.Dispose() }
     }
 }

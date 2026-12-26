@@ -77,11 +77,87 @@ impl AsrBackend {
             (AsrBackend::XAsrStream, false) => "0 VRAM · 36ms live streaming",
             (AsrBackend::XAsrOffline, true) => "0 显存 · 71ms 双向高精度",
             (AsrBackend::XAsrOffline, false) => "0 VRAM · 71ms high-accuracy offline",
-            (AsrBackend::Qwen3Torch, true) => "RTX GPU · PyTorch BF16 大模型",
-            (AsrBackend::Qwen3Torch, false) => "RTX GPU · PyTorch BF16 large model",
+            (AsrBackend::Qwen3Torch, true) => "本地 GPU · PyTorch 或 DirectML",
+            (AsrBackend::Qwen3Torch, false) => "Local GPU · PyTorch or DirectML",
             (AsrBackend::CustomApi, true) => "OpenAI 兼容语音转写接口（URL / 模型 / Key）",
             (AsrBackend::CustomApi, false) => "OpenAI-compatible STT API (URL / model / key)",
         }
+    }
+}
+
+/// Idle GPU VRAM management policy for local Qwen3-ASR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QwenIdlePolicy {
+    KeepInVram,
+    #[default]
+    OffloadToRam,
+    FullUnload,
+}
+
+impl QwenIdlePolicy {
+    pub const ALL: [QwenIdlePolicy; 3] = [
+        QwenIdlePolicy::KeepInVram,
+        QwenIdlePolicy::OffloadToRam,
+        QwenIdlePolicy::FullUnload,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            QwenIdlePolicy::KeepInVram => "keep",
+            QwenIdlePolicy::OffloadToRam => "ram",
+            QwenIdlePolicy::FullUnload => "unload",
+        }
+    }
+
+    pub fn from_str_or_default(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keep" | "vram" | "resident" => QwenIdlePolicy::KeepInVram,
+            "ram" | "cpu" | "offload" => QwenIdlePolicy::OffloadToRam,
+            "unload" | "evict" | "full" => QwenIdlePolicy::FullUnload,
+            _ => QwenIdlePolicy::OffloadToRam,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        let zh = lang::code() == "zh";
+        match (self, zh) {
+            (QwenIdlePolicy::KeepInVram, true) => "常驻显存",
+            (QwenIdlePolicy::KeepInVram, false) => "Keep VRAM",
+            (QwenIdlePolicy::OffloadToRam, true) => "卸回内存",
+            (QwenIdlePolicy::OffloadToRam, false) => "Offload to RAM",
+            (QwenIdlePolicy::FullUnload, true) => "彻底卸载",
+            (QwenIdlePolicy::FullUnload, false) => "Full Unload",
+        }
+    }
+
+    pub fn description(self, mins: u16) -> String {
+        let zh = lang::code() == "zh";
+        match (self, zh) {
+            (QwenIdlePolicy::KeepInVram, true) => "保持常驻显存（零唤醒延迟）".into(),
+            (QwenIdlePolicy::KeepInVram, false) => "Stay resident in VRAM (zero wake latency)".into(),
+            (QwenIdlePolicy::OffloadToRam, true) => {
+                format!("空闲 {mins} 分钟后移至内存 · 快速唤醒")
+            }
+            (QwenIdlePolicy::OffloadToRam, false) => {
+                format!("Move to RAM after {mins} min · Fast wake")
+            }
+            (QwenIdlePolicy::FullUnload, true) => {
+                format!("空闲 {mins} 分钟后释放模型 · 下次需重新加载")
+            }
+            (QwenIdlePolicy::FullUnload, false) => {
+                format!("Unload after {mins} min · Cold start next time")
+            }
+        }
+    }
+}
+
+pub const DEFAULT_QWEN_IDLE_MINS: u16 = 5;
+
+pub fn next_qwen_idle_mins(current: u16) -> u16 {
+    match current {
+        0..=3 => 5,
+        4..=5 => 10,
+        _ => 3,
     }
 }
 
@@ -115,24 +191,16 @@ pub fn asr_model_ready_in(
     hf_hub: &Path,
     check_dev_fallback: bool,
 ) -> bool {
-    let has_zipformer = |sub: &str| {
-        let in_install = install_dir
-            .map(|d| d.join("models").join(sub).join("tokens.txt").is_file())
-            .unwrap_or(false);
-        let in_dev = check_dev_fallback
-            && Path::new(r"D:\APP\Kalino-Dev\models").join(sub).join("tokens.txt").is_file();
-        in_install || in_dev
+    let extra = check_dev_fallback.then(|| std::env::var_os("SKYVOX_RUNTIME_DIR"))
+        .flatten().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+    let exists = |relative: &str| {
+        install_dir.into_iter().chain(extra.as_deref()).any(|dir| dir.join(relative).is_file())
     };
+    let has_zipformer = |sub: &str| exists(&format!("models/{sub}/tokens.txt"));
     let has_qwen3_torch = || {
-        let py_ok = install_dir
-            .map(|d| d.join("qwen3-torch-venv").join("Scripts").join("python.exe").is_file())
-            .unwrap_or(false)
-            || (check_dev_fallback && Path::new(r"D:\APP\Kalino-Dev\qwen3-torch-venv\Scripts\python.exe").is_file());
-        let srv_ok = install_dir
-            .map(|d| d.join("qwen3_torch_stt_server.py").is_file())
-            .unwrap_or(false)
-            || (check_dev_fallback && Path::new(r"D:\APP\Kalino-Dev\qwen3_torch_stt_server.py").is_file());
-        py_ok && srv_ok
+        exists("qwen3-torch-venv/Scripts/python.exe")
+            && exists("qwen3_torch_stt_server.py")
+            && exists("models/Qwen3-ASR-0.6B/config.json")
     };
     let has_qwen3_onnx = || {
         let snap = hf_hub
@@ -220,6 +288,10 @@ pub struct Settings {
     pub custom_stt_model: String,
     /// Custom STT API key (optional; never passed on process command lines or shown in plaintext).
     pub custom_stt_key: String,
+    /// Idle GPU VRAM policy for Qwen3 (`"ram"` default: offload to RAM for ~1s hot wake).
+    pub qwen_idle_policy: QwenIdlePolicy,
+    /// Inactivity timeout in minutes before Qwen3 idle VRAM release triggers (default 5).
+    pub qwen_idle_mins: u16,
 }
 
 impl Settings {
@@ -233,12 +305,38 @@ impl Settings {
             .as_array()
             .map_or(vec![], |a| a.iter().filter_map(Value::as_f64).filter(|n| n.is_finite()).collect());
         let hk = &v["hotkeys"];
+        let hk_alt = &v["hotkeys_alt"];
+        let read_pair = |action: HotkeyAction| -> (String, String) {
+            let key = action.key_name();
+            if let Some(arr) = hk[key].as_array() {
+                let first = arr.first().and_then(Value::as_str);
+                let second = arr.get(1).and_then(Value::as_str).or_else(|| hk_alt[key].as_str());
+                return (
+                    HotkeyConfig::normalized_or_default(action, first),
+                    HotkeyConfig::normalized_optional(second),
+                );
+            }
+            (
+                HotkeyConfig::normalized_or_default(action, hk[key].as_str()),
+                HotkeyConfig::normalized_optional(hk_alt[key].as_str()),
+            )
+        };
+        let (listen, listen_alt) = read_pair(HotkeyAction::Listen);
+        let (always_listen, always_listen_alt) = read_pair(HotkeyAction::AlwaysListen);
+        let (stop, stop_alt) = read_pair(HotkeyAction::Stop);
+        let (panel, panel_alt) = read_pair(HotkeyAction::Panel);
+        let (quick, quick_alt) = read_pair(HotkeyAction::Quick);
         let hotkeys = HotkeyConfig {
-            listen: HotkeyConfig::normalized_or_default(HotkeyAction::Listen, hk["listen"].as_str()),
-            always_listen: HotkeyConfig::normalized_or_default(HotkeyAction::AlwaysListen, hk["always_listen"].as_str()),
-            stop: HotkeyConfig::normalized_or_default(HotkeyAction::Stop, hk["stop"].as_str()),
-            panel: HotkeyConfig::normalized_or_default(HotkeyAction::Panel, hk["panel"].as_str()),
-            quick: HotkeyConfig::normalized_or_default(HotkeyAction::Quick, hk["quick"].as_str()),
+            listen,
+            always_listen,
+            stop,
+            panel,
+            quick,
+            listen_alt,
+            always_listen_alt,
+            stop_alt,
+            panel_alt,
+            quick_alt,
         };
         let mouse_guard = v["mouse_guard"]
             .as_str()
@@ -251,6 +349,15 @@ impl Settings {
         let custom_stt_url = v["custom_stt_url"].as_str().unwrap_or("").trim().to_string();
         let custom_stt_model = v["custom_stt_model"].as_str().unwrap_or("").trim().to_string();
         let custom_stt_key = v["custom_stt_key"].as_str().unwrap_or("").trim().to_string();
+        let qwen_idle_policy = v["qwen_idle_policy"]
+            .as_str()
+            .map(QwenIdlePolicy::from_str_or_default)
+            .unwrap_or_default();
+        let qwen_idle_mins = v["qwen_idle_mins"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&n| (1..=120).contains(&n))
+            .unwrap_or(DEFAULT_QWEN_IDLE_MINS);
         Settings {
             trigger: if trigger.is_empty() { vec![RIGHT_CTRL] } else { trigger },
             always: v["always_listen"].as_bool(),
@@ -264,6 +371,8 @@ impl Settings {
             custom_stt_url,
             custom_stt_model,
             custom_stt_key,
+            qwen_idle_policy,
+            qwen_idle_mins,
         }
     }
 
@@ -298,8 +407,20 @@ impl Settings {
                 "quick": self.hotkeys.quick,
             }),
         );
+        if self.hotkeys.has_any_alt() {
+            let mut alt_map = Json::new();
+            for action in HotkeyAction::ALL {
+                let raw = self.hotkeys.get_slot(action, crate::hotkey::HotkeySlot::Secondary).trim();
+                if !raw.is_empty() {
+                    alt_map.insert(action.key_name().into(), json!(raw));
+                }
+            }
+            out.insert("hotkeys_alt".into(), Value::Object(alt_map));
+        }
         out.insert("mouse_guard".into(), json!(self.mouse_guard.as_str()));
         out.insert("asr_backend".into(), json!(self.asr_backend.as_str()));
+        out.insert("qwen_idle_policy".into(), json!(self.qwen_idle_policy.as_str()));
+        out.insert("qwen_idle_mins".into(), json!(self.qwen_idle_mins));
         if !self.custom_stt_url.trim().is_empty() {
             out.insert("custom_stt_url".into(), json!(self.custom_stt_url.trim()));
         }

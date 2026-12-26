@@ -119,8 +119,10 @@ struct HubLabels {
     reasoning: [RefCell<CachedText>; 4],
     guards: [RefCell<CachedText>; 3],
     asr: [RefCell<CachedText>; 4],
+    qwen_idle: [RefCell<CachedText>; 3],
     hint: RefCell<CachedText>,
     keys: [RefCell<CachedText>; 5],
+    keys_alt: [RefCell<CachedText>; 5],
 }
 
 struct CachedShell {
@@ -2217,6 +2219,129 @@ impl D2dSurface {
                 }
             }
         }
+        if let Some(segs) = layout.qwen_idle_segs {
+            let slot = absolute(RectF {
+                x: segs[0].1.x,
+                y: segs[0].1.y,
+                w: segs[0].1.w * 3.0,
+                h: segs[0].1.h,
+            });
+            if slot.y < vp.y + vp.h && slot.y + slot.h > vp.y {
+                self.paint_ascii_chip(
+                    slot,
+                    12.0,
+                    BG_OBSIDIAN,
+                    0.92,
+                    ACCENT_NEBULA_DEEP,
+                    0.46,
+                    a,
+                );
+                for (idx, (policy, r_local)) in segs.into_iter().enumerate() {
+                    let r = RectF {
+                        x: cap.x + r_local.x + 2.0,
+                        y: cap.y + r_local.y + 2.0,
+                        w: r_local.w - 4.0,
+                        h: r_local.h - 4.0,
+                    };
+                    let selected = snap.qwen_idle_policy == policy;
+                    let hot = hovered(HubHit::QwenIdlePolicy(policy));
+                    if selected {
+                        self.paint_ascii_chip(
+                            r,
+                            10.0,
+                            ACCENT_SHIMMER,
+                            CARD_SELECTED_ALPHA,
+                            ACCENT_SHIMMER,
+                            0.52,
+                            a,
+                        );
+                    } else if hot {
+                        self.fill_rr(r, 10.0, ACCENT_NEBULA, CARD_HOVER_ALPHA * a);
+                    }
+                    let mut cache = self.hub_text.qwen_idle[idx].borrow_mut();
+                    let lbl = cache.get(policy.label(), selected as usize, || segment_label(policy.label(), selected));
+                    self.draw_text(
+                        lbl,
+                        &self.fmt_tiny,
+                        r,
+                        if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        0.98 * a,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                }
+            }
+        }
+        if let Some(btns) = layout.hotkey_alt_btns {
+            let zh = lang::code() == "zh";
+            for (action, r_local) in btns {
+                let r = absolute(r_local);
+                if r.y >= vp.y + vp.h || r.y + r.h <= vp.y {
+                    continue;
+                }
+                let raw = snap.hotkeys.get_slot(action, crate::hotkey::HotkeySlot::Secondary).trim();
+                let set_alt = !raw.is_empty();
+                let warn = set_alt && !snap.available_alt[action as usize];
+                let hit = HubHit::HotkeyAlt(action);
+                let hot = hovered(hit);
+                let pressed = ctx.pressed == UpgradedHit::Hub(hit);
+                let accent = if warn {
+                    ACCENT_DANGER
+                } else if set_alt {
+                    ACCENT_SHIMMER
+                } else {
+                    ACCENT_NEBULA_SOFT
+                };
+                self.paint_ascii_chip(
+                    r,
+                    11.0,
+                    if pressed {
+                        accent
+                    } else if hot {
+                        BG_OBSIDIAN_RAISED
+                    } else if set_alt {
+                        BG_OBSIDIAN_CARD
+                    } else {
+                        BG_OBSIDIAN
+                    },
+                    if pressed {
+                        0.28
+                    } else if hot {
+                        0.95
+                    } else if set_alt {
+                        0.86
+                    } else {
+                        0.55
+                    },
+                    if hot || warn || set_alt {
+                        accent
+                    } else {
+                        ACCENT_NEBULA_DEEP
+                    },
+                    if hot || warn { 0.62 } else if set_alt { 0.48 } else { 0.34 },
+                    a,
+                );
+                let mut cache = self.hub_text.keys_alt[action as usize].borrow_mut();
+                let lbl = cache.get(raw, zh as usize | ((warn as usize) << 1), || {
+                    crate::island::hub::secondary_label(raw, zh, warn)
+                });
+                self.draw_text(
+                    lbl,
+                    &self.fmt_tiny,
+                    RectF { x: r.x + 4.0, w: (r.w - 8.0).max(1.0), ..r },
+                    if warn {
+                        ACCENT_DANGER
+                    } else if set_alt {
+                        TEXT_PRIMARY
+                    } else if hot {
+                        TEXT_SECONDARY
+                    } else {
+                        TEXT_MUTED
+                    },
+                    0.96 * a,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            }
+        }
         for row in &layout.rows {
             let r = absolute(row.rect);
             if r.y >= vp.y + vp.h || r.y + r.h <= vp.y {
@@ -2276,10 +2401,14 @@ impl D2dSurface {
             let toggle = matches!(row.hit, Some(HubHit::ToggleIsland | HubHit::TogglePanel));
             let space = if toggle {
                 72.0
-            } else if row.hit == Some(HubHit::ConfigureCustomStt) {
-                84.0
+            } else if row.is_note {
+                108.0
             } else if matches!(row.hit, Some(HubHit::Hotkey(_))) {
-                r.w * 0.62
+                (r.w * 0.56).min(164.0)
+            } else if row.hit == Some(HubHit::ResetPosition) {
+                16.0
+            } else if row.hit == Some(HubHit::CheckUpdate) {
+                78.0
             } else if row.hit == Some(HubHit::Models) {
                 r.w * 0.49
             } else if row.detail.is_empty() {
@@ -2317,7 +2446,7 @@ impl D2dSurface {
                 w: (r.w - left - space - 14.0).max(1.0),
                 ..r
             };
-            if active && row.is_note {
+            if row.is_note {
                 self.draw_text(
                     &row.title,
                     &self.fmt_tiny,
@@ -2381,7 +2510,7 @@ impl D2dSurface {
                 };
                 self.draw_text(
                     &row.detail,
-                    if row.hit == Some(HubHit::ConfigureCustomStt) { &self.fmt_tiny } else { &self.fmt_mono_sm },
+                    if row.is_note || row.hit == Some(HubHit::CheckUpdate) { &self.fmt_tiny } else { &self.fmt_mono_sm },
                     detail,
                     if row.hit == Some(HubHit::ConfigureCustomStt) {
                         if hot { TEXT_PRIMARY } else { ACCENT_SHIMMER }

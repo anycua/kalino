@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "kalino-agent"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "kalino-agent-core",
  "serde_json",

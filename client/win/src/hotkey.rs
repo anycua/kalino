@@ -1,5 +1,5 @@
-//! Pure-logic global hotkey parsing, validation, formatting, configuration, and combo collision checks.
-//! Mirrors Win32 `RegisterHotKey` modifier flags without depending on Win32 headers so unit tests run anywhere.
+//! Pure-logic global hotkey parsing, validation, formatting, multi-tap support, dual-slot configuration,
+//! and combo collision checks. Mirrors Win32 `RegisterHotKey` modifier flags without depending on Win32 headers.
 
 use crate::keys::Modifier;
 use std::fmt;
@@ -11,8 +11,15 @@ pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
+
+pub const VK_LSHIFT: u32 = 0xA0;
+pub const VK_RSHIFT: u32 = 0xA1;
+pub const VK_LCONTROL: u32 = 0xA2;
 pub const VK_RCONTROL: u32 = 0xA3;
+pub const VK_LMENU: u32 = 0xA4;
 pub const VK_RMENU: u32 = 0xA5;
+pub const VK_LWIN: u32 = 0x5B;
+pub const VK_RWIN: u32 = 0x5C;
 pub const VK_APPS: u32 = 0x5D;
 pub const VK_F23: u32 = 0x86;
 
@@ -55,6 +62,8 @@ pub const DEFAULT_ALWAYS_LISTEN: &str = "Ctrl+Alt+L";
 pub const DEFAULT_STOP: &str = "Ctrl+Alt+Esc";
 pub const DEFAULT_PANEL: &str = "Ctrl+Alt+K";
 pub const DEFAULT_QUICK: &str = "Ctrl+Alt+Enter";
+
+pub const MAX_HOTKEY_TAPS: u8 = 3;
 
 const PRIMARY_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_WIN;
 const KNOWN_MODS: u32 = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN;
@@ -104,6 +113,17 @@ impl HotkeyAction {
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HotkeySlot {
+    Primary = 0,
+    Secondary = 1,
+}
+
+impl HotkeySlot {
+    pub const ALL: [HotkeySlot; 2] = [HotkeySlot::Primary, HotkeySlot::Secondary];
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HotkeyError {
     Empty,
@@ -137,17 +157,44 @@ impl std::error::Error for HotkeyError {}
 pub struct HotkeySpec {
     pub mods: u32,
     pub vk: u32,
+    /// Number of consecutive quick taps required to trigger (`1` = single press, `2` = double-tap, `3` = triple-tap).
+    pub taps: u8,
 }
 
 impl HotkeySpec {
-    pub fn new(mods: u32, vk: u32) -> Result<Self, HotkeyError> {
-        let clean_mods = mods & KNOWN_MODS;
-        Self::validate(clean_mods, vk)?;
-        Ok(Self { mods: clean_mods, vk })
+    // The shorter binding would fire before the longer gesture could complete.
+    pub fn conflicts_with(self, other: Self) -> bool {
+        self.mods == other.mods && self.vk == other.vk
     }
 
-    /// Builds and validates a `HotkeySpec` directly from a Win32 `WM_KEYDOWN` / `WM_SYSKEYDOWN` event.
+    pub fn new(mods: u32, vk: u32) -> Result<Self, HotkeyError> {
+        Self::new_taps(mods, vk, 1)
+    }
+
+    pub fn new_taps(mods: u32, vk: u32, taps: u8) -> Result<Self, HotkeyError> {
+        let clean_mods = mods & KNOWN_MODS;
+        Self::validate_taps(clean_mods, vk, taps)?;
+        Ok(Self {
+            mods: clean_mods,
+            vk,
+            taps,
+        })
+    }
+
+    /// Builds and validates a single-tap `HotkeySpec` directly from a Win32 `WM_KEYDOWN` / `WM_SYSKEYDOWN` event.
     pub fn from_key_event(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> Result<Self, HotkeyError> {
+        Self::from_key_event_taps(vk, ctrl, alt, shift, win, 1)
+    }
+
+    /// Builds and validates a `HotkeySpec` with an explicit tap count (`1..=3`).
+    pub fn from_key_event_taps(
+        vk: u32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        taps: u8,
+    ) -> Result<Self, HotkeyError> {
         let mut mods = 0u32;
         if ctrl {
             mods |= MOD_CONTROL;
@@ -161,17 +208,34 @@ impl HotkeySpec {
         if win {
             mods |= MOD_WIN;
         }
-        Self::new(mods, vk)
+        Self::new_taps(mods, vk, taps)
     }
 
     pub fn validate(mods: u32, vk: u32) -> Result<(), HotkeyError> {
-        if vk == 0 || (is_modifier_vk(vk) && !(mods == 0 && matches!(vk, VK_RCONTROL | VK_RMENU))) {
+        Self::validate_taps(mods, vk, 1)
+    }
+
+    pub fn validate_taps(mods: u32, vk: u32, taps: u8) -> Result<(), HotkeyError> {
+        if !(1..=MAX_HOTKEY_TAPS).contains(&taps) {
+            return Err(HotkeyError::UnknownToken(format!("{taps}x")));
+        }
+        let m = mods & KNOWN_MODS;
+        if vk == 0 {
             return Err(HotkeyError::ModifierOnly);
+        }
+        if is_modifier_vk(vk) {
+            let allowed_solo_mod = if taps == 1 {
+                m == 0 && matches!(vk, VK_RCONTROL | VK_RMENU)
+            } else {
+                m == 0 && is_physical_modifier_vk(vk)
+            };
+            if !allowed_solo_mod {
+                return Err(HotkeyError::ModifierOnly);
+            }
         }
         if vk == VK_F12 {
             return Err(HotkeyError::ReservedKey("F12".into()));
         }
-        let m = mods & KNOWN_MODS;
         if m == 0 && vk == VK_ESCAPE {
             return Err(HotkeyError::BareEscape);
         }
@@ -180,7 +244,7 @@ impl HotkeySpec {
         }
         if m & PRIMARY_MODS == 0 {
             let allowed_without_primary = if m == 0 {
-                is_standalone_key(vk)
+                is_standalone_key(vk) || (taps >= 2 && is_physical_modifier_vk(vk))
             } else if m == MOD_SHIFT {
                 is_shift_standalone_key(vk)
             } else {
@@ -207,16 +271,27 @@ impl HotkeySpec {
 
     pub fn parse(input: &str) -> Result<Self, HotkeyError> {
         let trimmed = input.trim();
-        match trimmed.to_ascii_lowercase().as_str() {
-            "copilot" => return Self::new(MOD_WIN | MOD_SHIFT, VK_F23),
-            "right ctrl" | "right control" | "rctrl" => return Self::new(0, VK_RCONTROL),
-            "right alt" | "ralt" => return Self::new(0, VK_RMENU),
-            _ => {}
-        }
         if trimmed.is_empty() {
             return Err(HotkeyError::Empty);
         }
-        let tokens = split_tokens(trimmed);
+        let (taps, rest) = strip_tap_prefix(trimmed);
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Err(HotkeyError::Empty);
+        }
+        match rest.to_ascii_lowercase().as_str() {
+            "copilot" => return Self::new_taps(MOD_WIN | MOD_SHIFT, VK_F23, taps),
+            "left ctrl" | "left control" | "lctrl" => return Self::new_taps(0, VK_LCONTROL, taps),
+            "right ctrl" | "right control" | "rctrl" => return Self::new_taps(0, VK_RCONTROL, taps),
+            "left alt" | "lalt" => return Self::new_taps(0, VK_LMENU, taps),
+            "right alt" | "ralt" => return Self::new_taps(0, VK_RMENU, taps),
+            "left shift" | "lshift" => return Self::new_taps(0, VK_LSHIFT, taps),
+            "right shift" | "rshift" => return Self::new_taps(0, VK_RSHIFT, taps),
+            "left win" | "lwin" => return Self::new_taps(0, VK_LWIN, taps),
+            "right win" | "rwin" => return Self::new_taps(0, VK_RWIN, taps),
+            _ => {}
+        }
+        let tokens = split_tokens(rest);
         if tokens.is_empty() {
             return Err(HotkeyError::Empty);
         }
@@ -241,30 +316,36 @@ impl HotkeySpec {
         let Some(vk) = key_vk else {
             return Err(HotkeyError::ModifierOnly);
         };
-        Self::new(mods, vk)
+        Self::new_taps(mods, vk, taps)
     }
 
     pub fn format(&self) -> String {
-        if self.vk == VK_F23 && self.mods == MOD_WIN | MOD_SHIFT {
-            return "Copilot".into();
+        let base = if self.vk == VK_F23 && self.mods == MOD_WIN | MOD_SHIFT {
+            "Copilot".to_string()
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if self.mods & MOD_CONTROL != 0 {
+                parts.push("Ctrl".into());
+            }
+            if self.mods & MOD_ALT != 0 {
+                parts.push("Alt".into());
+            }
+            if self.mods & MOD_SHIFT != 0 {
+                parts.push("Shift".into());
+            }
+            if self.mods & MOD_WIN != 0 {
+                parts.push("Win".into());
+            }
+            if let Some(k) = format_vk(self.vk) {
+                parts.push(k);
+            }
+            parts.join("+")
+        };
+        if self.taps > 1 {
+            format!("{}x {base}", self.taps)
+        } else {
+            base
         }
-        let mut parts: Vec<String> = Vec::new();
-        if self.mods & MOD_CONTROL != 0 {
-            parts.push("Ctrl".into());
-        }
-        if self.mods & MOD_ALT != 0 {
-            parts.push("Alt".into());
-        }
-        if self.mods & MOD_SHIFT != 0 {
-            parts.push("Shift".into());
-        }
-        if self.mods & MOD_WIN != 0 {
-            parts.push("Win".into());
-        }
-        if let Some(k) = format_vk(self.vk) {
-            parts.push(k);
-        }
-        parts.join("+")
     }
 
     /// Whether a `SendInput` combo (`mods` + `vks`) would trigger this registered hotkey.
@@ -299,6 +380,25 @@ impl fmt::Display for HotkeySpec {
     }
 }
 
+fn strip_tap_prefix(input: &str) -> (u8, &str) {
+    let lower = input.to_ascii_lowercase();
+    for (prefix, taps) in [
+        ("2x ", 2u8),
+        ("2× ", 2),
+        ("2x+", 2),
+        ("double ", 2),
+        ("3x ", 3),
+        ("3× ", 3),
+        ("3x+", 3),
+        ("triple ", 3),
+    ] {
+        if lower.starts_with(prefix) {
+            return (taps, &input[prefix.len()..]);
+        }
+    }
+    (1, input)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotkeyConfig {
     pub listen: String,
@@ -306,6 +406,11 @@ pub struct HotkeyConfig {
     pub stop: String,
     pub panel: String,
     pub quick: String,
+    pub listen_alt: String,
+    pub always_listen_alt: String,
+    pub stop_alt: String,
+    pub panel_alt: String,
+    pub quick_alt: String,
 }
 
 impl Default for HotkeyConfig {
@@ -316,34 +421,71 @@ impl Default for HotkeyConfig {
             stop: DEFAULT_STOP.into(),
             panel: DEFAULT_PANEL.into(),
             quick: DEFAULT_QUICK.into(),
+            listen_alt: String::new(),
+            always_listen_alt: String::new(),
+            stop_alt: String::new(),
+            panel_alt: String::new(),
+            quick_alt: String::new(),
         }
     }
 }
 
 impl HotkeyConfig {
     pub fn get(&self, action: HotkeyAction) -> &str {
-        match action {
-            HotkeyAction::Listen => &self.listen,
-            HotkeyAction::AlwaysListen => &self.always_listen,
-            HotkeyAction::Stop => &self.stop,
-            HotkeyAction::Panel => &self.panel,
-            HotkeyAction::Quick => &self.quick,
+        self.get_slot(action, HotkeySlot::Primary)
+    }
+
+    pub fn get_slot(&self, action: HotkeyAction, slot: HotkeySlot) -> &str {
+        match (action, slot) {
+            (HotkeyAction::Listen, HotkeySlot::Primary) => &self.listen,
+            (HotkeyAction::AlwaysListen, HotkeySlot::Primary) => &self.always_listen,
+            (HotkeyAction::Stop, HotkeySlot::Primary) => &self.stop,
+            (HotkeyAction::Panel, HotkeySlot::Primary) => &self.panel,
+            (HotkeyAction::Quick, HotkeySlot::Primary) => &self.quick,
+            (HotkeyAction::Listen, HotkeySlot::Secondary) => &self.listen_alt,
+            (HotkeyAction::AlwaysListen, HotkeySlot::Secondary) => &self.always_listen_alt,
+            (HotkeyAction::Stop, HotkeySlot::Secondary) => &self.stop_alt,
+            (HotkeyAction::Panel, HotkeySlot::Secondary) => &self.panel_alt,
+            (HotkeyAction::Quick, HotkeySlot::Secondary) => &self.quick_alt,
         }
     }
 
     pub fn set(&mut self, action: HotkeyAction, spec: &HotkeySpec) {
-        let formatted = spec.format();
-        match action {
-            HotkeyAction::Listen => self.listen = formatted,
-            HotkeyAction::AlwaysListen => self.always_listen = formatted,
-            HotkeyAction::Stop => self.stop = formatted,
-            HotkeyAction::Panel => self.panel = formatted,
-            HotkeyAction::Quick => self.quick = formatted,
+        self.set_slot(action, HotkeySlot::Primary, Some(spec));
+    }
+
+    pub fn set_slot(&mut self, action: HotkeyAction, slot: HotkeySlot, spec: Option<&HotkeySpec>) {
+        let formatted = spec.map(HotkeySpec::format).unwrap_or_default();
+        match (action, slot) {
+            (HotkeyAction::Listen, HotkeySlot::Primary) => self.listen = formatted,
+            (HotkeyAction::AlwaysListen, HotkeySlot::Primary) => self.always_listen = formatted,
+            (HotkeyAction::Stop, HotkeySlot::Primary) => self.stop = formatted,
+            (HotkeyAction::Panel, HotkeySlot::Primary) => self.panel = formatted,
+            (HotkeyAction::Quick, HotkeySlot::Primary) => self.quick = formatted,
+            (HotkeyAction::Listen, HotkeySlot::Secondary) => self.listen_alt = formatted,
+            (HotkeyAction::AlwaysListen, HotkeySlot::Secondary) => self.always_listen_alt = formatted,
+            (HotkeyAction::Stop, HotkeySlot::Secondary) => self.stop_alt = formatted,
+            (HotkeyAction::Panel, HotkeySlot::Secondary) => self.panel_alt = formatted,
+            (HotkeyAction::Quick, HotkeySlot::Secondary) => self.quick_alt = formatted,
         }
     }
 
     pub fn parsed(&self, action: HotkeyAction) -> Result<HotkeySpec, HotkeyError> {
         HotkeySpec::parse(self.get(action))
+    }
+
+    pub fn parsed_slot(&self, action: HotkeyAction, slot: HotkeySlot) -> Option<Result<HotkeySpec, HotkeyError>> {
+        let raw = self.get_slot(action, slot).trim();
+        if raw.is_empty() && slot == HotkeySlot::Secondary {
+            return None;
+        }
+        Some(HotkeySpec::parse(raw))
+    }
+
+    pub fn has_any_alt(&self) -> bool {
+        HotkeyAction::ALL
+            .into_iter()
+            .any(|a| !self.get_slot(a, HotkeySlot::Secondary).trim().is_empty())
     }
 
     pub fn normalized_or_default(action: HotkeyAction, raw: Option<&str>) -> String {
@@ -352,25 +494,52 @@ impl HotkeyConfig {
             .unwrap_or_else(|| action.default_str().into())
     }
 
-    /// Returns another action already bound to `spec`, if any.
+    pub fn normalized_optional(raw: Option<&str>) -> String {
+        raw.and_then(|s| HotkeySpec::parse(s).ok())
+            .map(|spec| spec.format())
+            .unwrap_or_default()
+    }
+
+    /// Returns another action already bound to `spec` on any slot, if any.
     pub fn conflict_for(&self, action: HotkeyAction, spec: HotkeySpec) -> Option<HotkeyAction> {
-        HotkeyAction::ALL
-            .into_iter()
-            .find(|&other| other != action && self.parsed(other).ok() == Some(spec))
+        self.conflict_for_slot(action, HotkeySlot::Primary, spec)
+            .map(|(other, _)| other)
+    }
+
+    /// Returns any other `(action, slot)` already bound to `spec`.
+    pub fn conflict_for_slot(
+        &self,
+        action: HotkeyAction,
+        slot: HotkeySlot,
+        spec: HotkeySpec,
+    ) -> Option<(HotkeyAction, HotkeySlot)> {
+        for other_action in HotkeyAction::ALL {
+            for other_slot in HotkeySlot::ALL {
+                if other_action == action && other_slot == slot {
+                    continue;
+                }
+                if matches!(self.parsed_slot(other_action, other_slot), Some(Ok(s)) if s.conflicts_with(spec)) {
+                    return Some((other_action, other_slot));
+                }
+            }
+        }
+        None
     }
 
     pub fn conflicts(&self) -> Vec<(HotkeyAction, HotkeyAction)> {
         let mut out = Vec::new();
-        let specs: Vec<(HotkeyAction, Option<HotkeySpec>)> = HotkeyAction::ALL
-            .iter()
-            .map(|&a| (a, self.parsed(a).ok()))
-            .collect();
+        let mut specs: Vec<(HotkeyAction, HotkeySpec)> = Vec::new();
+        for action in HotkeyAction::ALL {
+            for slot in HotkeySlot::ALL {
+                if let Some(Ok(spec)) = self.parsed_slot(action, slot) {
+                    specs.push((action, spec));
+                }
+            }
+        }
         for i in 0..specs.len() {
             for j in (i + 1)..specs.len() {
-                if let (Some(a), Some(b)) = (specs[i].1, specs[j].1) {
-                    if a == b {
-                        out.push((specs[i].0, specs[j].0));
-                    }
+                if specs[i].1.conflicts_with(specs[j].1) {
+                    out.push((specs[i].0, specs[j].0));
                 }
             }
         }
@@ -406,6 +575,13 @@ fn parse_modifier(tok: &str) -> Option<u32> {
 
 pub fn is_modifier_vk(vk: u32) -> bool {
     matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+pub fn is_physical_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+    )
 }
 
 /// Formats currently held modifier booleans in canonical order (`Ctrl+Alt+Shift+Win`).
@@ -501,11 +677,21 @@ fn parse_vk(tok: &str) -> Option<u32> {
     }
 }
 
+pub fn format_vk_name(vk: u32) -> Option<String> {
+    format_vk(vk)
+}
+
 fn format_vk(vk: u32) -> Option<String> {
     let s = match vk {
         VK_ESCAPE => "Esc",
+        VK_LCONTROL => "Left Ctrl",
         VK_RCONTROL => "Right Ctrl",
+        VK_LMENU => "Left Alt",
         VK_RMENU => "Right Alt",
+        VK_LSHIFT => "Left Shift",
+        VK_RSHIFT => "Right Shift",
+        VK_LWIN => "Left Win",
+        VK_RWIN => "Right Win",
         VK_APPS => "Apps",
         VK_PAUSE => "Pause",
         VK_SPACE => "Space",

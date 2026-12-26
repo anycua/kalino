@@ -1691,6 +1691,8 @@ mod tests {
         let dib = Dib::new(STAGE_WIDTH as i32, STAGE_HEIGHT as i32).unwrap();
         let wa = WorkArea { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
         let mut snap = HubSnapshot::default();
+        snap.asr_backend = crate::settings::AsrBackend::Qwen3Torch;
+        snap.hotkeys.listen_alt = "2x Right Shift".into();
         for (mode, page) in [
             (IslandMode::Idle { connected: true }, HubPage::Main),
             (IslandMode::Dormant { connected: true, always: true }, HubPage::Main),
@@ -2399,6 +2401,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                             hub_hit,
                             HubHit::QuickInput
                                 | HubHit::Hotkey(_)
+                                | HubHit::HotkeyAlt(_)
                                 | HubHit::ConfigureCustomStt
                                 | HubHit::Quit
                                 | HubHit::ToggleIsland

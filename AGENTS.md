@@ -28,12 +28,15 @@
    - **全端图标与命名**：面向用户的文本、窗口标题、托盘、CLI、`languages.json` 译文必须统一为 **`SkyVox` / `skyvox`**（受 `crates/kalino/tests/skyvox_cli.rs` 自动化断言守护）。内部 crate 名与只读迁移兜底路径保持稳定兼容，不破坏跨端 wire MIME。
 2. **权限与安全红线（`crates/judge/src/safety.rs`）**：
    - 默认审批列表为 `DEFAULT_ASKS = ["delete", "pay"]`：日常导航、打开网页、切窗、滚屏与**发送消息/提交**零确认直通；仅对不可逆删除、磁盘格式化、破坏性系统命令、破坏性/支付类 MCP 工具与付款转账弹窗审批（带 600 ms 长按蓄力保护）。
-3. **四档语音识别后端**：
+3. **四档语音识别后端与 Qwen3 空闲显存三档管理（v1.0.1）**：
    - 控制中心「更多设置 → `// 语音识别后端`」支持 4 档：`xasr-offline`（默认主力，0 VRAM，71.6 ms 双向高精度）、`xasr-stream`（0 VRAM，36.1 ms 边说边跳字）、`qwen3-torch`（PyTorch BF16 / DirectML ONNX 按需拉起，切回 X-ASR 100% 释放 VRAM）、`custom-api`（自定义 OpenAI 兼容端点，Key 界面脱敏并通过进程级环境变量 `SKYVOX_CUSTOM_STT_KEY` 注入，绝不落命令行）。
-4. **文档与 CLI 一致性**：
+   - `downstream/windows/qwen3_torch_stt_server.py` 采用单文件**「零显存轻代理父进程 + Windows Job Object 托管 GPU Worker 子进程」**架构：支持 `keep`（常驻显存）、`ram`（空闲搬回内存并清非 buffer CUDA 张量 + `clearCublasWorkspaces()`，PyTorch `alloc=0/resv=0`，~627 ms 热唤醒）与 `unload`（直接终止 GPU Worker，归还 100% 显存与模型内存，常驻仅 ~38 MiB RAM），支持 `/config` 实时热生效。
+4. **双槽位全局热键与多击触发（v1.0.1）**：
+   - `client/win/src/hotkey.rs` 与 `dispatch.rs` 支持每项功能绑定 **Primary + Secondary 双快捷键**（`Bindings` 10×16-bit SeqLock 原子无锁快照，`settings.json` 保留 `hotkeys` 并按需写入 `hotkeys_alt`），且支持 **2× / 3× 短时间多击触发**（380 ms 连击窗口，覆盖全部 8 个左右独立修饰键如 `2x Right Ctrl` / `2x Left Shift` / `3x Left Ctrl` 及组合/功能键；组合键中途按其他键立刻作废连击，绝不干扰 `Ctrl+C`）。
+5. **文档与 CLI 一致性**：
    - `README.md` 与 `README_ZH.md` 中的三条 `.\crates\target\release\skyvox.exe start --voice-...` 示例命令受 `skyvox_cli::both_readmes_use_launchable_speech_profiles` 单测校验，修改 README 时必须跑通该测试。
    - `README.md` 保持全英文（仅顶部留切换中文按钮），`README_ZH.md` 保持全中文，末尾合规保留 Apache-2.0 对 `anycua/kalino` 的致谢。
-5. **自动更新协议**：
+6. **自动更新协议**：
    - 版本号统一维护在 `crates/Cargo.toml` (`[workspace.package].version`) 与 `client/win/Cargo.toml` (`[package].version`)。
    - GitHub Release 资产命名必须包含 `windows-x64.zip` 与 `SHA256SUMS` 文件（格式 `<64位小写sha256>  <文件名>`），以保证 `Update-SkyVox.ps1` 的 SHA-256 强制校验一键升级畅通。
 

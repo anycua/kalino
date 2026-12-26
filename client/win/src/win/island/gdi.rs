@@ -507,6 +507,40 @@ impl IslandSurface for GdiSurface {
                         );
                     }
                 }
+                if let Some(segs) = layout.qwen_idle_segs {
+                    for (policy, r) in segs {
+                        if r.y < layout.viewport.y || r.y + r.h > layout.viewport.y + layout.viewport.h {
+                            continue;
+                        }
+                        let sel = snap.qwen_idle_policy == policy;
+                        button(
+                            px,
+                            r,
+                            &segment_label(policy.label(), sel),
+                            if sel { ACCENT_NEBULA } else { BG_OBSIDIAN_CARD },
+                            if sel { 0.30 } else { 0.86 },
+                            if sel { ACCENT_NEBULA_SOFT } else { ACCENT_NEBULA_DEEP },
+                        );
+                    }
+                }
+                if let Some(btns) = layout.hotkey_alt_btns {
+                    for (action, r) in btns {
+                        if r.y < layout.viewport.y || r.y + r.h > layout.viewport.y + layout.viewport.h {
+                            continue;
+                        }
+                        let raw = snap.hotkeys.get_slot(action, crate::hotkey::HotkeySlot::Secondary).trim();
+                        let warn = !raw.is_empty() && !snap.available_alt[action as usize];
+                        let label = crate::island::hub::secondary_label(raw, lang::code() == "zh", warn);
+                        button(
+                            px,
+                            r,
+                            &label,
+                            BG_OBSIDIAN_CARD,
+                            0.86,
+                            if warn { ACCENT_DANGER } else { ACCENT_NEBULA_DEEP },
+                        );
+                    }
+                }
                 for row in layout.rows {
                     let r = row.rect;
                     if r.y < layout.viewport.y || r.y + r.h > layout.viewport.y + layout.viewport.h {

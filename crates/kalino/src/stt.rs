@@ -66,10 +66,20 @@ impl OpenAiSttTake {
             "Chinese" => "zh", "English" => "en", "auto" => "", other => other,
         };
         let (prompt, language) = if config.audio_only() { ("", "") } else { (prompt, language) };
+        let endpoint = config.endpoint()?;
+        let local = api::split(&endpoint).hostname().is_some_and(|host| {
+            host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        });
+        // The local Qwen supervisor allows 90 s for a cold load and 90 s for inference.
+        let timeout = Duration::from_secs(match (local, config.model.as_str()) {
+            (true, "Qwen/Qwen3-ASR-0.6B" | "Qwen3-ASR-0.6B") => 190,
+            (true, _) => 60,
+            _ => 15,
+        });
         Ok(Self {
-            endpoint: config.endpoint()?,
+            endpoint,
             model: if config.model.is_empty() { "whisper-1".into() } else { config.model.clone() },
-            key, prompt: prompt.into(), language: language.into(), timeout: Duration::from_secs(15),
+            key, prompt: prompt.into(), language: language.into(), timeout,
             pcm: Mutex::new(Some(Vec::new())), stop: Stop::new(), state: Mutex::new((0, None)),
         })
     }
@@ -178,5 +188,25 @@ impl Take for OpenAiSttTake {
         if pcm.is_empty() { return Ok(String::new()); }
         if pcm.len() % 2 != 0 { return Err(Failed::Error("STT incomplete PCM16 sample".into())); }
         self.request(pcm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_wake_budget_is_local_only() {
+        for (host, model, seconds) in [
+            ("127.0.0.1:18900", "Qwen/Qwen3-ASR-0.6B", 190),
+            ("[::1]:18900", "Qwen3-ASR-0.6B", 190),
+            ("LOCALHOST", "", 60),
+            ("127.0.0.2", "", 60),
+            ("127.0.0.1.example.org", "Qwen/Qwen3-ASR-0.6B", 15),
+        ] {
+            let config = Config { url: format!("http://{host}/v1"), model: model.into(), ..Default::default() };
+            let take = OpenAiSttTake::new(&config, "", "").unwrap();
+            assert_eq!(take.timeout, Duration::from_secs(seconds));
+        }
     }
 }
