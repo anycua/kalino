@@ -1287,8 +1287,9 @@ fn set_mouse_guard(mode: MouseGuard) {
 
 fn spawn_asr_switcher(backend: AsrBackend, allow_download: bool) -> bool {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let Some(script) = std::env::current_exe()
         .ok()
@@ -1313,7 +1314,10 @@ fn spawn_asr_switcher(backend: AsrBackend, allow_download: bool) -> bool {
         if allow_download {
             cmd.arg("-AllowDownload");
         }
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         match cmd.spawn() {
             Ok(_) => {
                 crate::place::log(&format!(
@@ -1447,8 +1451,9 @@ fn spawn_update_check(silent: bool) {
 
 fn spawn_update_apply(version: &str) -> bool {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let Some(script) = updater_script_path() else {
         return false;
     };
@@ -1457,7 +1462,10 @@ fn spawn_update_apply(version: &str) -> bool {
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
             .arg(&script)
             .args(["-Apply", "-CurrentVersion", env!("CARGO_PKG_VERSION")])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         if cmd.spawn().is_ok() {
             crate::place::log(&format!("spawned update apply to {version} via {shell}"));
             return true;
