@@ -18,6 +18,8 @@
 use kalino_base::lang::tr;
 use kalino_models::api::{self, Answer, Header};
 use kalino_voice::gateway::Ears;
+use kalino_voice::hear::LocalAsr;
+use crate::stt::{Config, OpenAiSttTake};
 use kalino_voice::models::{check, data, hub, Model, Unchecked};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -591,24 +593,42 @@ fn download(endpoint: &str, hub: &Path, record: &Path, repo: &str, revision: &st
 /// The models the ears are made of, fetched first when they are not here yet or not what they should be (how far
 /// that is in `coming`; once they are `wanted`), then loaded: the recognizer with `threads` CPU threads. Not wanted,
 /// what is loaded so far goes.
-#[cfg(not(feature = "stand-in-ears"))]
 pub fn load(threads: usize, coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears>, String> {
-    use kalino_voice::asr::{Qwen3Asr, Spoken};
+    load_with(threads, coming, wanted, &LocalAsr::default(), &Config::default())
+}
+
+#[cfg(not(feature = "stand-in-ears"))]
+pub fn load_with(threads: usize, coming: &Coming, wanted: &Wanted, local: &LocalAsr, stt: &Config) -> Result<Arc<Ears>, String> {
+    use kalino_voice::asr::Spoken;
     use kalino_voice::endpoint::Judge;
     use kalino_voice::gateway::{Recognizer, Take};
     use kalino_voice::listen::{Listener, LocalJudge};
-    use kalino_voice::models::model;
     let still = || if wanted.refused() { Err(NOT_WANTED.to_string()) } else { Ok(()) };
-    let models: Vec<Model> = ["recognizer", "silero", "smart_turn"].iter().map(|k| model(k)).collect();
+    let remote = !stt.url.is_empty();
+    if remote { OpenAiSttTake::new(stt, "", "")?; }
+    let mut models = kalino_voice::hear::models(remote || local.model_dir.is_some());
+    let large = kalino_voice::models::model("recognizer_large");
+    if !remote && local.model_dir.as_ref() == Some(&large.snapshot("")) {
+        models.insert(0,large);
+    }
     get(&models, coming, wanted)?;
     still()?;
     let listener = Arc::new(Listener::load().map_err(|why| did_not_start(&why))?);
     still()?;
-    let model = Arc::new(Qwen3Asr::load(threads).map_err(|why| did_not_start(&why))?);
+    let recognizer: Recognizer = if remote {
+        let config = stt.clone();
+        Box::new(move |context, language| {
+            Ok(Arc::new(OpenAiSttTake::new(&config, context, language)?) as Arc<dyn Take>)
+        })
+    } else {
+        let model = Arc::new(local.load(threads).map_err(|why| did_not_start(&why))?);
+        let warmup = model.clone();
+        std::thread::spawn(move || warmup.warmup_gpu());
+        Box::new(move |context, language| {
+            Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
+        })
+    };
     still()?;
-    let recognizer: Recognizer = Box::new(move |context, language| {
-        Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
-    });
     let judges = Box::new(move || Box::new(LocalJudge::new(listener.clone())) as Box<dyn Judge>);
     Ok(Arc::new(Ears { recognizer: Some(recognizer), judges }))
 }
@@ -616,7 +636,7 @@ pub fn load(threads: usize, coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears
 /// The stand-ins take as long to load as KALINO_TEST_EARS_LOAD says (seconds; none when not set), as real ears take a
 /// while: a test of the start sees what it shows meanwhile. Not wanted, they stop loading.
 #[cfg(feature = "stand-in-ears")]
-pub fn load(_threads: usize, _coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears>, String> {
+pub fn load_with(_threads: usize, _coming: &Coming, wanted: &Wanted, _local: &LocalAsr, _stt: &Config) -> Result<Arc<Ears>, String> {
     let taking = std::env::var("KALINO_TEST_EARS_LOAD").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
     let until = Instant::now() + Duration::from_secs_f64(taking.clamp(0.0, 60.0));
     while Instant::now() < until && !wanted.refused() {
@@ -630,6 +650,10 @@ pub fn load(_threads: usize, _coming: &Coming, wanted: &Wanted) -> Result<Arc<Ea
 /// when it fails, kalino-hear's words for why and its exit code. The host, port and threads as kalino-hear takes them
 /// (empty: not given). Started by a process of Kalino's (KALINO_PARENT names it), it ends with that process.
 pub fn hear(host: &str, port: &str, threads: &str) -> i32 {
+    hear_with(host, port, threads, &LocalAsr::default())
+}
+
+pub fn hear_with(host: &str, port: &str, threads: &str, local: &LocalAsr) -> i32 {
     use kalino_desktop::own;
     let vars: std::collections::HashMap<String, String> = std::env::vars().collect();
     let _following = own::follow_parent(own::here(), &vars, std::time::Duration::from_secs(1));
@@ -640,7 +664,7 @@ pub fn hear(host: &str, port: &str, threads: &str) -> i32 {
     }
     let given = |v: &str| (!v.is_empty()).then(|| v.to_string());
     let (host, port) = kalino_voice::hear::place(given(host).as_deref(), given(port).as_deref());
-    match served(&host, port, threads.parse().unwrap_or(4)) {
+    match served(&host, port, threads.parse().unwrap_or_else(|_| kalino_voice::hear::default_threads()).max(1), local) {
         Ok(()) => 0,
         Err(why) => {
             eprintln!("kalino-hear: {why}");
@@ -652,16 +676,16 @@ pub fn hear(host: &str, port: &str, threads: &str) -> i32 {
 /// The ears' models fetched here first (how far, on the error output, as kalino-hear said it when it fetched them),
 /// then loaded and served.
 #[cfg(not(feature = "stand-in-ears"))]
-fn served(host: &str, port: u16, threads: usize) -> Result<(), String> {
-    fetch(&kalino_voice::hear::models(false), &|name, came| {
+fn served(host: &str, port: u16, threads: usize, local: &LocalAsr) -> Result<(), String> {
+    fetch(&kalino_voice::hear::models(local.model_dir.is_some()), &|name, came| {
         eprintln!("Downloading {name}: {:.0} of {:.0} MB", came.done as f64 / 1e6, came.total as f64 / 1e6);
     }, &|line| eprintln!("{line}"))?;
-    kalino_voice::hear::serve(host, port, threads, false)
+    kalino_voice::hear::serve_with(host, port, threads, false, local)
 }
 
 /// The stand-ins served as the ears would be, with the line the ears' serving says.
 #[cfg(feature = "stand-in-ears")]
-fn served(host: &str, port: u16, threads: usize) -> Result<(), String> {
+fn served(host: &str, port: u16, threads: usize, _local: &LocalAsr) -> Result<(), String> {
     println!("{}", kalino_voice::hear::serving(host, port, threads));
     kalino_voice::hear::served(host, port, stand_in::ears())
 }

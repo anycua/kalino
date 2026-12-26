@@ -1,27 +1,68 @@
 {
   "en": {
     "words": {
-      "resume": ["go on", "continue", "resume"],
-      "stop": ["wait", "stop", "hold on", "hang on"]
+      "resume": [
+        "go on",
+        "continue",
+        "resume"
+      ],
+      "stop": [
+        "wait",
+        "stop",
+        "hold on",
+        "hang on"
+      ]
     },
     "patterns": {
-      "after stop": ["\\b(?:(?:for )?a (?:sec|second|moment|minute|bit)|for now|please|now|it|that|there)\\b"],
-      "click on": ["(?i:\\bclick(?:ing)?(?: on)?(?: the)? [\"“]([^\"”]{1,40})[\"”])"],
-      "delete": ["(?i:(?<![a-z])(?:re-?)?(?:delet(?:e|es|ing)|trash(?:es|ing)?|eras(?:e|es|ing))(?![a-z]))"],
-      "middle-click": ["(?i:\\bmiddle[- ]?click|\\bmiddle mouse button)"],
-      "no stop": ["(?i:\\b(?:don'?t|do not) stop\\b)"],
-      "pay": ["(?i:(?<![a-z])(?:re-?)?(?:pay(?:s|ing|ments?)?|purchas(?:e|es|ing)|buy(?:s|ing)?|plac(?:e|es|ing) (?:your |the |my |an )?orders?)(?![a-z]))"],
-      "right-click": ["(?i:\\bright[- ]?click(?!(?:ed|ing)? menu)|\\bright mouse button)"],
-      "send": ["(?i:(?<![a-z])(?:re-?)?send(?:s|ing)?(?![a-z]))"],
-      "sound": ["\\b(?:u+m+|u+h+|h*m+|a+h+|o+h+|e+r+)\\b"]
+      "after stop": [
+        "\\b(?:(?:for )?a (?:sec|second|moment|minute|bit)|for now|please|now|it|that|there)\\b"
+      ],
+      "click on": [
+        "(?i:\\bclick(?:ing)?(?: on)?(?: the)? [\"“]([^\"”]{1,40})[\"”])"
+      ],
+      "delete": [
+        "(?i:(?<![a-z])(?:re-?)?(?:delet(?:e|es|ing)|trash(?:es|ing)?|eras(?:e|es|ing))(?![a-z]))"
+      ],
+      "middle-click": [
+        "(?i:\\bmiddle[- ]?click|\\bmiddle mouse button)"
+      ],
+      "no stop": [
+        "(?i:\\b(?:don'?t|do not) stop\\b)"
+      ],
+      "pay": [
+        "(?i:(?<![a-z])(?:re-?)?(?:pay(?:s|ing|ments?)?|purchas(?:e|es|ing)|buy(?:s|ing)?|plac(?:e|es|ing) (?:your |the |my |an )?orders?)(?![a-z]))"
+      ],
+      "right-click": [
+        "(?i:\\bright[- ]?click(?!(?:ed|ing)? menu)|\\bright mouse button)"
+      ],
+      "send": [
+        "(?i:(?<![a-z])(?:re-?)?send(?:s|ing)?(?![a-z]))"
+      ],
+      "sound": [
+        "\\b(?:u+m+|u+h+|h*m+|a+h+|o+h+|e+r+)\\b"
+      ]
     },
     "marks": {
-      "colon": [":"],
-      "comma": [","],
-      "ellipsis": ["…"],
-      "question": ["?"],
-      "semicolon": [";"],
-      "sentence end": [".", "!", "?"]
+      "colon": [
+        ":"
+      ],
+      "comma": [
+        ","
+      ],
+      "ellipsis": [
+        "…"
+      ],
+      "question": [
+        "?"
+      ],
+      "semicolon": [
+        ";"
+      ],
+      "sentence end": [
+        ".",
+        "!",
+        "?"
+      ]
     }
   },
   "zh": {
@@ -29,6 +70,7 @@
     "script": "[\\u3400-\\u9fff]",
     "lines": {
       "  {backend} ({weights}):": "  {backend}（{weights}）：",
+      " (unavailable)": "（不可用）",
       " or ": " 或 ",
       ", ": "，",
       ", nothing is coming just now": "，这会儿没数据进来",
@@ -43,50 +85,76 @@
       "; or give the prices of {model} in {file}, input and output in US dollars per million tokens": "；或者把 {model} 的价格写进 {file}：输入、输出各一个，单位是每百万 token 多少美元",
       "; some like it: {names}": "；名字像的有：{names}",
       "A model server": "模型服务",
+      "Access the clipboard: {operation}": "访问剪贴板：{operation}",
       "Accessibility": "辅助功能（Accessibility）",
       "Acting": "执行",
       "Add another…": "再加一个…",
       "Address": "地址",
       "All paused": "全部暂停",
       "All paused. Say “continue” to go on.": "全部暂停了，说「继续」接着听。",
+      "Allow": "允许",
+      "already assigned to {name}": "已被「{name}」占用",
       "Already set; a new one replaces it": "已经填过；填新的会换掉它",
+      "Always listen": "一直听",
       "Always listen (no key)": "一直听（不用按键）",
+      "Always listen: {keys}": "一直听：{keys}",
       "Always listening": "一直在听",
       "Always listening: off": "一直听：关",
       "Always listening: on (click the tray icon to turn it off)": "一直听：开（单击托盘图标关）",
+      "Always listening: on (press {keys} to turn it off)": "一直听：开（按 {keys} 关）",
       "Always listening: on (tap {keys} to turn it off)": "一直听：开（单击 {keys} 关）",
       "Another address": "另填一个地址",
       "Another model, with prices you give": "别的模型，价格由你来填",
+      "Any mouse movement pauses the agent and returns control.": "鼠标一动就暂停，立即交还控制权",
       "Any other that speaks OpenAI's: its address, your key and a model": "其他兼容 OpenAI 的：填地址、你的 key 和模型",
       "API address: ": "API 地址：",
       "API key: ": "API key：",
       "Asking {provider} about the key": "正在问 {provider} 认不认这个 key",
       "Asking {provider} which models it has": "正在问 {provider} 有哪些模型",
+      "Available": "可用",
+      "Back": "返回",
       "Back online": "网络恢复",
+      "Brain": "大脑与模型",
       "But KALINO_LANG={over} is set in this environment and goes first the next time; unset it": "不过环境里设着 KALINO_LANG={over}，下次还是它说了算，去掉它才行",
+      "Call MCP tool {tool} on {server}": "调用 {server} 的 MCP 工具 {tool}",
       "Cancel": "取消",
       "Cannot keep the prices in {file}: {error}": "价格没能存进 {file}：{error}",
       "Cannot reach {url}: start kalino-agent on that computer first": "连不上 {url}，先在那台电脑上打开 kalino-agent",
       "Cannot read {file}: {error}": "读不了 {file}：{error}",
       "Change the shortcut…": "换快捷键…",
+      "Chat panel": "对话窗",
       "ChatGPT account": "ChatGPT 账号",
       "ChatGPT plan": "ChatGPT 套餐",
       "Choose": "请选择",
       "Claude, DeepSeek, Gemini or OpenAI, with your own key": "Claude、DeepSeek、Gemini 或 OpenAI，用自己的 key",
       "Click": "点击",
+      "Click for hub": "点击打开控制中心",
+      "Click only": "仅点击",
+      "Click or key only": "仅点击或按键",
+      "Click or key only (ignore mouse moves)": "仅点击或按键（忽略鼠标移动）",
       "click Stop listening in the menu to stop": "菜单里点「停止听」停",
       "click the icon at the top right of the menu bar, then Connect a model": "点右上角菜单栏的图标，在「连接模型」里选一个",
       "Click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there) to stop listening, twice to listen again.": "点任务栏右下角的 Kalino 图标（没看见就先点 ^）停听，连点两下接着听。",
       "Click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there), then speak; click it again to stop listening.": "点一下任务栏右下角的 Kalino 图标（没看见就先点 ^）再说话，再点一下停听。",
       "Click the tray icon (behind the ^ if it is not there) to start speaking and again to stop, twice quickly to be heard all the time": "单击托盘图标（没看见就先点 ^）开始说话，再单击一下停，快速点两下一直听",
       "click the tray icon again to stop": "再点一下托盘图标停",
+      "Confirm command": "确认执行命令",
+      "Confirm delete": "确认删除",
+      "Confirm payment": "确认付款",
+      "Confirm send": "确认发送",
+      "Confirm this action before continuing": "继续前请确认此操作",
+      "Conflict": "冲突",
       "Connect a model": "连接模型",
       "Connected to the screen, mouse and keyboard": "屏幕和键鼠接上了",
       "Connecting to the screen, mouse and keyboard": "正在接屏幕和键鼠",
+      "Copied": "已复制",
+      "Copy": "复制",
       "Core not connected": "核心没连上",
       "Core not connected; nothing said is heard": "核心没连上，说了也听不到",
       "Ctrl-C quits.": "Ctrl-C 退出。",
+      "Default": "恢复默认",
       "deleting": "删除",
+      "Deny": "拒绝",
       "Did the same step {n} times in a row": "同一步连着做了 {n} 遍",
       "Did the same {p} steps {n} times in a row": "同样的 {p} 步连着做了 {n} 遍",
       "Doing: {step}": "在做：{step}",
@@ -94,19 +162,39 @@
       "Double-click": "双击",
       "Drag": "拖动",
       "Drag to resize; double-click for the size it opens with": "拖动调大小，双击回到默认大小",
+      "Emergency stop": "紧急停止",
+      "Emergency stop: {keys}": "紧急停止：{keys}",
+      "Enter a combo such as Ctrl+Alt+Space (Ctrl, Alt, or Win required; F12 and bare Esc are not allowed)": "请输入组合键，如 Ctrl+Alt+Space（需含 Ctrl、Alt 或 Win；禁止 F12 与裸 Esc）",
       "Enter a number: ": "输入编号：",
+      "Enter to send · Shift+Enter for new line · Esc to close": "回车发送 · Shift+Enter 换行 · Esc 关闭",
+      "Expand full": "展开全文",
+      "Extra high": "极高",
+      "Fast mode": "快速模式",
       "Fill in “{value}”": "填入「{value}」",
       "Found {n} {what}{listed}. Which one?": "找到 {n} 个{what}{listed}。要第几个？",
       "From now on Kalino speaks English (for Chinese: kalino --lang zh)": "以后都用中文（换英文：kalino --lang en）",
       "Getting the voice models (once)": "正在下载语音模型（只下一次）",
+      "Global hotkey could not be changed: {reason}": "无法修改全局热键：{reason}",
+      "Global hotkey for {name}": "设置「{name}」全局热键",
+      "Global hotkey unavailable ({keys}); click the tray icon instead": "全局热键被占用（{keys}），请改点托盘图标",
+      "Global hotkey updated: {keys}": "全局热键已更新：{keys}",
+      "Global hotkeys": "全局快捷键",
+      "Global hotkeys (click to record)": "全局热键（点击录制）",
+      "Global hotkeys reset to defaults": "全局热键已恢复默认",
       "Heard": "听到的话",
       "Hide the conversation": "收起对话窗",
+      "Hide top island": "隐藏顶部灵动岛",
+      "History": "对话记录",
+      "Hold to delete": "长按删除",
+      "Hold to pay": "长按付款",
+      "Hold to run": "长按执行",
       "Hold {key}": "按住 {key}",
       "I could not get it done as asked: {why}": "没能按你说的做完：{why}",
       "I could not make out what you said; say it again. If that does not help, press Ctrl-C and run kalino again.": "这句没听清，再说一遍。还不行就按 Ctrl-C，再运行 kalino。",
       "If asked to quit the terminal, choose Later. This goes on by itself.": "系统要是让你退出终端，选「稍后」。齐了我自己往下走。",
       "Input Monitoring": "输入监控（Input Monitoring）",
       "Input price, US dollars per million tokens: ": "百万 token 输入价格（美元）：",
+      "Island and workspace": "灵动岛与工作区",
       "It listens until you quit with Ctrl-C.": "它会一直听着，Ctrl-C 退出。",
       "It serves {n} models, such as {some}": "它有 {n} 个模型，比如 {some}",
       "it should be an object with input and output": "应该是一个写着 input 和 output 的对象",
@@ -121,6 +209,7 @@
       "kalino --server http://…/v1 --model <name>": "kalino --server http://…/v1 --model <模型名>",
       "Kalino cannot keep count of what this API costs in {file} ({error}), so it makes no paid calls. Stopping here.": "Kalino 没法在 {file} 里记下这个 API 花了多少钱（{error}），所以不再调用收费的 API，先停在这里。",
       "Kalino cannot use {file} ({error}): let it write there, or set XDG_DATA_HOME to a folder it can write.": "Kalino 用不了 {file}（{error}）：让它能写那里，或者把 XDG_DATA_HOME 设成一个它能写的文件夹。",
+      "Kalino Control Center": "Kalino 控制中心",
       "Kalino does not speak {given}: one of {names}": "Kalino 不会说 {given}：能用的有 {names}",
       "Kalino drives a Mac, Windows or a Linux (X11) desktop; this is {platform}": "Kalino 只管 Mac、Windows 和 Linux（X11）桌面，这台是 {platform}",
       "Kalino has no prices for the model {model}, so it cannot keep its spending under the cap; pick one it has prices for{like}": "Kalino 没有模型 {model} 的价格，没法把花费管在上限以内；换一个有价格的{like}",
@@ -135,11 +224,13 @@
       "Kalino's agent stopped (exit {code}); stopped too.": "操作屏幕和键鼠的程序（kalino-agent）停了，退出码 {code}，这边也停了。",
       "kalino-agent at {url} does not take the token in {file}: copy the one from that computer": "{url} 上的 kalino-agent 不认 {file} 里的令牌：把那台电脑上的那份拷过来",
       "Kalino: {line}": "Kalino：{line}",
+      "Keep holding {mods} and press a main key": "请按住 {mods} 并再按一个主键",
       "Kept as {name} in {file}. It bills you itself, with no cap here; to have one, write its prices there": "存好了，名字是 {name}，写在 {file} 里。它直接向你收费，这里不设上限；要上限，在那个文件里写上它的价格",
       "Kept on this computer only, readable by you alone.": "只存在这台电脑上，只有你自己能读。",
       "Key code {code}": "键码 {code}",
       "key from {env}": "key 取自 {env}",
       "key kept": "已存 key",
+      "Keyboard shortcuts unavailable. Use the tray icon.": "快捷键暂不可用，请使用托盘图标。",
       "Left Alt": "左 Alt",
       "Left Command": "左 Command",
       "Left Control": "左 Control",
@@ -148,14 +239,19 @@
       "Left out of {file}: {why}": "{file} 里这一项没用上：{why}",
       "Left Shift": "左 Shift",
       "Left Win": "左 Win",
+      "Listen": "听写",
       "Listening": "在听",
       "Listening all the time; click the tray icon (behind the ^ if it is not there) to stop listening": "一直在听；单击托盘图标（没看见就先点 ^）停止听",
+      "Listening all the time; press {keys} or click the tray icon to stop listening": "一直在听；按 {keys} 或单击托盘图标停听",
       "Listening all the time; tap {keys} to stop listening": "一直在听；单击 {keys} 停止听",
       "Listening; that seemed to be talk with somebody else": "在听；刚才那句听着是跟别人说的",
+      "Listening…": "正在聆听…",
       "Listening… ({stop})": "在听…（{stop}）",
       "Loading speech recognition": "正在加载语音识别",
       "Logged out. To go on: {how}.": "已退出登录。要接着用：{how}。",
       "Logged out: the ChatGPT sign-in and the keys kept on this machine are gone; kalino asks which model next time": "已退出登录：ChatGPT 登录和本机存的 key 都删了，下次运行 kalino 重新选模型",
+      "Low": "低",
+      "Medium": "中",
       "Menu": "菜单",
       "Menu key": "菜单键",
       "Microphone": "麦克风（Microphone）",
@@ -168,8 +264,17 @@
       "Model: {name}, as last time (kalino login changes it)": "模型：{name}，和上次一样（换一个用 kalino login）",
       "Model: {name}, remembered (kalino login changes it)": "模型：{name}，记住了，下次直接用（换一个用 kalino login）",
       "Model: {name}, this time only. For every time: {command}": "模型：{name}，只这一次。要一直用它：{command}",
+      "Models and providers": "模型与服务提供商",
+      "More settings": "更多设置",
+      "More…": "更多…",
+      "Mouse guard": "鼠标防误触",
+      "Mouse guard: {mode}": "鼠标防误触：{mode}",
+      "Move island to top center": "重置灵动岛至顶部居中",
       "Move the mouse": "移动鼠标",
+      "Movement is ignored. Click or press a key to take over.": "移动鼠标不打断，仅点击或按键时接管",
+      "Needs confirmation": "需要确认",
       "Needs your yes: {why}": "要你点头：{why}",
+      "Next actions stopped; current external action is still settling, verify its state": "已阻止后续动作，当前外部操作正在中止，请核实状态",
       "No browser opened? Open this address yourself:": "浏览器没打开的话，自己打开这个地址：",
       "No graphical desktop (no DISPLAY): run this in a terminal opened in the desktop session": "找不到图形桌面（没有 DISPLAY）：在桌面会话里开的终端里运行",
       "no key yet": "还没有 key",
@@ -178,6 +283,7 @@
       "No model answers at {url} (its key: --key-file)": "{url} 上没有应答的模型（要 key 就加 --key-file）",
       "No model answers at {url}: is the server up, and the key right?": "{url} 上没有应答的模型：服务起来了吗，key 对吗？",
       "No model is named {name}{like}": "没有叫 {name} 的模型{like}",
+      "No model selected": "未选择模型",
       "No model yet: run kalino login in a terminal to pick one, or name it: kalino login deepseek (or claude, gemini, openai) with your key, kalino login chatgpt for a ChatGPT plan, or kalino --server http://…/v1 for a model server of your own": "还没有模型：在终端里运行 kalino login 选一个，或者直接指定：用自己的 API key 就 kalino login deepseek（claude、gemini、openai 同样），用 ChatGPT 套餐就 kalino login chatgpt，用自己的模型服务就 kalino --server http://…/v1",
       "No model yet: {how}, and ask again.": "还没选模型：{how}，再说一遍。",
       "No model yet: {how}.": "还没选模型：{how}。",
@@ -196,6 +302,8 @@
       "Nothing given; nothing changed": "没填，什么也没改",
       "Nothing here can record the microphone: install pulseaudio-utils (it has parec), then run kalino again.": "这台机器上没有能录音的程序：装上 pulseaudio-utils（里面有 parec），再运行 kalino。",
       "Nothing picked": "没选上",
+      "Off": "关闭",
+      "Offline": "未连接",
       "Offline, waiting to reconnect": "网络断开，等待重连",
       "OK": "好",
       "Okay, listening again.": "好，接着听。",
@@ -204,6 +312,7 @@
       "On, and still no ✓? Quit the terminal app, open it again and run kalino.": "打开了还没打勾：把终端整个退出再打开，重新运行 kalino。",
       "Once the network is back, run kalino again: what has come already stays.": "网好了再运行 kalino，下过的不用重下。",
       "Only if it asks for one; not shown as you type, Enter for none": "它要 key 才填；输入时不显示，没有就直接回车",
+      "Open URL: {url}": "打开网址：{url}",
       "Open with {app}": "用 {app} 打开",
       "OpenAI (your ChatGPT plan)": "OpenAI（你的 ChatGPT 套餐）",
       "Other APIs": "其他 API",
@@ -213,21 +322,39 @@
       "Pick a model": "选模型",
       "Pick number {n}": "选第{n}个",
       "Press": "按下",
+      "Press a main key along with the modifier": "不能仅使用修饰键，请再按一个主键",
+      "Press a shortcut, or tap Right Ctrl, Right Alt or Copilot": "请按下快捷键，也可单按右 Ctrl、右 Alt 或 Copilot 键",
+      "Press any shortcut now (Esc to cancel). Default: {keys}": "请直接按下快捷键（按 Esc 取消），默认：{keys}",
       "Press Enter in the terminal to resume.": "在终端按回车即可恢复。",
       "press Enter to go on": "按回车接着做",
       "Press the key you want to start speaking with (Esc gives up)": "按一下你想用来开始说话的键（Esc 放弃）",
       "Press the mouse button": "按下鼠标",
+      "Press the shortcut you want to use (e.g. F8, Alt+Q, Ctrl+Alt+Space)": "请直接按下想设置的快捷键（如 F8、Alt+Q、Ctrl+Alt+Space）",
+      "press {keys} again to stop": "再按一下 {keys} 停",
+      "Press {keys} or click the tray icon to start speaking and again to stop, twice quickly to be heard all the time": "按 {keys} 或单击托盘图标开始说话，再按一下停，快速按两下一直听",
       "Press {key}": "按 {key}",
       "Prices of {model} kept in {file}": "{model} 的价格存在 {file} 里",
+      "Quick input": "文字输入",
+      "Quick text input": "文字快捷栏",
+      "Quick text input: {keys}": "文字快捷栏：{keys}",
+      "Quick text input…": "文字快捷栏…",
+      "Quit": "退出",
       "Quit Kalino": "退出 Kalino",
+      "Ready": "就绪",
       "Ready for your next request.": "可以直接说下一个请求。",
       "Ready.": "就绪。",
       "Ready. {wake}": "就绪。{wake}",
       "Ready: just speak, or type here.": "就绪，直接说话，也可以在这里打字。",
       "Ready: just speak.": "就绪，直接说话。",
       "Ready: {name}{cap}. kalino starts with it": "设好了：{name}{cap}。kalino 以后就用它",
+      "Reasoning": "思考强度",
+      "Recorded: {keys} — click Save to apply": "已录入：{keys}，点确定保存",
+      "Relaxed": "舒适",
+      "Relaxed (default, ignore small bumps)": "舒适（默认，忽略轻微晃动）",
       "Release the mouse button": "松开鼠标",
+      "Release to record this key, or keep holding and press another key": "松开即可录制此键，继续按住并按其他键可录制组合键",
       "Release {key}": "松开 {key}",
+      "Reset global hotkeys to defaults": "重置全部默认快捷键",
       "Reset the shortcut to Right Command": "快捷键恢复为右 Command",
       "Reset the shortcut to Right Ctrl": "快捷键恢复为右 Ctrl",
       "Resumed": "已恢复",
@@ -240,7 +367,10 @@
       "Right Win": "右 Win",
       "Right-click": "右键点击",
       "right-click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there), then Connect a model": "右键点任务栏右下角的 Kalino 图标（没看见就先点 ^），在「连接模型」里选一个",
+      "Run background actions: {steps}": "执行后台操作：{steps}",
       "run kalino login in another terminal": "另开一个终端运行 kalino login",
+      "Run PowerShell: {command}": "运行 PowerShell 命令：{command}",
+      "Save": "确定",
       "Say “continue” once it is back.": "网好了说「继续」。",
       "Say “continue” or press Enter in the terminal.": "说「继续」或在终端按回车。",
       "say “continue” or press Enter to go on": "说「继续」或按回车接着做",
@@ -259,19 +389,30 @@
       "Select an API:": "选择 API：",
       "Select login method:": "选择登录方式：",
       "Self-hosted": "自己部署",
+      "Send": "发送",
       "sending": "发送",
       "Server address: ": "服务器地址：",
       "Shortcut: {keys}": "快捷键：{keys}",
+      "Show chat history": "显示对话记录窗",
+      "Show less": "收起",
+      "Show or hide panel": "显示或收起对话窗",
+      "Show or hide panel: {keys}": "显示或收起对话窗：{keys}",
       "Show the conversation": "显示对话窗",
+      "Show top island": "显示顶部灵动岛",
       "Sign in or add an API key first; the models show here": "先登录或填 API key，能用的模型会列在这里",
       "Sign in to ChatGPT in the browser, allow it, then come back here": "在浏览器里登录 ChatGPT，同意后回到这里",
       "Sign in to ChatGPT in the browser, allow it, then come back here: this waits.": "在浏览器里登录 ChatGPT，点同意，再回到这里，我等着。",
       "Sign in with ChatGPT…": "用 ChatGPT 登录…",
+      "Sign out of ChatGPT": "退出 ChatGPT 登录",
       "Signed in as {email}": "已登录 {email}",
       "Signed in as {email}, but the plan lists no model to use": "已登录 {email}，但套餐里没有能用的模型",
       "Signed in as {email}. The model is now {name}; Pick a model in the menu changes it": "已登录 {email}。现在用 {name}，菜单里「选模型」可以换",
       "Signed in to ChatGPT as {email}": "已登录 ChatGPT：{email}",
+      "Signed out of ChatGPT": "已退出 ChatGPT 登录",
+      "Small bumps are ignored. Move farther or click to take over.": "轻微碰鼠标不打断，大幅移动或点击才接管",
       "Something went wrong: {error}": "出错了：{error}",
+      "Speech audio and hotwords go to {host} after each turn.": "每轮说完后，语音和热词会发往 {host}。",
+      "Speech audio goes to {host} after each turn.": "每轮说完后，语音会发往 {host}。",
       "Speech recognition did not start:": "语音识别没起来：",
       "Speech recognition is not here this time: type what to do for now.": "这次没有语音识别，先打字用。",
       "Speech recognition is ready, on this computer": "语音识别好了，就在这台电脑上跑",
@@ -281,25 +422,35 @@
       "Start listening": "开始听",
       "Start your model server, then say “continue”.": "把模型服务起好，再说「继续」。",
       "Starting this step again.": "重新想这一步。",
+      "Step {n}": "第 {n} 步",
       "still to fill in: {fields}": "还要填：{fields}",
+      "Stop": "停下",
       "Stop listening": "停止听",
       "Stop what is under way": "停下手上的事",
       "Stopped": "已停止",
       "Stopped partway.": "没写完，停下了。",
       "Stopped partway: {chars} characters written.": "没写完，停下了：写了 {chars} 字。",
       "Stopped partway: {lines} lines written.": "没写完，停下了：写了 {lines} 行。",
+      "Strict": "严格",
+      "Strict (pause on any mouse move)": "严格（轻微移动即暂停）",
       "Stuck": "卡住了",
       "Stuck on this step: {why}. I have stopped; say it another way, or tell me to go on.": "卡在这一步：{why}。我先停下，你可以换个说法，或者让我继续。",
       "Such as {example}; Enter to leave": "比如 {example}；直接回车退出",
       "Such as {here} (this machine) or {there} (another one); Enter to leave": "比如 {here}（本机）或 {there}（另一台机器）；直接回车退出",
+      "Switch ChatGPT account": "切换 ChatGPT 账号",
       "Switch to {app}": "切到 {app}",
       "System Settings > Privacy & Security": "系统设置 > 隐私与安全性",
+      "Talk": "说话",
       "Tap right Command to stop listening, twice to listen again.": "单击右 Command 停听，连按两下接着听。",
       "Tap right Command, then speak; tap it again to stop listening.": "单击右 Command 再说话，再单击一下停听。",
+      "Tap to toggle or hold to talk · Click a shortcut to record": "短按切换，按住说话 · 点击快捷键即可录制",
       "tap {keys} again to stop": "再按一下{keys}停",
       "Tap {keys} to start speaking and again to stop, twice quickly to be heard all the time": "单击 {keys} 开始说话，再单击一下停，快速按两下一直听",
+      "Tap {keys} to toggle listening or hold to talk": "短按 {keys} 切换收音，按住说话",
+      "Text input": "文字输入",
       "That computer still needs these permissions: {missing} (in {where} there)": "那台电脑上还缺这些权限：{missing}（在它的「{where}」里给）",
       "That key has a space, a line break or the like in it. Copy it again.": "这个 key 里夹着空格、换行或别的怪字符，多半没复制干净，重新复制一遍。",
+      "That key requires Ctrl, Alt, or Win (or use F1-F11, Pause, Insert)": "该按键需配合 Ctrl、Alt 或 Win（或单独使用 F1-F11、Pause、Insert）",
       "That's {n} steps on this; say “continue” to keep going.": "这件事已经做了 {n} 步；要接着做，说“继续”。",
       "The API does not take this key. Run kalino login in another terminal to give another, then ask again.": "API 不认这个 key。另开一个终端运行 kalino login 换一个，再说一遍。",
       "The API says this account has no credit left: add credit with the provider, or pick another model in the menu. Stopping here.": "这个 API 账户没钱了：去服务商那里充值，或者在菜单里换个模型。先停在这里。",
@@ -342,6 +493,7 @@
       "This install has no speech recognition (kalino-hear): install kalino again (from source without Rust: kalino[ears]).": "这次安装里没有语音识别程序（kalino-hear）：重装一遍 kalino（从源码装又没有 Rust 的，装 kalino[ears]）。",
       "This install has no {program}: install kalino again, or build it from {source} (its README.md says how)": "这次安装里没有 {program}：重装 kalino，或者从 {source} 编一个（那里的 README.md 写了怎么编）",
       "This is a Wayland session, and Kalino works only in an X11 one for now. Log out, and on the login screen pick a session with Xorg or X11 in its name. The newest GNOME has none to pick.": "你这是 Wayland 会话，Kalino 现在只能用在 X11 会话里。注销，在登录界面选名字带 Xorg 或 X11 的会话再进来。新版 GNOME 没有这个选项。",
+      "This key is not supported as a global hotkey": "此按键暂不支持作为全局热键",
       "This machine's {gpu} ({gib}{shared}) can serve Qwen4-35B-A3B itself; start it, then run kalino:": "这台机器的 {gpu}（{gib}{shared}）可以自己起 Qwen4-35B-A3B，起好再运行 kalino：",
       "This model cannot see screenshots": "这个模型看不了截图",
       "This model cannot see screenshots, so it cannot work here. Run kalino login in another terminal to pick one that can, then ask again.": "这个模型看不了截图，干不了这活。另开一个终端运行 kalino login，换一个能看图的，再说一遍。",
@@ -356,6 +508,8 @@
       "to notice the user's own typing and Esc": "知道用户自己在打字、按了 Esc",
       "to see the screen": "看屏幕",
       "To type instead: kalino --no-mic \"open the calculator\"": "想先打字试试：kalino --no-mic \"打开计算器\"",
+      "Toggle listening": "开关听写",
+      "Toggle listening: {keys}": "开关听写：{keys}",
       "Triple-click": "三击",
       "Trying again in {seconds} s": "{seconds} 秒后再试",
       "Turn each of them on in {where}:": "到「{where}」里一项项打开：",
@@ -363,7 +517,9 @@
       "Type what to do, then press Enter": "打字告诉我做什么，回车发出",
       "Type “{text}”": "输入「{text}」",
       "Typing only: put what to do after it: kalino --no-mic \"open the calculator\"": "只打字时把要做的事写在后面：kalino --no-mic \"打开计算器\"",
+      "Unavailable": "不可用",
       "Unlock it (at the computer itself, not over SSH), then run kalino logout again.": "在那台电脑上（别走 SSH）把钥匙串解锁，再运行一次 kalino logout。",
+      "Use Ctrl, Alt or Win with this key": "请搭配 Ctrl、Alt 或 Win 使用此键",
       "Use the key in {env}": "用 {env} 里的 key",
       "Use the key kept on this machine": "用这台机器上存着的 key",
       "Use this": "用这个",
@@ -380,6 +536,7 @@
       "With a mirror of huggingface.co, name it in HF_ENDPOINT first.": "有 huggingface.co 的镜像可用，就先设好环境变量 HF_ENDPOINT。",
       "Worked it out.": "想好了。",
       "Working this step out; it takes a while. What you say meanwhile I'll take once it's done.": "这一步要想一会儿。这期间你说的话，想完就处理。",
+      "Working…": "处理中…",
       "Writing": "在写",
       "Writing the reply: {chars} characters so far. What you say meanwhile I'll take once it's done.": "正在写回复：已写 {chars} 字。这期间你说的话，写完就处理。",
       "Writing what to type: {lines} lines so far. What you say meanwhile I'll take once this step is done.": "正在写要输入的内容：已写 {lines} 行。这期间你说的话，这一步做完就处理。",
@@ -407,6 +564,7 @@
       "{kept}; Enter for none": "{kept}；没有就直接回车",
       "{key} is a key for typing, not a good shortcut": "{key} 是正常打字要用的键，不适合当快捷键",
       "{key} is missing or not a number": "{key} 没写，或者不是数字",
+      "{key} is reserved by Windows and cannot be bound": "{key} 为系统保留按键，无法绑定",
       "{key} should be a number of 0 or more": "{key} 应该是 0 或更大的数",
       "{kinds}: done without asking you first.": "{kinds}：不再先问你，直接做。",
       "{model} ({host})": "{model}（{host}）",
@@ -443,57 +601,183 @@
       "↑↓ to select · Enter to confirm · Esc to exit": "↑↓ 选择 · 回车确认 · Esc 退出"
     },
     "names": {
-      "Browser": ["浏览器"],
-      "Calculator": ["计算器"],
-      "Chrome": ["谷歌浏览器", "chrome浏览器"],
-      "Command Prompt": ["命令提示符"],
-      "Desktop": ["桌面"],
-      "Documents": ["文稿", "文档"],
-      "Downloads": ["下载"],
-      "Edge": ["edge浏览器"],
-      "Explorer": ["资源管理器"],
-      "File Explorer": ["文件资源管理器"],
-      "Files": ["文件"],
-      "Finder": ["访达"],
-      "Google": ["谷歌"],
-      "Hotwords: ": ["热词："],
-      "Mail": ["邮件"],
-      "Notepad": ["记事本"],
-      "Notes": ["备忘录"],
-      "Paint": ["画图"],
-      "Preview": ["预览"],
-      "Settings": ["设置"],
-      "System Preferences": ["系统偏好设置"],
-      "System Settings": ["系统设置"],
-      "Task Manager": ["任务管理器"],
-      "Terminal": ["终端", "命令行"],
-      "TextEdit": ["文本编辑"],
-      "This PC": ["此电脑"],
-      "WeChat": ["微信"]
+      "Browser": [
+        "浏览器"
+      ],
+      "Calculator": [
+        "计算器"
+      ],
+      "Chrome": [
+        "谷歌浏览器",
+        "chrome浏览器"
+      ],
+      "Command Prompt": [
+        "命令提示符"
+      ],
+      "Desktop": [
+        "桌面"
+      ],
+      "Documents": [
+        "文稿",
+        "文档"
+      ],
+      "Downloads": [
+        "下载"
+      ],
+      "Edge": [
+        "edge浏览器"
+      ],
+      "Explorer": [
+        "资源管理器"
+      ],
+      "File Explorer": [
+        "文件资源管理器"
+      ],
+      "Files": [
+        "文件"
+      ],
+      "Finder": [
+        "访达"
+      ],
+      "Google": [
+        "谷歌"
+      ],
+      "Hotwords: ": [
+        "热词："
+      ],
+      "Mail": [
+        "邮件"
+      ],
+      "Notepad": [
+        "记事本"
+      ],
+      "Notes": [
+        "备忘录"
+      ],
+      "Paint": [
+        "画图"
+      ],
+      "Preview": [
+        "预览"
+      ],
+      "Settings": [
+        "设置"
+      ],
+      "System Preferences": [
+        "系统偏好设置"
+      ],
+      "System Settings": [
+        "系统设置"
+      ],
+      "Task Manager": [
+        "任务管理器"
+      ],
+      "Terminal": [
+        "终端",
+        "命令行"
+      ],
+      "TextEdit": [
+        "文本编辑"
+      ],
+      "This PC": [
+        "此电脑"
+      ],
+      "WeChat": [
+        "微信"
+      ]
     },
     "words": {
-      "lone stop": ["停", "停止", "算了"],
-      "resume": ["继续", "接着"],
-      "stop": ["等一下", "等等", "停一下", "停下", "暂停", "先停", "别动", "不对", "说错了", "停停", "停吧", "停了", "别翻了", "别点了", "别按了", "别弄了", "别搞了", "够了", "停手", "住手", "打住", "快停", "停一停", "不要点", "别点", "不要按", "别按", "不要动", "先别动"]
+      "lone stop": [
+        "停",
+        "停止",
+        "算了"
+      ],
+      "resume": [
+        "继续",
+        "接着"
+      ],
+      "stop": [
+        "等一下",
+        "等等",
+        "停一下",
+        "停下",
+        "暂停",
+        "先停",
+        "别动",
+        "不对",
+        "说错了",
+        "停停",
+        "停吧",
+        "停了",
+        "别翻了",
+        "别点了",
+        "别按了",
+        "别弄了",
+        "别搞了",
+        "够了",
+        "停手",
+        "住手",
+        "打住",
+        "快停",
+        "停一停",
+        "不要点",
+        "别点",
+        "不要按",
+        "别按",
+        "不要动",
+        "先别动"
+      ]
     },
     "patterns": {
-      "after stop": ["一?下|一会儿?|[吧了啊呀啦嘛呢哈哦噢喔哇嘞咯哟]"],
-      "click on": ["(?:点击?|单击|双击|右击)(?:一下|开)?[「“\"]([^」”\"]{1,40})[」”\"]"],
-      "delete": ["删除|废纸篓|抹掉|清空"],
-      "middle-click": ["中键"],
-      "no stop": ["(?<!不)对不对|(?<!不)要不要(?:点|按|动)"],
-      "pay": ["付款|支付|购买|下单|提交订单"],
-      "right-click": ["右键(?!菜单)|右击"],
-      "send": ["发送"],
-      "sound": ["[嗯呃额啊哦噢唔哼呣哈诶欸]"]
+      "after stop": [
+        "一?下|一会儿?|[吧了啊呀啦嘛呢哈哦噢喔哇嘞咯哟]"
+      ],
+      "click on": [
+        "(?:点击?|单击|双击|右击)(?:一下|开)?[「“\"]([^」”\"]{1,40})[」”\"]"
+      ],
+      "delete": [
+        "删除|废纸篓|抹掉|清空"
+      ],
+      "middle-click": [
+        "中键"
+      ],
+      "no stop": [
+        "(?<!不)对不对|(?<!不)要不要(?:点|按|动)"
+      ],
+      "pay": [
+        "付款|支付|购买|下单|提交订单"
+      ],
+      "right-click": [
+        "右键(?!菜单)|右击"
+      ],
+      "send": [
+        "发送"
+      ],
+      "sound": [
+        "[嗯呃额啊哦噢唔哼呣哈诶欸]"
+      ]
     },
     "marks": {
-      "colon": ["："],
-      "comma": ["，"],
-      "list comma": ["、"],
-      "question": ["？"],
-      "semicolon": ["；"],
-      "sentence end": ["。", "！", "？"]
+      "colon": [
+        "："
+      ],
+      "comma": [
+        "，"
+      ],
+      "list comma": [
+        "、"
+      ],
+      "question": [
+        "？"
+      ],
+      "semicolon": [
+        "；"
+      ],
+      "sentence end": [
+        "。",
+        "！",
+        "？"
+      ]
     }
   }
 }

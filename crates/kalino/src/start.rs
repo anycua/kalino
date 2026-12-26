@@ -100,7 +100,7 @@ pub struct Asked {
 impl Default for Asked {
     fn default() -> Asked {
         Asked { api: String::new(), model: String::new(), model_url: String::new(), key_file: String::new(),
-                no_mic: false, threads: 4, port: 0, out: String::new(), settled: false, session: start_session() }
+                no_mic: false, threads: kalino_voice::hear::default_threads() as i64, port: 0, out: String::new(), settled: false, session: start_session() }
     }
 }
 
@@ -157,7 +157,10 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
     if asked.no_mic && untyped(&asked.session.text) {
         return Ok(2);
     }
-    let missing = if asked.no_mic { String::new() } else { hearing::missing() };
+    let missing = match asked.session.speech_source(!asked.no_mic) {
+        crate::session::SpeechSource::Embedded => hearing::missing(),
+        _ => String::new(),
+    };
     if !missing.is_empty() {
         say(&missing);
         return Ok(2);
@@ -171,7 +174,11 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
             return Ok(2);
         }
     };
-    behind(asked, &key, &out, agent, engine)
+    let mut asked = asked.clone();
+    if asked.session.speech_source(!asked.no_mic) == crate::session::SpeechSource::Embedded {
+        crate::providers::speech(&providers_file(), &mut asked.session)?;
+    }
+    behind(&asked, &key, &out, agent, engine)
 }
 
 /// What the agent is started with besides this process's environment: in a typed session, that it is one, so it asks
@@ -187,7 +194,8 @@ fn behind(asked: &Asked, key: &str, out: &Path, agent: Arc<own::Agent>, engine: 
           -> Result<i32, SettingsError> {
     let starting = agent.clone();
     let up = Behind::start("start-behind", move || starting.start());
-    let ears = (!asked.no_mic).then(|| Loading::start(asked.threads.max(1) as usize));
+    let ears = (asked.session.speech_source(!asked.no_mic) == crate::session::SpeechSource::Embedded)
+        .then(|| Loading::start(asked.threads.max(1) as usize, asked.session.local_asr.clone(), asked.session.stt.clone()));
     let code = with_agent(asked, key, out, &agent, &up, ears.as_ref(), engine);
     agent.stop();
     up.finished(Duration::from_secs(30));        // one that came up after it was stopped: stopped now
@@ -209,10 +217,10 @@ struct Loading {
 
 impl Loading {
     /// Begun at once: what the cache has is loaded meanwhile; what it lacks is fetched once they are wanted.
-    fn start(threads: usize) -> Loading {
+    fn start(threads: usize, local: kalino_voice::hear::LocalAsr, stt: crate::stt::Config) -> Loading {
         let (coming, wanted) = (Arc::new(hearing::Coming::default()), Arc::new(hearing::Wanted::default()));
         let (told, asked) = (coming.clone(), wanted.clone());
-        Loading { behind: Behind::start("ears-behind", move || hearing::load(threads, &told, &asked)), coming, wanted }
+        Loading { behind: Behind::start("ears-behind", move || hearing::load_with(threads, &told, &asked, &local, &stt)), coming, wanted }
     }
 
     /// Not wanted: nothing more of their models is fetched, what was loaded goes now, and the thread ends once the
@@ -234,19 +242,21 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         return Ok(2);
     }
     let mut ears = ears;
-    if let Some(loading) = ears {
+    let mut voice = !asked.no_mic;
+    if voice {
         if agent.health().get("mic").is_some_and(py::truthy) {
-            loading.wanted.say(true);
+            if let Some(loading) = ears { loading.wanted.say(true); }
         } else {
             say(&tr(own::here().recorder, &[]));
-            loading.let_go();
+            if let Some(loading) = ears { loading.let_go(); }
+            voice = false;
             if untyped(&asked.session.text) {
                 return Ok(2);
             }
             ears = None;
         }
     }
-    let mut voice = ears.is_some();
+
     if let Err(why) = permitted(agent, voice) {
         say(&why);
         return Ok(2);
@@ -290,11 +300,9 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
                            else { tr("Getting the voice models (once)", &[]) };
             match loading.behind.wait(&label, &|| hearing::far(coming.now()), &|| coming.news()) {
                 Ok(ears) => {
-                    done(&tr("Speech recognition is ready, on this computer", &[]), Some(loading.behind.seconds()));
-                    session.mic = agent.url();
-                    let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
-                        .map(py::str_of).collect();
-                    session.hotwords = own::vocabulary(&dock);
+                    let notice = if session.stt.url.is_empty() { tr("Speech recognition is ready, on this computer", &[]) }
+                                 else { session.stt.notice() };
+                    done(&notice, Some(loading.behind.seconds()));
                     Some(ears)
                 }
                 Err(why) => {                       // the session goes on typed, as with no microphone found
@@ -310,6 +318,12 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         }
         None => None,
     };
+    if voice {
+        session.mic = agent.url();
+        let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
+            .map(py::str_of).collect();
+        session.hotwords.extend(own::vocabulary(&dock));
+    }
     Ok(engine.start(Begun { session, agent: agent.clone(), kind, cfg, voice, ears }))
 }
 
@@ -321,7 +335,7 @@ const NO_EARS_NOW: &str = "Speech recognition is not here this time: type what t
 /// Whether a start that only reads what is typed has nothing to read: off a terminal, with nothing put after the
 /// command (`text`; said so).
 pub fn untyped(text: &str) -> bool {
-    if !text.is_empty() || screen::input_tty() {
+    if cfg!(windows) || !text.is_empty() || screen::input_tty() {
         return false;
     }
     say(&tr("Typing only: put what to do after it: kalino --no-mic \"open the calculator\"", &[]));

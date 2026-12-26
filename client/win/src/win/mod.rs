@@ -7,13 +7,17 @@ mod access;
 mod screen;
 mod controls;
 mod board;
+mod hotkey;
 mod input;
 mod apps;
 mod mic;
 mod playing;
 mod paint;
 mod ask;
+mod island;
 mod panel;
+mod quick;
+pub mod takeover;
 mod ui;
 
 use crate::action::Action;
@@ -21,13 +25,17 @@ use crate::agent::Agent;
 use crate::desktop::Desktop;
 use crate::frame::{Frame, Region};
 use crate::keys;
+use crate::motion::MotionGuard;
 use crate::picture::{encode, Format};
 use crate::rest::Redraws;
+use crate::settings::Settings;
 use crate::wire::{bad, unable, Error, Json};
+use hotkey::RegisteredHotkeys;
 use input::Input;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use takeover::Takeover;
 use windows::core::{w, HSTRING};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
@@ -39,8 +47,14 @@ pub struct WinDesktop {
     screen: screen::Screen,
     covered: Mutex<Option<Frame>>,       // the picture while the secure screen is up
     input: Arc<Input>,
+    takeover: Arc<Takeover>,
     apps: apps::Apps,
     controls: Option<controls::Controls>,
+}
+
+/// Explicitly cleans up registered hotkeys, hooks, held input, tray icon, and GDI resources before exit.
+pub fn cleanup_before_exit() {
+    ui::cleanup_before_exit();
 }
 
 /// Started by kalino start: gone with it, however it ends (the core names itself in KALINO_PARENT).
@@ -49,11 +63,13 @@ pub fn follow_parent() {
         return;
     };
     let Ok(parent) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        cleanup_before_exit();
         std::process::exit(0); // gone already
     };
     let raw = parent.0 as isize;
     std::thread::spawn(move || {
         unsafe { WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), INFINITE) };
+        cleanup_before_exit();
         std::process::exit(0);
     });
 }
@@ -94,10 +110,20 @@ impl WinDesktop {
 }
 
 pub fn desktop() -> Arc<dyn Desktop> {
-    let input = Arc::new(Input::new());
-    ui::init(input.clone());
-    Arc::new(WinDesktop { screen: screen::Screen::new(), covered: Mutex::new(None), input, apps: apps::Apps::new(),
-                          controls: controls::Controls::new() })
+    let settings = Settings::load(&crate::place::home().join("settings.json"));
+    let motion = Arc::new(Mutex::new(MotionGuard::new(settings.mouse_guard)));
+    let takeover = Arc::new(Takeover::new());
+    let hotkeys = Arc::new(RegisteredHotkeys::default());
+    let input = Arc::new(Input::new(motion.clone(), takeover.clone(), hotkeys.clone()));
+    ui::init(settings, input.clone(), motion, takeover.clone(), hotkeys);
+    Arc::new(WinDesktop {
+        screen: screen::Screen::new(),
+        covered: Mutex::new(None),
+        input,
+        takeover,
+        apps: apps::Apps::new(),
+        controls: controls::Controls::new(),
+    })
 }
 
 /// The agent's own thread, watching the user's keys too with `keys`: never returns.
@@ -106,6 +132,18 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
 }
 
 impl Desktop for WinDesktop {
+    fn generation(&self) -> u64 {
+        self.takeover.generation()
+    }
+
+    fn observed(&self, generation: u64) {
+        self.takeover.observed(generation);
+    }
+
+    fn check_input(&self, generation: u64) -> Result<(), Error> {
+        self.takeover.check_input(generation)
+    }
+
     fn reads_controls(&self) -> bool {
         self.controls.is_some()
     }
@@ -114,6 +152,7 @@ impl Desktop for WinDesktop {
     /// point, NO_POINT too.
     fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>) -> Option<Value> {
         panel::stand_aside();                    // what is under the conversation panel, where the click goes
+        let _island_aside = island::stand_aside();
         let (w, h) = screen::logical();
         let whole = if crate::controls::covers(x as f64, y as f64, reach as f64, w, h) {
             match self.focused() {
@@ -128,6 +167,7 @@ impl Desktop for WinDesktop {
 
     fn element_at(&self, x: i32, y: i32) -> Option<Value> {
         panel::stand_aside();
+        let _island_aside = island::stand_aside();
         self.controls.as_ref().map(|c| c.at(x, y))
     }
 
@@ -159,25 +199,32 @@ impl Desktop for WinDesktop {
     }
 
     fn perform(&self, a: &Action) -> Result<(), Error> {
+        let gen = self.takeover.generation();
+        self.takeover.check_input(gen)?;
         panel::stand_aside();                    // the agent's clicks go through the conversation panel
+        let _island_aside = island::stand_aside(); // and never accidentally hit the Dynamic Island or approval card
         let at = a.point();
         let here = || at.unwrap_or_else(Input::pointer);
         let hold = keys::combo(&a.string("hold").unwrap_or_default()).0;
         let text = |k: &str| a.string(k).unwrap_or_default();
-        match a.kind.as_str() {
-            "click" => self.input.click(here(), &text("button"), a.int("count").unwrap_or(1), &hold),
-            "mouse_down" | "mouse_up" => self.input.press(here(), a.kind == "mouse_down"),
-            "move" => self.input.move_to(here(), 0.15),
-            "drag" => self.input.drag(here(), 0.5),
-            "keys" => self.input.combo(&text("combo")),
-            "key_down" | "key_up" => self.input.key(&text("key"), a.kind == "key_down"),
-            "type" => self.input.type_text(&text("text")),
-            "scroll" => self.input.scroll(at, a.int("amount").unwrap_or(0), text("axis") == "h", &hold),
+        let r = match a.kind.as_str() {
+            "click" => self.input.click(gen, here(), &text("button"), a.int("count").unwrap_or(1), &hold),
+            "mouse_down" | "mouse_up" => self.input.press(gen, here(), a.kind == "mouse_down"),
+            "move" => self.input.move_to(gen, here(), 0.15),
+            "drag" => self.input.drag(gen, here(), 0.5),
+            "keys" => self.input.combo(gen, &text("combo")),
+            "key_down" | "key_up" => self.input.key(gen, &text("key"), a.kind == "key_down"),
+            "type" => self.input.type_text(gen, &text("text")),
+            "scroll" => self.input.scroll(gen, at, a.int("amount").unwrap_or(0), text("axis") == "h", &hold),
             "activate_app" => self.apps.activate(&text("app")),
             "open_with" => self.apps.open(&a.target, &text("app")),
             "press" | "select" | "set_value" => unable("Windows has no element refs yet: click where it is"),
             other => bad(format!("this desktop does not run {other}")),
+        };
+        if r.is_err() {
+            self.input.release_all();
         }
+        r
     }
 
     fn composed(&self, frame: &Frame, width: usize) -> Result<Frame, Error> {

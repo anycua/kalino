@@ -222,8 +222,9 @@ pub fn verify_with(id_token: &str, client_id: &str, nonce: &str, keys: &Value, n
     if int("exp").transpose()?.is_some_and(|exp| (exp as f64) <= now) {
         return Err(bad("has expired"));
     }
-    for k in ["iat", "nbf"] {
-        if int(k).transpose()?.is_some_and(|t| (t as f64) > now) {
+    const IAT_CLOCK_SKEW: f64 = 30.0;
+    for (k, skew) in [("iat", IAT_CLOCK_SKEW), ("nbf", 0.0)] {
+        if int(k).transpose()?.is_some_and(|t| (t as f64) > now + skew) {
             return Err(bad(&format!("is not valid yet ({k})")));
         }
     }
@@ -586,6 +587,8 @@ fn close(mut s: Socket) {
 
 #[derive(Default)]
 struct Pool {
+    retired: bool,
+    active: Vec<std::sync::Weak<TcpStream>>,
     idle: Vec<Socket>,
     busy: usize,
     waiting: usize,
@@ -627,6 +630,9 @@ impl Sockets {
         {
             let mut p = lock(&self.pool);
             loop {
+                if p.retired {
+                    return Err(Error::SignIn("ChatGPT signed out".into()));
+                }
                 if stop.is_some_and(Stop::is_set) {
                     return Err(api::Error::Dropped("given up before it had a connection".into()).into());
                 }
@@ -652,7 +658,10 @@ impl Sockets {
                 p.waiting -= 1;                         // and look at `stop` again
             }
         }
-        self.dial(token, timeout).inspect_err(|_| self.give(None, false, false))
+        self.dial(token, timeout).map_err(|e| {
+            self.give(None, false, false);
+            if lock(&self.pool).retired { Error::SignIn("ChatGPT signed out".into()) } else { e }
+        })
     }
 
     /// One opened in the background for a request about to come, when none is open or being opened: the first
@@ -668,7 +677,7 @@ impl Sockets {
                     close(s);
                 }
             }
-            if p.busy > 0 || !p.idle.is_empty() {
+            if p.retired || p.busy > 0 || !p.idle.is_empty() {
                 return;
             }
             p.busy += 1;
@@ -686,7 +695,13 @@ impl Sockets {
     fn dial(&self, token: &str, timeout: f64) -> Result<Socket, Error> {
         let http = self.url.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
         let way = api::way(&http)?;
-        let conn = api::dial(&way, timeout)?;
+        let conn = api::dial_watched(&way, timeout, |tcp| {
+            let mut pool = lock(&self.pool);
+            if pool.retired { return false; }
+            pool.active.retain(|tcp| tcp.strong_count() != 0);
+            pool.active.push(Arc::downgrade(tcp));
+            true
+        })?;
         let mut ask = self.url.as_str().into_client_request()
             .map_err(|e| api::Error::Address(format!("{}: {e}", self.url)))?;
         let headers = ask.headers_mut();
@@ -719,7 +734,7 @@ impl Sockets {
             let mut p = lock(&self.pool);
             p.busy = p.busy.saturating_sub(1);
             let closing = match s {
-                Some(s) if keep => {
+                Some(s) if keep && !p.retired => {
                     let at = if apart { 0 } else { p.idle.len() };
                     p.idle.insert(at, s);
                     None
@@ -737,6 +752,7 @@ impl Sockets {
 
 /// What came of one request on a connection.
 enum Exchange {
+    FailedAfterOutput(api::ApiError),
     Done(Value, BTreeMap<i64, Value>, f64),
     /// The connection was closed before the request's first event: it is sent again on another.
     Closed,
@@ -791,13 +807,18 @@ impl ChatGPTClient {
     /// connection closed. `grew`: see reply::Client.
     fn exchange(&self, body: &Map<String, Value>, began: Instant, apart: bool, stop: Option<&Stop>, grew: Option<Grew>)
                 -> Result<Exchange, Error> {
+        if lock(&self.sockets.pool).retired {
+            return Err(Error::SignIn("ChatGPT signed out".into()));
+        }
         let token = self.session.token()?;
         let mut s = self.sockets.take(&token, self.timeout, apart, stop)?;
         let (mut done, mut first, mut heard, mut keep) = (BTreeMap::new(), 0.0, false, false);
+        let mut output = false;
         let mut ask = Map::new();
         ask.insert("type".into(), json!("response.create"));
         ask.extend(body.clone());
         let out = (|| -> Result<Exchange, Error> {
+            if lock(&self.sockets.pool).retired { return Err(Error::SignIn("ChatGPT signed out".into())); }
             s.ws.get_ref().set_timeout(self.timeout);
             if s.ws.send(Message::text(values::dumps(&Value::Object(ask)))).is_err() {
                 return Ok(Exchange::Closed);
@@ -821,6 +842,8 @@ impl ChatGPTClient {
                 if stop.is_some_and(Stop::is_set) && (began.elapsed().as_secs_f64() >= self.drop_after || self.sockets.wanted()) {
                     return Err(api::Error::Dropped("given up while its reply was coming".into()).into());
                 }
+                output |= kind.starts_with("response.output_") || kind.starts_with("response.function_call")
+                    || kind.starts_with("response.content_part") || kind.ends_with(".delta");
                 if kind == "error" {        // a request's error leaves the connection usable, but for these two
                     let code = e.get("error").and_then(|x| x.get("code")).and_then(Value::as_str);
                     keep = code != Some(CONNECTION_LIMIT) && e.get("status").and_then(Value::as_i64) != Some(401);
@@ -845,13 +868,23 @@ impl ChatGPTClient {
                     let resp = or(&e, "response").cloned().unwrap_or(json!({}));
                     if kind == "response.failed" {
                         let error = json!({"error": or(&resp, "error").cloned().unwrap_or(json!({}))});
-                        return Err(api::Error::Api(api::ApiError::new(400, &values::dumps(&error), SOCKET)).into());
+                        let status = e["status"].as_u64().or_else(|| resp["error"]["status"].as_u64()).unwrap_or(400);
+                        output |= resp["output"].as_array().is_some_and(|items| !items.is_empty());
+                        return Err(api::Error::Api(api::ApiError::new(status as u16, &values::dumps(&error), SOCKET)).into());
                     }
                     return Ok(Exchange::Done(resp, std::mem::take(&mut done), first));
                 }
             }
         })();
         self.sockets.give(Some(s), keep, apart);
+        if lock(&self.sockets.pool).retired {
+            return Err(Error::SignIn("ChatGPT signed out".into()));
+        }
+        if output {
+            if let Err(Error::Api(api::Error::Api(e))) = out {
+                return Ok(Exchange::FailedAfterOutput(e));
+            }
+        }
         out
     }
 
@@ -860,14 +893,23 @@ impl ChatGPTClient {
     /// items each response.output_item.done gave.
     pub fn ask(&self, instructions: &str, items: &[Value], tools: &[Value], effort: &str, apart: bool,
                stop: Option<&Stop>, grew: Option<Grew>) -> Result<Reply, Error> {
-        let mut refreshed = false;
-        for _ in 0..4 {
+        self.ask_with_tier(instructions, items, tools, effort, apart, stop, grew, false)
+    }
+
+    fn ask_with_tier(&self, instructions: &str, items: &[Value], tools: &[Value], effort: &str, apart: bool,
+                     stop: Option<&Stop>, grew: Option<Grew>, fast: bool) -> Result<Reply, Error> {
+        let (mut refreshed, mut reopened, mut reconnected, mut changed_effort) = (false, false, false, false);
+        // One retry per cause, including each of the three independently rejected fields.
+        for _ in 0..8 {
             let mut kw = Map::new();
             kw.insert("model".into(), json!(self.model));
             kw.insert("input".into(), Value::Array([developer(instructions)].into_iter().chain(items.iter().cloned()).collect()));
             kw.insert("tools".into(), json!(tools));
             kw.insert("store".into(), json!(false));
             kw.insert("parallel_tool_calls".into(), json!(true));
+            if fast && !apart && !lock(&self.without).contains("service_tier") {
+                kw.insert("service_tier".into(), json!("priority"));
+            }
             if !effort.is_empty() && !lock(&self.without).contains("reasoning") {
                 let instead = lock(&self.efforts).get(effort).cloned().unwrap_or_else(|| effort.into());
                 kw.insert("reasoning".into(), json!({"effort": instead}));
@@ -879,32 +921,53 @@ impl ChatGPTClient {
             let e = match self.exchange(&kw, t0, apart, stop, grew) {
                 Ok(Exchange::Done(resp, done, first)) => return Ok(reply(&resp, done, first, t0)),
                 Ok(Exchange::Closed) => {              // the API closed it while it waited, and likely the others too
+                    if reopened {
+                        return Err(api::Error::Broken("the plan's connection closed again".into()).into());
+                    }
+                    reopened = true;
                     self.sockets.clear();
                     continue;
                 }
+                Ok(Exchange::FailedAfterOutput(e)) => return Err(api::Error::Api(e).into()),
                 Err(Error::Api(api::Error::Api(e))) => e,
                 Err(other) => return Err(other),
             };
-            if e.status == 401 && !refreshed {
+            let tier_error = e.param == "service_tier" || (e.code == UNSUPPORTED || e.kind == UNSUPPORTED)
+                && e.text.to_lowercase().contains("service_tier");
+            if e.status == 401 && !refreshed && !tier_error {
                 refreshed = true;
                 self.session.refresh("")?;
                 self.sockets.clear();
                 continue;
             }
             let code = if e.code.is_empty() { e.kind.clone() } else { e.code.clone() };
-            if code == CONNECTION_LIMIT {              // its hour is up: the request goes on a new connection
+            if matches!(code.as_str(), NOT_ELIGIBLE | LIMIT) {
+                return Err(plan_error(&code, if e.message.is_empty() { &e.text } else { &e.message }));
+            }
+            if matches!(e.status, 401 | 403 | 429) || code.contains("quota") || code.contains("rate_limit")
+                || code.contains("usage_limit") || code.contains("insufficient") {
+                return Err(api::Error::Api(e).into());
+            }
+            if code == CONNECTION_LIMIT && !reconnected {
+                reconnected = true;
+                self.sockets.clear();
+                continue;
+            }
+            if tier_error && kw.contains_key("service_tier") && matches!(e.status, 0 | 400 | 422) {
+                lock(&self.without).insert("service_tier".into());
                 continue;
             }
             if let (true, Some(asked)) = (e.param == "reasoning.effort", kw.get("reasoning").and_then(|r| r["effort"].as_str())) {
                 let instead = effort_instead(&e.text, asked);
-                if !instead.is_empty() && instead != asked {
+                if !changed_effort && !instead.is_empty() && instead != asked {
+                    changed_effort = true;
                     lock(&self.efforts).insert(effort.into(), instead);
                     continue;
                 }
             }
-            if code == UNSUPPORTED {                   // a field this plan route does not take: drop it once
+            if code == UNSUPPORTED && !tier_error {   // a field this plan route does not take: drop it once
                 let text = e.text.to_lowercase();
-                let gone = ["include", "reasoning"].into_iter().find(|f| text.contains(f) && !lock(&self.without).contains(*f));
+                let gone = ["include", "reasoning"].into_iter().find(|f| text.contains(f) && kw.contains_key(*f));
                 if let Some(f) = gone {
                     lock(&self.without).insert(f.into());
                     continue;
@@ -978,7 +1041,21 @@ impl Client for ChatGPTClient {
         let list = |k: &str| asked.get(k).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let text = |k: &str| asked.get(k).and_then(Value::as_str).unwrap_or("");
         let apart = asked.get("apart").and_then(Value::as_bool).unwrap_or(false);
-        self.ask(text("instructions"), list("items"), list("tools"), text("effort"), apart, stop, grew)
+        self.ask_with_tier(text("instructions"), list("items"), list("tools"), text("effort"), apart, stop, grew,
+                           text("service_tier") == "priority")
+    }
+
+    fn disconnect(&self) {
+        let active = {
+            let mut pool = lock(&self.sockets.pool);
+            pool.retired = true;
+            self.sockets.turn.notify_all();
+            std::mem::take(&mut pool.active)
+        };
+        for stream in active.into_iter().filter_map(|tcp| tcp.upgrade()) {
+            api::interrupt(&stream);
+        }
+        self.sockets.clear();
     }
 
     fn compact(&self, asked: &Asked) -> Result<(Reply, Vec<Value>), Error> {

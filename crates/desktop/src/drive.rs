@@ -166,6 +166,10 @@ pub trait Desktop: Send + Sync {
     /// A line in the conversation panel on the screen.
     fn chat(&self, _who: &str, _text: &str, _key: &str, _detail: &str, _tone: &str) {}
 
+    fn reply(&self, who: &str, text: &str) {
+        self.chat(who, text, "", "", "");
+    }
+
     /// The subtitle at the bottom of the screen: the words heard so far.
     fn subtitle(&self, _text: &str) {}
 

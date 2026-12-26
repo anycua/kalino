@@ -38,6 +38,7 @@ pub type Grew<'a> = &'a (dyn Fn(Piece) + Sync);
 
 /// A hosted model's client (claude, chatgpt, chat).
 pub trait Client: Send + Sync {
+    fn disconnect(&self) {}
     fn model(&self) -> &str;
     /// Where it is asked; "" for its maker's own.
     fn url(&self) -> &str;

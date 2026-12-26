@@ -1,4 +1,4 @@
-//! kalino-hear: speech recognition, and the turns of an open microphone, on this machine's CPU, behind QVoice's
+//! kalino-hear: local speech recognition and the turns of an open microphone behind QVoice's
 //! protocol (gateway.rs).
 //!
 //!     kalino-hear [--host 127.0.0.1] [--port 8895] [--threads 4] [--turns-only]
@@ -29,6 +29,8 @@ use std::time::Instant;
 
 const CHUNK: f64 = 0.1;      // seconds a microphone buffer holds
 const USAGE: &str = "kalino-hear [--host 127.0.0.1] [--port 8895] [--threads 4] [--turns-only]
+            [--device cpu|directml|cuda] [--decoder-device cpu|directml|cuda]
+            [--gpu-id N] [--model-dir PATH] [--metrics]
 kalino-hear fetch [--turns-only]
 kalino-hear bench TAKES.json [--threads 4] [--finals] [--optimization all|extended|basic]
 kalino-hear --version";
@@ -82,9 +84,12 @@ fn take(model: &Arc<Qwen3Asr>, context: &str, pcm: &[u8], release: f64, partials
               "worst_cost": (worst * 1e4).round() / 1e4}))
 }
 
-fn bench(file: &str, threads: usize, partials_too: bool) -> Result<(), String> {
+fn bench(file: &str, threads: usize, partials_too: bool, warmup: bool, config: &hear::LocalAsr) -> Result<(), String> {
     let t0 = Instant::now();
-    let model = Arc::new(Qwen3Asr::load(threads)?);
+    let model = Arc::new(config.load(threads)?);
+    if warmup {
+        model.warmup_gpu();
+    }
     println!("{}", json!({"load_s": t0.elapsed().as_secs_f64()}));
     let takes: Value = serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -138,27 +143,43 @@ fn follow_parent() {
 fn main() {
     std::env::set_var(onnx::SILENT.0, onnx::SILENT.1);      // before any thread (onnx::SILENT)
     follow_parent();
+    if let Err(e) = run() {
+        eprintln!("kalino-hear: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let given = |flag: &str| args.iter().any(|a| a == flag);
-    let threads = arg(&args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4);
+    let threads = arg(&args, "--threads").and_then(|t| t.parse().ok()).unwrap_or_else(hear::default_threads).max(1);
     let level = arg(&args, "--optimization").map_or(Ok(()), |level| onnx::optimize_from(&level));
-    let done = match args.first().map(String::as_str) {
+    let option = |flag: &str, default: &str| match arg(&args, flag) {
+        Some(v) if !v.starts_with("--") => Ok(v),
+        _ if given(flag) => Err(format!("missing value for {flag}")),
+        _ => Ok(default.to_owned()),
+    };
+    let config = hear::LocalAsr::parse(&option("--device", "cpu")?, &option("--decoder-device", "cpu")?,
+        &option("--gpu-id", "0")?, &option("--model-dir", "")?, given("--metrics"))?;
+    match args.first().map(String::as_str) {
         _ if level.is_err() => level,
-        Some("bench") => bench(args.get(1).map_or("", String::as_str), threads, !given("--finals")),
-        Some("fetch") => hear::here(given("--turns-only")),
+        Some("bench") => bench(args.get(1).map_or("", String::as_str), threads, !given("--finals"), given("--warmup"), &config),
+        Some("fetch") => {
+            if let Some(dir) = config.model_dir.as_ref().filter(|_| !given("--turns-only")) {
+                kalino_voice::asr::ModelFiles::discover(dir)?;
+            }
+            hear::here(given("--turns-only") || config.model_dir.is_some())
+        }
         Some("--version") => onnx::loaded().map(|lib| println!("kalino-hear {}, {lib}", kalino_voice::VERSION)),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
         }
-        Some(a) if !["--host", "--port", "--threads", "--turns-only"].contains(&a) => Err(format!("{a}?\n{USAGE}")),
+        Some(a) if !["--host", "--port", "--threads", "--turns-only", "--device", "--decoder-device",
+                     "--gpu-id", "--model-dir", "--metrics"].contains(&a) => Err(format!("{a}?\n{USAGE}")),
         _ => {
             let (host, port) = hear::place(arg(&args, "--host").as_deref(), arg(&args, "--port").as_deref());
-            hear::serve(&host, port, threads, given("--turns-only"))
+            hear::serve_with(&host, port, threads, given("--turns-only"), &config)
         }
-    };
-    if let Err(e) = done {
-        eprintln!("kalino-hear: {e}");
-        std::process::exit(1);
     }
 }

@@ -83,6 +83,16 @@ pub fn show(on: bool) {
     }
 }
 
+/// Destroys the panel window during explicit shutdown cleanup.
+pub fn destroy() {
+    let h = panel().hwnd.swap(0, Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(h as *mut _));
+        }
+    }
+}
+
 fn set_transparent(on: bool) {
     let Some(h) = hwnd() else { return };
     if panel().aside.swap(on, Ordering::Relaxed) == on {

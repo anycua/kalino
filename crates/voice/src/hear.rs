@@ -8,6 +8,42 @@ use crate::gateway::{self, Ears, Recognizer, Take};
 use crate::listen::{Listener, LocalJudge};
 use crate::models::{model, Model};
 use std::sync::Arc;
+use crate::onnx::ExecutionBackend;
+use std::path::PathBuf;
+
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8))
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LocalAsr {
+    pub encoder_backend: ExecutionBackend,
+    pub decoder_backend: ExecutionBackend,
+    pub model_dir: Option<PathBuf>,
+    pub metrics: bool,
+}
+
+impl LocalAsr {
+    pub fn parse(device: &str, decoder: &str, id: &str, dir: &str, metrics: bool) -> Result<Self, String> {
+        let id = id.parse().map_err(|_| format!("invalid GPU id {id:?}"))?;
+        Ok(Self {
+            encoder_backend: ExecutionBackend::parse(device, id)?,
+            decoder_backend: ExecutionBackend::parse(decoder, id)?,
+            model_dir: (!dir.is_empty()).then(|| PathBuf::from(dir)),
+            metrics,
+        })
+    }
+
+    pub fn load(&self, threads: usize) -> Result<Qwen3Asr, String> {
+        let (enc, dec) = (self.encoder_backend, self.decoder_backend);
+        let mut model = match &self.model_dir {
+            Some(dir) => Qwen3Asr::load_from_dir(dir, threads, enc, dec)?,
+            None => Qwen3Asr::load_with(threads, enc, dec)?,
+        };
+        model.metrics |= self.metrics;
+        Ok(model)
+    }
+}
 
 /// The models a gateway hears with: Silero and Smart Turn, and with `turns_only` not the recognizer.
 pub fn models(turns_only: bool) -> Vec<Model> {
@@ -29,14 +65,24 @@ pub fn place(host: Option<&str>, port: Option<&str>) -> (String, u16) {
 /// The ears loaded with `threads` CPU threads for the recognizer and served at host:port, until the process ends;
 /// with `turns_only` the turns of a microphone alone, the recognizer neither checked nor loaded.
 pub fn serve(host: &str, port: u16, threads: usize, turns_only: bool) -> Result<(), String> {
-    here(turns_only)?;
+    serve_with(host, port, threads, turns_only, &LocalAsr::default())
+}
+
+pub fn serve_with(host: &str, port: u16, threads: usize, turns_only: bool, config: &LocalAsr) -> Result<(), String> {
+    here(turns_only || config.model_dir.is_some())?;
     let listener = Arc::new(Listener::load()?);
     let recognizer: Option<Recognizer> = if turns_only {
         println!("The turns of a microphone, without speech recognition, on ws://{host}:{port}/ws");
         None
     } else {
-        let model = Arc::new(Qwen3Asr::load(threads)?);
-        println!("{}", serving(host, port, threads));
+        let model = Arc::new(config.load(threads)?);
+        let warmup = model.clone();
+        std::thread::spawn(move || warmup.warmup_gpu());
+        if config == &LocalAsr::default() {
+            println!("{}", serving(host, port, threads));
+        } else {
+            println!("Speech recognition (Qwen3-ASR) on ws://{host}:{port}/ws");
+        }
         Some(Box::new(move |context, language| {
             Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
         }))

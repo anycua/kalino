@@ -3,35 +3,19 @@
 //     kalino-agent [--port 28765] [--token-file PATH | --token T | --no-token] [--keys] [--fake]
 //     kalino-agent --pipe 28765
 //
-// --keys watches the user's keys as well as the mouse (a key to tap to be heard, Esc to stop), with a low-level
-// keyboard hook, which enterprise antivirus may take for a key logger; without it the tray icon is clicked instead.
-// --fake serves a stand-in desktop (fake.rs), the only one a build for another system has. The token guards the
-// port: any program on the machine could otherwise move the mouse through it. Without --token, a token is read
-// from the token file, made there the first time. --pipe joins its standard input and output to the agent's port
-// on this machine's loopback address: a way in from where that address cannot be reached (WSL's mirrored network
-// behind a firewall, say: client/win/relay.py there runs it once a connection).
+// Global shortcuts use a low-level keyboard hook for press/release events. --keys additionally enables
+// legacy trigger taps, keyboard takeover and bare Esc. --fake serves a
+// stand-in desktop (fake.rs), the only one a build for another system has. The token guards the port: any program
+// on the machine could otherwise move the mouse through it. Without --token, a token is read from the token file,
+// made there the first time. --pipe joins its standard input and output to the agent's port on this machine's
+// loopback address: a way in from where that address cannot be reached (WSL's mirrored network behind a firewall,
+// say: client/win/relay.py there runs it once a connection).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use kalino_agent_core::*;
-mod place;
-#[cfg(any(windows, test))]
-mod settings;
-#[cfg(any(windows, test))]
-mod seat;
-#[cfg(any(windows, test))]
-mod tray;
-#[cfg(any(windows, test))]
-mod canvas;
-#[cfg(any(windows, test))]
-mod chat;
-#[cfg(any(windows, test))]
-mod named;
-#[cfg(windows)]
-mod win;
-
-use place::log;
+use kalino_agent::launch::fail;
+use kalino_agent::place::log;
+use kalino_agent::*;
 use std::sync::Arc;
-use launch::fail;
 
 #[cfg(windows)]
 fn real_desktop() -> Arc<dyn desktop::Desktop> {
@@ -49,13 +33,21 @@ fn real_desktop() -> Arc<dyn desktop::Desktop> {
 }
 
 fn main() {
-    launch::start(real_desktop, log, |agent, keys, server| {
-        #[cfg(windows)]
-        {
-            std::thread::spawn(move || server.serve_forever());
-            win::run(agent, keys);
-        }
-        #[cfg(not(windows))]
-        let _ = (agent, keys, server);
-    }, true);
+    launch::start(
+        real_desktop,
+        log,
+        |agent, keys, server| {
+            #[cfg(windows)]
+            {
+                // Always enable the /esc stop channel before serving HTTP so tray stop and global
+                // hotkeys work reliably even without --keys.
+                agent.hand.hearing();
+                std::thread::spawn(move || server.serve_forever());
+                win::run(agent, keys);
+            }
+            #[cfg(not(windows))]
+            let _ = (agent, keys, server);
+        },
+        true,
+    );
 }

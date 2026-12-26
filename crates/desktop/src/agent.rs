@@ -749,6 +749,8 @@ impl Desktop for AgentDesktop {
             return Ok(());
         }
         let mut body = json!({"state": e.status, "status": lang::tr(&e.status, &[]), "label": e.label});
+        if let Some(meta) = &e.meta {body["meta"]=meta.clone();}
+        if let Some(ask) = &e.ask {body["ask"]=ask.clone();}
         if let Some(f) = &e.frame {
             body["box"] = json!([f.x, f.y, f.w, f.h]);
         }
@@ -766,6 +768,10 @@ impl Desktop for AgentDesktop {
         let line: Json = [("who", who), ("text", text), ("key", key), ("detail", detail), ("tone", tone)].iter()
             .filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.to_string(), json!(v))).collect();
         self.inner.send_in_order(json!({"chat": line}));
+    }
+
+    fn reply(&self, who: &str, text: &str) {
+        self.inner.send_in_order(json!({"chat": {"who": who, "text": text, "kind": "reply"}}));
     }
 
     /// The subtitle at the bottom of the screen: the words heard so far. Only the latest goes out: words that come

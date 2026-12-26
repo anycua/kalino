@@ -119,7 +119,75 @@ pub const ELSEWHERE: [(&str, &str); 2] = [("claude", "ANTHROPIC_BASE_URL"), ("op
 /// The settings file's section where the user defines APIs of their own.
 pub const DEFINED: &str = "providers";
 /// Names in the settings file that are no provider's.
-pub const RESERVED: [&str; 2] = ["use", DEFINED];
+pub const RESERVED: [&str; 3] = ["use", DEFINED, "stt"];
+
+/// A CLI URL selects a separate endpoint. Never forward a stored endpoint's key to a new host.
+pub fn speech(store: &Path, o: &mut crate::session::Options) -> Result<(), SettingsError> {
+    let settings = settings(store)?;
+    let section = settings.get("stt").unwrap_or(&Value::Null);
+    let explicit = !o.voice_preset.is_empty();
+    let saved = section.get("enabled") != Some(&Value::Bool(false)) && o.stt.url.is_empty()
+        && o.local_asr.model_dir.is_none() && !explicit;
+    let name = if saved { section["preset"].as_str().unwrap_or("") } else { &o.voice_preset };
+    if name.is_empty() {
+        if saved || !o.stt.url.is_empty() { o.stt = stt(store, &o.stt)?; }
+        return Ok(());
+    }
+    let catalog: Value = serde_json::from_str(kalino_voice::models::MODELS).expect("voice presets");
+    let preset = &catalog["presets"][name];
+    if preset.is_null() { return Err(SettingsError(format!("Unknown STT preset: {name}"))); }
+    if let Some(url) = preset["url"].as_str() {
+        if o.local_asr.model_dir.is_some() || !o.stt.url.is_empty() {
+            return Err(SettingsError("Choose a cloud preset or a custom endpoint/model directory".into()));
+        }
+        o.stt.url = url.into();
+        for (key, dest) in [("model",&mut o.stt.model),("key_env",&mut o.stt.key_env)] {
+            if dest.is_empty() {
+                *dest = section[key].as_str().filter(|_| saved).unwrap_or_else(||preset[key].as_str().unwrap()).into();
+            }
+        }
+        if saved { o.stt.language = section["language"].as_str().map(str::to_owned); }
+        o.stt.endpoint().map_err(SettingsError)?;
+    } else {
+        if !o.stt.url.is_empty() { return Err(SettingsError("Local preset conflicts with --stt-url".into())); }
+        if saved {
+            o.local_asr.model_dir = section["model_dir"].as_str().filter(|s| !s.is_empty()).map(Into::into);
+            for (key, dest) in [("device",&mut o.local_asr.encoder_backend),("decoder_device",&mut o.local_asr.decoder_backend)] {
+                if let Some(device) = section[key].as_str() {
+                    *dest = kalino_voice::onnx::ExecutionBackend::parse(device, 0).map_err(SettingsError)?;
+                }
+            }
+        }
+        if o.local_asr.model_dir.is_none() {
+            if let Some(key) = preset["model"].as_str().filter(|k| *k != "recognizer") {
+                o.local_asr.model_dir = Some(kalino_voice::models::model(key).snapshot(""));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn stt(store: &Path, cli: &crate::stt::Config) -> Result<crate::stt::Config, SettingsError> {
+    let mut config = cli.clone();
+    let settings = settings(store)?;
+    if let Some(section) = settings.get("stt") {
+        let section = section.as_object().ok_or_else(|| SettingsError("stt must be a JSON object".into()))?;
+        let url = section.get("url").or_else(|| section.get("base_url")).and_then(Value::as_str).unwrap_or("");
+        if config.url.is_empty() && section.get("enabled") != Some(&Value::Bool(false)) {
+            config.url = url.to_owned();
+        }
+        if !config.url.is_empty() && config.url == url {
+            if config.model.is_empty() { config.model = value(section, "model"); }
+            if config.key_env.is_empty() {
+                config.key_env = section.get("key_env").or_else(|| section.get("env_key"))
+                    .and_then(Value::as_str).unwrap_or("").to_owned();
+            }
+            config.language = section.get("language").and_then(Value::as_str).map(str::to_owned);
+        }
+    }
+    if !config.url.is_empty() { config.endpoint().map_err(SettingsError)?; }
+    Ok(config)
+}
 
 /// Where each built-in paid API is.
 pub fn official(kind: &str) -> Option<&'static str> {
@@ -488,6 +556,10 @@ fn keep_as(kind: &str, values: &Cfg, forget: &[&str], use_it: bool, store: &Path
     // secret all the same, never written into the settings file
     let mine = secrets_of(kind).unwrap_or_else(|| vec!["key"]);
     for (k, v) in values {
+        if kind == "chatgpt" && k == "speed" && v == "" {
+            slot(&mut s, kind).shift_remove(k);
+            continue;
+        }
         if matches!(v, Value::Null) || matches!(v, Value::String(t) if t.is_empty()) {
             continue;
         }
@@ -592,6 +664,22 @@ pub fn keep_in_use(kind: &str, cfg: &Cfg, store: &Path, say: &dyn Fn(&str)) -> R
     let mine = value(&kept(kind, store)?, "key");
     let took_env = !from_env.is_empty() && value(cfg, "key") == from_env && !mine.is_empty() && mine != from_env;
     keep_as(kind, &values, if took_env { &["key"] } else { &[] }, true, store, say)
+}
+
+/// A model belongs to the old plan. Keep the user's inference preferences for their next sign-in.
+pub fn forget_plan_model(store: &Path) -> Result<Cfg, SettingsError> {
+    let _held = vault::held(&keys_of(store)).map_err(|e| SettingsError(e.to_string()))?;
+    let mut s = settings(store)?;
+    if let Some(Value::Object(plan)) = s.get_mut("chatgpt") { plan.shift_remove("model"); }
+    if value(&s, "use") == "chatgpt" { s.shift_remove("use"); }
+    if store.exists() { write(store, &s)?; }
+    Ok(joined(&s, &read_secret(&keys_of(store))))
+}
+
+/// Clear only this plan's grant, under the same lock as Session::refresh.
+pub fn log_out_chatgpt(plan_store: &Path) -> Result<(), SettingsError> {
+    let _held = vault::held(plan_store).map_err(|e| SettingsError(e.to_string()))?;
+    vault::write_secret(plan_store, &Value::Object(Cfg::new())).map_err(|e| SettingsError(e.to_string()))
 }
 
 pub fn signed_in(plan_store: &Path) -> bool {

@@ -30,7 +30,8 @@ fn int() -> Value {
 /// A function as the Responses API takes it: strict, every argument needed.
 pub fn function(name: &str, description: &str, props: Value) -> Value {
     let required: Vec<String> = props.as_object().map(|p| p.keys().cloned().collect()).unwrap_or_default();
-    json!({"type": "function", "name": name, "description": description, "strict": true,
+    // MCP arguments have the server's schema, discovered only after planning starts.
+    json!({"type": "function", "name": name, "description": description, "strict": name != "mcp_call",
            "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
 }
 
@@ -131,7 +132,7 @@ pub const ACT_ABOUT: &str = "Carry out actions on the computer.";
 /// The actions act takes on `machine`: the screen's, and opening an app where its agent opens apps by name.
 fn act_actions(machine: &Machine) -> Vec<Tool> {
     let mut out = screen_actions();
-    out.extend(own_tools(machine, false));
+    if machine.apps { out.push(open_app_tool()); }
     out
 }
 
@@ -242,7 +243,8 @@ fn needs(name: &str) -> Option<Vec<String>> {
         "zoom" => ZOOM,
         ACT => &["actions"],
         _ => {
-            let own = [open_app_tool(), stay_quiet_tool()].into_iter().find(|t| t.name == name)?;
+            let own = [open_app_tool(), stay_quiet_tool()].into_iter().chain(crate::brief::local_tools(true))
+                .chain(crate::brief::mcp_tools()).find(|t| t.name == name)?;
             return Some(own.args.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default());
         }
     };
@@ -471,6 +473,7 @@ fn steps(name: &str, a: &Json, sx: f64, sy: f64, width: f64, height: f64) -> Res
         "key" => vec![step("keys", Json::from_iter([("combo".to_string(),
                                                       json!(keys::combo(&a.get("keys").map_or(String::new(), py::str_of))))]))],
         "wait" => vec![step("wait", Json::from_iter([("seconds".to_string(), json!(wait_seconds(a.get("seconds"))))]))],
+        _ if kalino_base::protocol::LOCAL_TOOLS.contains(&name) => vec![step(name,a.clone())],
         _ if name == open_app_tool().name => open_app(a).into_iter().collect(),
         _ => vec![],
     })

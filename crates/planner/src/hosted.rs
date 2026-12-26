@@ -271,8 +271,15 @@ impl Written {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InferencePreferences {
+    pub reasoning: String,
+    pub fast: bool,
+}
+
 #[derive(Default)]
 struct State {
+    preferences: Option<InferencePreferences>,
     turns: Vec<Exchange>,
     pending: HashMap<String, Exchange>,
     /// requests one of whose actions was told as the reply came (set_acts), with those actions as the model wrote them
@@ -359,7 +366,8 @@ impl<F: Format> Shared<F> {
         st.calls.push(Call { request: request.into(), seconds: r.seconds, prompt_tokens: r.prompt_tokens(),
                              completion_tokens: r.output_tokens, cached_tokens: r.cache_read,
                              reply: self.format.shown(&r.content).join("\n"), finish: r.stop.clone(),
-                             think: self.s.think != "off" && !aside && r.before.is_none(),
+                             think: st.preferences.as_ref().map_or(self.s.think != "off", |p| p.reasoning != "off")
+                                 && !aside && r.before.is_none(),
                              first: (r.first * 1000.0).round_ties_even() / 1000.0,
                              parts: -1, written: r.cache_write, cost: (r.cost * 1e6).round_ties_even() / 1e6,
                              model: r.model.clone() });
@@ -529,6 +537,13 @@ impl<F: Format> Shared<F> {
         // The conversation goes into the request as it is, and is taken back out of it for a closer look's request:
         // copied for each request, a long one made a step's work, and its memory, twice what it needed.
         let (asked_with, key) = (conversation.len(), self.format.conversation_key());
+        // A single snapshot for this step, including any follow-up zoom requests.
+        let preferences = self.lock().preferences.clone();
+        let mut settings = self.s.clone();
+        if let Some(p) = &preferences {
+            settings.think = if p.reasoning == "off" { "off" } else { "on" }.into();
+            if p.reasoning != "off" { settings.effort = p.reasoning.clone(); }
+        }
         let mut kept = Some(conversation);
         // Each request hears its own reply from the start.
         let mut ask = |between: &[Value]| -> Result<Reply, Error> {
@@ -537,7 +552,12 @@ impl<F: Format> Shared<F> {
                 let mut all = kept.take().expect("the conversation, taken back after each request");
                 all.truncate(asked_with);
                 all.extend(between.iter().cloned());
-                self.format.request(&self.context(&st), all)
+                let context = Context { s: &settings, ..self.context(&st) };
+                let mut request = self.format.request(&context, all);
+                if preferences.as_ref().is_some_and(|p| p.fast) {
+                    request.insert("service_tier".into(), Value::String("priority".into()));
+                }
+                request
             };
             let reader = if streams { self.format.act_reader(&self.s, scale.0, scale.1, scale.2, scale.3) } else { None };
             let grew = self.telling(&req.request, reader, stop);
@@ -627,6 +647,14 @@ impl<F: Format> Shared<F> {
 }
 
 impl<F: Format> Planner for HostedPlanner<F> {
+    fn set_preferences(&self, preferences: InferencePreferences) {
+        self.shared.lock().preferences = Some(preferences);
+    }
+
+    fn disconnect(&self) {
+        self.shared.client.disconnect();
+    }
+
     fn plan(&self, req: &Plan) -> Result<Decision, Failed> {
         let stop = Stop::new();
         {

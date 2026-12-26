@@ -561,6 +561,7 @@ fn decision_of(line: &str, call: Option<&Json>, width: f64, height: f64, text: &
         "wait" => act(step("wait", Json::from_iter([("seconds".to_string(), json!(wait_seconds(call.get("time"))))]), label)),
         "screenshot" => act(step("wait", Json::from_iter([("seconds".to_string(), json!(0.0))]), label)),
         "open_app" => act(Step { label: label.into(), ..open_app(call).unwrap_or(step("activate_app", Json::new(), "")) }),
+        name if kalino_base::protocol::LOCAL_TOOLS.contains(&name) => act(step(name,call.clone(),label)),
         "stay_quiet" => said("say", ""),
         "call_user" => {
             let t = call.get("text").map_or(String::new(), py::str_of);

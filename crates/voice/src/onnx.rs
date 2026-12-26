@@ -186,9 +186,51 @@ pub fn loaded() -> Result<String, String> {
     environment().map(|_| format!("{} ({})", ort::info(), library().display()))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExecutionBackend {
+    #[default]
+    Cpu,
+    DirectMl { device: i32 },
+    Cuda { device: i32 },
+}
+
+impl std::str::FromStr for ExecutionBackend {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, String> {
+        Self::parse(name, 0)
+    }
+}
+
+impl ExecutionBackend {
+    pub fn parse(name: &str, device: i32) -> Result<Self, String> {
+        if device < 0 { return Err("GPU id must be non-negative".into()); }
+        match name {
+            "cpu" => Ok(Self::Cpu),
+            "directml" => Ok(Self::DirectMl { device }),
+            "cuda" => Ok(Self::Cuda { device }),
+            _ => Err(format!("unknown device {name:?}, expected cpu, directml or cuda")),
+        }
+    }
+
+    fn provider(self) -> Result<ort::ep::ExecutionProviderDispatch, String> {
+        match self {
+            Self::Cpu => Ok(CPU::default().with_arena_allocator(false).build()),
+            #[cfg(feature = "directml")]
+            Self::DirectMl { device } => Ok(ort::ep::DirectML::default().with_device_id(device).build().error_on_failure()),
+            #[cfg(feature = "cuda")]
+            Self::Cuda { device } => Ok(ort::ep::CUDA::default().with_device_id(device).build().error_on_failure()),
+            #[cfg(not(feature = "directml"))]
+            Self::DirectMl { .. } => Err("compiled without feature directml".into()),
+            #[cfg(not(feature = "cuda"))]
+            Self::Cuda { .. } => Err("compiled without feature cuda".into()),
+        }
+    }
+}
+
 /// A session, run by one caller at a time, with its inputs' and outputs' names and shapes (-1 for a size the graph
 /// leaves open).
 pub struct Net {
+    backend: ExecutionBackend,
     session: Mutex<Session>,
     pub inputs: Vec<(String, Vec<i64>)>,
     pub outputs: Vec<(String, Vec<i64>)>,
@@ -257,37 +299,63 @@ fn first_that_opens<T>(path: &Path, from: usize, log: &Path,
 
 impl Net {
     pub fn open(path: &Path, threads: usize) -> Result<Net, String> {
+        Self::open_with(path, threads, ExecutionBackend::Cpu)
+    }
+
+    pub fn actual_backend(&self) -> &'static str {
+        match self.backend {
+            ExecutionBackend::Cpu => "cpu",
+            ExecutionBackend::DirectMl { .. } => "directml",
+            ExecutionBackend::Cuda { .. } => "cuda",
+        }
+    }
+
+    pub fn open_with(path: &Path, threads: usize, backend: ExecutionBackend) -> Result<Net, String> {
         let env = environment()?;
         let log = crate::models::data().join("onnx.log");
-        let session = first_that_opens(path, FROM.load(Ordering::SeqCst), &log, &|level| {
+        let open = |ep: ExecutionBackend| first_that_opens(path, FROM.load(Ordering::SeqCst), &log, &|level| {
+            let provider = ep.provider().map_err(Unopened::Other)?;
             let session = || -> Result<Session, ort::Error> {
                 Session::builder(env)?
-                    .with_execution_providers([CPU::default().with_arena_allocator(false).build()])?
+                    .with_parallel_execution(false)?
+                    .with_memory_pattern(false)?
+                    .with_execution_providers([provider])?
                     .with_intra_threads(threads)?
                     .with_inter_threads(1)?
                     .with_optimization_level(level)?
-                    .with_memory_pattern(false)?
                     .commit_from_file(path)
             };
             session().map_err(Unopened::from)
-        })?;
+        });
+        let (session, backend) = match open(backend) {
+            Ok(session) => (session, backend),
+            Err(why) if backend != ExecutionBackend::Cpu => {
+                let line = format!("{backend:?} failed, falling back to CPU: {why}");
+                eprintln!("{line}");
+                let _ = fs::create_dir_all(crate::models::data())
+                    .and_then(|_| OpenOptions::new().create(true).append(true).open(log.as_path()))
+                    .and_then(|mut f| writeln!(f, "{line}"));
+                (open(ExecutionBackend::Cpu)?, ExecutionBackend::Cpu)
+            }
+            Err(why) => return Err(why),
+        };
         let named = |o: &ort::value::Outlet| {
             (o.name().to_string(), o.dtype().tensor_shape().map(|s| s.iter().copied().collect()).unwrap_or_default())
         };
         let inputs = session.inputs().iter().map(named).collect();
         let outputs = session.outputs().iter().map(named).collect();
-        Ok(Net { session: Mutex::new(session), inputs, outputs })
+        Ok(Net { session: Mutex::new(session), inputs, outputs, backend })
     }
 
     /// Run the session on these inputs and hand its outputs to `read`; `stop` ends the run early from elsewhere.
     pub fn run<T>(&self, inputs: Inputs<'_>, stop: Option<&Arc<RunOptions>>,
-                  read: impl FnOnce(&SessionOutputs<'_>) -> Result<T, String>) -> Result<T, String> {
+                  read: impl FnOnce(&mut SessionOutputs<'_>) -> Result<T, String>) -> Result<T, String> {
         let mut session = self.session.lock().unwrap_or_else(|p| p.into_inner());
-        let out = match stop {
+        let mut out = match stop {
             Some(ro) => session.run_with_options(inputs, &**ro),
             None => session.run(inputs),
         }.map_err(|e| e.to_string())?;
-        read(&out)
+        read(&mut out)
     }
 
     /// The size the graph gives a dimension of an input or output, if it gives one.

@@ -46,6 +46,15 @@ pub fn lay(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, radiu
 
 /// Lettering's coverage laid onto the canvas in a colour, its top left at (x, y), over what is there.
 pub fn tint(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, color: Rgb) {
+    tint_alpha(canvas, cw, ch, l, x, y, color, 1.0);
+}
+
+/// Lettering's coverage laid onto the canvas in a colour scaled by `alpha` (0..=1), over what is there.
+pub fn tint_alpha(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, color: Rgb, alpha: f64) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
     for j in 0..l.h {
         let py = y + j;
         if py < 0 || py >= ch {
@@ -56,7 +65,7 @@ pub fn tint(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, colo
             if px < 0 || px >= cw {
                 continue;
             }
-            let c = l.cover[(j * l.w + i) as usize] as f64 / 255.0;
+            let c = (l.cover[(j * l.w + i) as usize] as f64 / 255.0) * alpha;
             if c <= 0.0 {
                 continue;
             }
@@ -127,6 +136,82 @@ pub fn line(canvas: &mut [u8], cw: i32, ch: i32, a: (f64, f64), b: (f64, f64), w
             if c > 0.0 {
                 over(canvas, ((py * cw + px) * 4) as usize, color, c);
             }
+        }
+    }
+}
+
+/// An anti-aliased inner border stroke of a rounded box, drawn with an exact signed distance field.
+pub fn stroke(
+    canvas: &mut [u8],
+    cw: i32,
+    ch: i32,
+    r: (i32, i32, i32, i32),
+    radius: i32,
+    width: f64,
+    color: Rgb,
+    alpha: f64,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 || width <= 0.0 {
+        return;
+    }
+    let (x0, y0, w, h) = r;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let half_w = w as f64 * 0.5;
+    let half_h = h as f64 * 0.5;
+    let rad = (radius as f64).min(half_w).min(half_h).max(0.5);
+    let bx = (half_w - rad).max(0.0);
+    let by = (half_h - rad).max(0.0);
+    let half_stroke = width * 0.5;
+
+    for j in 0..h {
+        let py = y0 + j;
+        if py < 0 || py >= ch {
+            continue;
+        }
+        let dy = (j as f64 + 0.5 - half_h).abs() - by;
+        for i in 0..w {
+            let px = x0 + i;
+            if px < 0 || px >= cw {
+                continue;
+            }
+            let dx = (i as f64 + 0.5 - half_w).abs() - bx;
+            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+            let inside = dx.max(dy).min(0.0);
+            let dist = outside + inside - rad;
+            let cov = (half_stroke + 0.5 - (dist + half_stroke).abs()).clamp(0.0, 1.0);
+            let a = cov * alpha;
+            if a <= 0.0 {
+                continue;
+            }
+            over(canvas, ((py * cw + px) * 4) as usize, color, a);
+        }
+    }
+}
+
+/// An anti-aliased filled circle at sub-pixel centre `(cx, cy)`.
+pub fn circle(canvas: &mut [u8], cw: i32, ch: i32, cx: f64, cy: f64, radius: f64, color: Rgb, alpha: f64) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 || radius <= 0.0 {
+        return;
+    }
+    let x0 = ((cx - radius - 1.0).floor() as i32).max(0);
+    let x1 = ((cx + radius + 1.0).ceil() as i32).min(cw);
+    let y0 = ((cy - radius - 1.0).floor() as i32).max(0);
+    let y1 = ((cy + radius + 1.0).ceil() as i32).min(ch);
+    for py in y0..y1 {
+        let dy = py as f64 + 0.5 - cy;
+        for px in x0..x1 {
+            let dx = px as f64 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            let a = cov * alpha;
+            if a <= 0.0 {
+                continue;
+            }
+            over(canvas, ((py * cw + px) * 4) as usize, color, a);
         }
     }
 }

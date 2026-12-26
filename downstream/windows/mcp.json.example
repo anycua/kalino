@@ -1,0 +1,34 @@
+{
+  "mcpServers": {
+    "anode": {
+      "command": "anode",
+      "args": ["mcp"],
+      "timeout_secs": 30,
+      "readonly_tools": [
+        "anode_guide",
+        "seat_status",
+        "seat_capabilities",
+        "seat_windows",
+        "seat_processes",
+        "seat_observe",
+        "android_status",
+        "steam_status"
+      ],
+      "disabled": false
+    },
+    "cua-driver-mcp": {
+      "command": "cua-driver",
+      "args": ["mcp", "--text-only"],
+      "timeout_secs": 20,
+      "readonly_tools": ["apps"],
+      "disabled": true
+    },
+    "local-streamable-http-example": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {},
+      "timeout_secs": 20,
+      "readonly_tools": [],
+      "disabled": true
+    }
+  }
+}

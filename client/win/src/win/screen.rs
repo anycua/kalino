@@ -21,6 +21,12 @@ pub fn pixels() -> (i32, i32) {
 pub fn scale() -> f64 {
     unsafe {
         let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        monitor_scale(m)
+    }
+}
+
+pub fn monitor_scale(m: HMONITOR) -> f64 {
+    unsafe {
         let (mut x, mut y) = (96u32, 96u32);
         if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_err() || x == 0 {
             return 1.0;
