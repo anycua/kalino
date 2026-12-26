@@ -1,3 +1,7 @@
 target/
 **/target/
 dist/
+
+# Machine-local agent handoff notes
+docs/LOCAL_HANDOFF.md
+
