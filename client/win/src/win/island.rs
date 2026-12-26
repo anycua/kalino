@@ -1,4 +1,4 @@
-//! Dedicated render-thread Win32 layered Dynamic Island (`KalinoIsland`):
+//! Dedicated render-thread Win32 layered Dynamic Island (`SkyVoxIsland`):
 //! - Runs on its own OS thread completely isolated from `ui.rs` global mouse/keyboard hooks.
 //! - Fixed transparent stage window (`540×620` dp) with Direct2D/DirectWrite primary surface
 //!   (grayscale AA) and seamless GDI fallback, committed via `UpdateLayeredWindowIndirect` dirty rects.
@@ -11,6 +11,19 @@
 pub mod d2d;
 pub mod gdi;
 pub mod surface;
+
+fn palette_for_mode(mode: &IslandMode) -> crate::island::ascii::ShellPalette {
+    use crate::island::ascii::ShellPalette;
+    match mode {
+        IslandMode::Dormant { connected: false, .. } | IslandMode::Idle { connected: false }
+        | IslandMode::AlwaysListening { connected: false } => ShellPalette::Offline,
+        IslandMode::Dormant { always: true, .. } | IslandMode::AlwaysListening { .. } => ShellPalette::Emerald,
+        IslandMode::Listening { .. } => ShellPalette::Listening,
+        IslandMode::Approving { .. } => ShellPalette::Approval,
+        IslandMode::Hub => ShellPalette::Panel,
+        _ => ShellPalette::Nebula,
+    }
+}
 
 use self::d2d::D2dSurface;
 use self::gdi::GdiSurface;
@@ -218,14 +231,14 @@ fn set_ex_transparent(on: bool) {
     }
 }
 
-/// Spawns the dedicated `kalino-island` render thread and creates the hidden fixed-stage layered window.
+/// Spawns the dedicated `skyvox-island` render thread and creates the hidden fixed-stage layered window.
 pub fn create(custom_pos: Option<[f64; 2]>, asks: Asks) {
     *shared().custom_pos.lock().unwrap() = custom_pos;
     let _ = shared().asks.set(asks);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
     *shared().thread.lock().unwrap() = std::thread::Builder::new()
-        .name("kalino-island".into())
+        .name("skyvox-island".into())
         .spawn(move || {
             island_thread_main(ready_tx);
         }).ok();
@@ -775,7 +788,7 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
         Ok(d2d) => Box::new(d2d),
         Err(e) => {
             crate::place::log(&format!("Direct2D island init failed ({e}); falling back to GDI"));
-            Box::new(GdiSurface)
+            Box::new(GdiSurface::default())
         }
     };
 
@@ -784,15 +797,15 @@ fn island_thread_main(ready_tx: std::sync::mpsc::SyncSender<()>) {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc_),
             hInstance: instance,
-            lpszClassName: w!("KalinoIsland"),
+            lpszClassName: w!("SkyVoxIsland"),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
         let Ok(h) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("KalinoIsland"),
-            w!("Kalino"),
+            w!("SkyVoxIsland"),
+            w!("SkyVox"),
             WS_POPUP,
             px_x,
             px_y,
@@ -1263,17 +1276,23 @@ fn render_frame() {
         let render_size = st.jelly.apply_to_size(cur_base_size, st.voice_breath.width_delta());
 
         // Update text crossfade when compact header text changes
-        let header_key = match &mode {
-            IslandMode::Idle { connected } => format!("idle:{connected}"),
-            IslandMode::AlwaysListening { connected } => format!("always:{connected}"),
-            IslandMode::Thinking { text, .. } => format!("think:{text}"),
-            IslandMode::Working { text, acting, .. } => format!("work:{acting}:{text}"),
-            IslandMode::Hub => format!("hub:{:?}:{}", st.hub_snap.nav.page, st.hub_snap.title()),
-            _ => String::new(),
+        let (prefix, text) = match &mode {
+            IslandMode::Idle { connected } => ("idle:", if *connected { "on" } else { "off" }),
+            IslandMode::AlwaysListening { connected } => ("always:", if *connected { "on" } else { "off" }),
+            IslandMode::Thinking { text, .. } => ("think:", text.as_str()),
+            IslandMode::Working { text, acting, .. } => (if *acting { "act:" } else { "work:" }, text.as_str()),
+            IslandMode::Hub => match st.hub_snap.nav.page {
+                HubPage::Main => ("hub:", "main"),
+                HubPage::More => ("hub:", "more"),
+                HubPage::Models => ("models:", st.hub_snap.nav.current_title().unwrap_or("")),
+            },
+            _ => ("", ""),
         };
-        if header_key != st.last_header_key {
-            st.last_header_key = header_key.clone();
-            st.crossfade.set_text(&header_key, reduced);
+        if st.last_header_key.strip_prefix(prefix) != Some(text) {
+            st.last_header_key.clear();
+            st.last_header_key.push_str(prefix);
+            st.last_header_key.push_str(text);
+            st.crossfade.set_text(&st.last_header_key, reduced);
         }
         let fade_moving = st.crossfade.step(dt, reduced);
 
@@ -1283,24 +1302,12 @@ fn render_frame() {
         } else {
             st.waveform.bars()
         };
-        let (cap_stable, cap_live) = match &mode {
-            IslandMode::Listening { text, .. } => {
-                let (a, b) = st.captions.split(text);
-                (a.to_string(), b.to_string())
-            }
-            _ => (String::new(), String::new()),
-        };
 
         // Compute anchor origin: bypass DockAnchor ONLY during active movement (drag_moved or pos_moving),
         // never on a stationary press! During live drags allow spanning monitor seams seamlessly.
         let local_pos = live_pos_primary.map(to_local_pos);
         let actively_dragging = st.drag_active && st.drag_moved;
-        let base_origin = if actively_dragging {
-            match local_pos {
-                Some([x, y]) => (x, y),
-                None => default_origin(cur_base_size.0, cur_base_size.1, wa),
-            }
-        } else if pos_moving {
+        let base_origin = if actively_dragging || pos_moving {
             match local_pos {
                 Some([x, y]) => (x, y),
                 None => default_origin(cur_base_size.0, cur_base_size.1, wa),
@@ -1355,6 +1362,10 @@ fn render_frame() {
             st.prev_cap_local = None;
         }
         st.mode = mode;
+        let (cap_stable, cap_live) = match &st.mode {
+            IslandMode::Listening { text, .. } => st.captions.split(text),
+            _ => ("", ""),
+        };
         if let Some(hub) = snap.hub {
             if st.hub_snap.refresh_from(hub) && matches!(st.pressed, UpgradedHit::Hub(HubHit::Model(_))) {
                 st.pressed = UpgradedHit::None;
@@ -1380,10 +1391,12 @@ fn render_frame() {
                 hub_snap: &st.hub_snap,
                 stage: st.stage,
                 scale: s,
-                phase: st.phase,
+                phase: if matches!(st.mode, IslandMode::Idle { .. } | IslandMode::AlwaysListening { .. }) {
+                    now
+                } else { st.phase },
                 wave_bars: bars,
-                caption_stable: &cap_stable,
-                caption_live: &cap_live,
+                caption_stable: cap_stable,
+                caption_live: cap_live,
                 hovered: st.hovered,
                 pressed: st.pressed,
                 master_alpha: 1.0,
@@ -1393,7 +1406,7 @@ fn render_frame() {
             };
             if let Err(err) = st.surface.paint(dib, &ctx) {
                 crate::place::log(&format!("island paint error: {err}, switching to GDI"));
-                st.surface = Box::new(GdiSurface);
+                st.surface = Box::new(GdiSurface::default());
                 if st.surface.paint(dib, &ctx).is_err() {
                     release_capture |= retry_frame(st);
                     return;
@@ -1462,6 +1475,11 @@ fn render_frame() {
             };
             if reduced && matches!(st.mode, IslandMode::Listening { ref text, .. } if text.is_empty()) {
                 push_wake(1.0);
+            }
+            // A low-rate pulse while awake. Dormant and reduced-motion states stay event driven.
+            if !reduced && matches!(st.mode, IslandMode::Idle { connected: true }
+                | IslandMode::AlwaysListening { connected: true }) {
+                push_wake(0.20);
             }
             if let Some(until) = snap.line_until {
                 push_wake(until - now);
@@ -1587,6 +1605,9 @@ fn input_time(now: f64, tick: u32, queued: u32) -> f64 {
 }
 
 #[cfg(test)]
+mod preview;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1645,11 +1666,74 @@ mod tests {
         }
     }
 
+    // Count Rust allocations only on the rendering test thread. System D2D/DWrite allocations
+    // are outside this allocator. Other tests run concurrently and must not affect the result.
+    struct Counted;
+    thread_local! {
+        static ALLOCS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    #[global_allocator]
+    static ALLOCATOR: Counted = Counted;
+    unsafe impl std::alloc::GlobalAlloc for Counted {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|n| n.set(n.get().map(|v| v + 1)));
+            std::alloc::System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            std::alloc::System.dealloc(ptr, layout)
+        }
+    }
+
+    #[test]
+    fn warmed_direct2d_frames_reuse_rust_storage() {
+        let _com = ComApartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+        let mut d2d = D2dSurface::new().unwrap();
+        let dib = Dib::new(STAGE_WIDTH as i32, STAGE_HEIGHT as i32).unwrap();
+        let wa = WorkArea { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
+        let mut snap = HubSnapshot::default();
+        for (mode, page) in [
+            (IslandMode::Idle { connected: true }, HubPage::Main),
+            (IslandMode::Dormant { connected: true, always: true }, HubPage::Main),
+            (IslandMode::Listening { text: "测试 Edge".into(), connected: true, loudness: 0.8, elapsed_secs: 1.0 }, HubPage::Main),
+            (IslandMode::Thinking { text: "Thinking".into(), meta: ThinkingMeta { effort: "medium".into(), fast: true, step: 2 } }, HubPage::Main),
+            (IslandMode::Working { text: "已暂停".into(), acting: false, step: 2 }, HubPage::Main),
+            (IslandMode::Working { text: "Done".into(), acting: false, step: 0 }, HubPage::Main),
+            (IslandMode::Working { text: "执行中".into(), acting: true, step: 2 }, HubPage::Main),
+            (IslandMode::AlwaysListening { connected: true }, HubPage::Main),
+            (IslandMode::Approving { card: ApprovalCard {
+                id: "test".into(), kind: crate::island::approval::ApprovalKind::Delete,
+                why: "Confirm".into(), preview: "{}".into(), target: "test".into(), shown_at: 0.0,
+            }, armed: true, hold_progress: 0.5 }, HubPage::Main),
+            (IslandMode::Replying { status: "Done".into(), preview_lines: vec!["text".into()],
+                all_lines: vec!["text".into()], full_text: "text".into(), alpha: 1.0,
+                final_progress: Some(0.5), expanded: false, scroll_y: 0.0, copied: false, show_stop: false }, HubPage::Main),
+            (IslandMode::Hub, HubPage::Main),
+            (IslandMode::Hub, HubPage::More),
+            (IslandMode::Hub, HubPage::Models),
+        ] {
+            snap.nav.page = page;
+            let mut ctx = RenderContext {
+                dirty: None, mode: &mode, hub_snap: &snap,
+                stage: StageGeometry::compute(None, mode_target_size(&mode), wa), scale: 1.0, phase: 0.0,
+                wave_bars: [0.8; crate::island::spring::WAVE_BARS], caption_stable: "测试 ", caption_live: "Edge",
+                hovered: UpgradedHit::None, pressed: UpgradedHit::None, master_alpha: 1.0,
+                hover_hint: false, text_fade_in: 1.0, reduced_motion: false,
+            };
+            for _ in 0..3 { d2d.paint(&dib, &ctx).unwrap(); }
+            ALLOCS.set(Some(0));
+            for i in 1..=4 {
+                ctx.phase = i as f64 / 120.0;
+                d2d.paint(&dib, &ctx).unwrap();
+            }
+            assert_eq!(ALLOCS.replace(None), Some(0), "{mode:?}, page {page:?}");
+        }
+    }
+
     #[test]
     fn real_dibs_are_premultiplied_and_shrink_clears_old_shadow() {
         let _com = ComApartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
         let mut d2d = D2dSurface::new().unwrap();
-        let mut gdi = GdiSurface;
+        let mut gdi = GdiSurface::default();
         let wa = WorkArea { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
         for backend in [&mut d2d as &mut dyn IslandSurface, &mut gdi] {
             for s in [1.25, 1.5, 2.0] {
@@ -1689,10 +1773,12 @@ mod tests {
                     let alpha = |x,y| px[((k(y,s)*dib.w + k(x,s))*4 + 3) as usize];
                     assert_eq!(alpha(0.0, 0.0), 0);
                     assert!(alpha(270.0, 16.0) > 170);
-                    assert!(alpha(270.0, 12.0 + size.1 + 20.0) > 0);
+                    let (dy, spread, _) = crate::island::tokens::SHADOW_LAYERS[0];
+                    let shadow = dy + spread - 2.0;
+                    assert!(alpha(270.0, stage.capsule_local.y + size.1 + shadow) > 0);
                     assert!(px.chunks_exact(4).all(|p| p[..3].iter().all(|&v| v <= p[3])));
                     if let Some(old) = prev.filter(|r| r.h > size.1) {
-                        assert_eq!(alpha(270.0, old.y + old.h + 20.0), 0);
+                        assert_eq!(alpha(270.0, old.y + old.h + shadow), 0);
                     }
                     prev = Some(stage.capsule_local);
                 }
@@ -2311,7 +2397,11 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         }
                         if matches!(
                             hub_hit,
-                            HubHit::QuickInput | HubHit::Hotkey(_) | HubHit::Quit | HubHit::ToggleIsland
+                            HubHit::QuickInput
+                                | HubHit::Hotkey(_)
+                                | HubHit::ConfigureCustomStt
+                                | HubHit::Quit
+                                | HubHit::ToggleIsland
                         ) {
                             st.hub_open = false;
                         }

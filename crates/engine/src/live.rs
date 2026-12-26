@@ -52,6 +52,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::clock::{Bell, Clock, Queue, Real, Thread};
+use crate::fast_cmd::{self, FastCmdExecutor, FastCmdOutcome, NativeFastCmdExecutor};
 use crate::machine::{Core, CoreConfig, Streamed, OVER};
 use crate::terminal::{Quiet, View};
 
@@ -86,7 +87,7 @@ pub const RATE: f64 = 16000.0;       // the microphone's samples a second (16-bi
 /// What the user is told when the microphone gave no sound at all: none plugged in, none it may use, a recorder that
 /// ended at once.
 pub const UNOPENED: &str = "The microphone did not open: see whether one is connected and allowed for this terminal, \
-                            then run kalino again.";
+                            then run skyvox again.";
 /// A live microphone's stream ended while the run goes on: it failed (Python's ConnectionError), so said.
 pub fn stream_ended() -> String {
     format!("{}: the microphone's stream ended", Exception::ConnectionError)
@@ -194,6 +195,20 @@ pub trait Machine {
     /// Whether the planner's replies come in pieces, each told when it begins writing (Planner::in_pieces): the runtime
     /// says it from the start, and again with each plan and each model the user picks.
     fn set_pieces(&mut self, _pieces: bool) {}
+    /// Records a deterministic short command that succeeded locally without invoking the planner.
+    fn complete_fast_cmd(
+        &mut self,
+        _t: Num,
+        _text: &str,
+        _typed: bool,
+        _kind: &str,
+        _args: Json,
+        _label: &str,
+        _reason: &str,
+        _reply: &str,
+    ) -> Vec<Effect> {
+        Vec::new()
+    }
 }
 
 impl Machine for Core {
@@ -250,6 +265,20 @@ impl Machine for Core {
 
     fn set_pieces(&mut self, pieces: bool) {
         Core::set_pieces(self, pieces);
+    }
+
+    fn complete_fast_cmd(
+        &mut self,
+        t: Num,
+        text: &str,
+        typed: bool,
+        kind: &str,
+        args: Json,
+        label: &str,
+        reason: &str,
+        reply: &str,
+    ) -> Vec<Effect> {
+        Core::complete_fast_cmd(self, t, text, typed, kind, args, label, reason, reply)
     }
 }
 
@@ -1095,7 +1124,7 @@ impl Shared {
                 me.log(Who::RUNTIME, &format!("this utterance was not recognized: {}", timing.error), false, &[]);
                 if !me.unheard.load(Ordering::SeqCst) {
                     me.tell(&tr("I could not make out what you said; say it again. If that does not help, press Ctrl-C \
-                                 and run kalino again.", &[]));
+                                 and run skyvox again.", &[]));
                 }
             }
             me.unheard.store(!timing.error.is_empty(), Ordering::SeqCst);
@@ -1171,7 +1200,7 @@ impl Shared {
             Err(ex) if !self.over.load(Ordering::SeqCst) => {
                 self.log(Who::RUNTIME, &format!("microphone failed: {ex}"), false, &[]);
                 self.tell(&if self.sounded.load(Ordering::SeqCst) {
-                    tr("The microphone stopped. To speak again, press Ctrl-C and run kalino again.", &[])
+                    tr("The microphone stopped. To speak again, press Ctrl-C and run skyvox again.", &[])
                 } else {
                     tr(UNOPENED, &[])
                 });
@@ -1400,7 +1429,7 @@ impl Shared {
             Err(f) => (false, format!("{}: {f}", f.kind())),
         };
         let said = if !error.is_empty() { error.clone() } else if talk { "talk with somebody else".into() } else {
-            "said to Kalino".into()
+            "said to SkyVox".into()
         };
         self.log(Who::JUDGE, &format!("{} in {:.2}s: {said}", c.request, self.now() - t), error.is_empty(), &[]);
         self.put(TalkChecked { t: self.now().into(), request: c.request, talk });
@@ -2533,6 +2562,9 @@ pub struct Setup {
     /// Within a batch, a step goes without the screen coming to rest before a key, a text typed or a named click whose
     /// name is found (run_action); off, the screen comes to rest as before.
     pub blind: bool,
+    /// Deterministic short-command executor run only on confirmed final speech or typed input.
+    /// Defaults to [`NativeFastCmdExecutor`]; tests can inject a mock or `None`.
+    pub fast_cmd: Option<Arc<dyn FastCmdExecutor>>,
 }
 
 /// A run with no look, nothing typed, no watcher, no reading ahead, shown nowhere, on the machine's clock.
@@ -2540,7 +2572,8 @@ impl Default for Setup {
     fn default() -> Setup {
         Setup { look: false, enter: false, view: Arc::new(Quiet), watcher: None, prefill: false, clock: Arc::new(Real),
                 local:false,cua:false,mcp:false,mcp_client:None, preferences:kalino_planner::hosted::InferencePreferences{reasoning:"low".into(),fast:false},
-                mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false }
+                mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false,
+                fast_cmd: Some(Arc::new(NativeFastCmdExecutor)) }
     }
 }
 
@@ -2575,6 +2608,7 @@ pub struct Live {
     prefill: bool,
     hold_by_ear: Option<f64>,
     resting: bool,      // the run waits for the user and the desktop's pictures were stopped for it (rest_pictures)
+    fast_cmd: Option<Arc<dyn FastCmdExecutor>>,
 }
 
 impl Live {
@@ -2654,7 +2688,8 @@ impl Live {
         let wall = clock.wall();
         Ok(Live { preferences:setup.preferences, s, core, timers: BinaryHeap::new(), n: 0, pending: Arc::default(), talking: 0,
                   doing: (String::new(), 0.0), planners: vec![planner], says: Vec::new(), wall,
-                  prefill: setup.prefill, hold_by_ear: setup.hold_by_ear, resting: false })
+                  prefill: setup.prefill, hold_by_ear: setup.hold_by_ear, resting: false,
+                  fast_cmd: setup.fast_cmd })
     }
 
     pub fn now(&self) -> f64 {
@@ -2907,10 +2942,116 @@ impl Live {
         self.s.work(request.clone(), None, move |s| s.warm(request, version, transcript, history, first, unfinished));
     }
 
+    /// Checks whether the core is in a safe idle/confirmed-utterance state where a deterministic
+    /// short command may run without interfering with active tasks, approvals, or choices.
+    fn can_try_fast_cmd(&self, text: &str, from_speech_final: bool) -> bool {
+        let c = self.s.core_state();
+        if c.asked || c.halted || matches!(c.status.as_str(), "cancelled" | "choosing" | "stuck") {
+            return false;
+        }
+        if !c.talk.is_empty() && lx::bare(text) == c.talk {
+            return false;
+        }
+        let pending_empty = lock(&self.pending).is_empty();
+        if matches!(c.status.as_str(), "idle" | "listening" | "done" | "replied" | "stopped")
+            && pending_empty
+            && c.acting.is_none()
+            && c.planning.is_none()
+        {
+            return true;
+        }
+        // An idle utterance like "暂停" may have triggered speech_paused on its partial before final arrived.
+        if from_speech_final
+            && c.status == "paused"
+            && c.segments.is_empty()
+            && c.acting.is_none()
+            && c.planning.is_none()
+            && pending_empty
+        {
+            return true;
+        }
+        // Speculative partial planning for a brand-new utterance with no prior segments or running action.
+        if from_speech_final && c.speaking && c.segments.is_empty() && c.acting.is_none() {
+            return true;
+        }
+        false
+    }
+
+    /// Attempts to handle a complete typed or final-speech utterance via the deterministic short-command
+    /// branch. Returns `true` when executed and verified (skipping the planner completely), or `false`
+    /// to fall through seamlessly to the normal core + planner pipeline.
+    fn try_fast_cmd(&mut self, ev: &Event) -> bool {
+        let Some(executor) = self.fast_cmd.as_ref() else {
+            return false;
+        };
+        let (t, text, typed) = match ev {
+            Event::Typed(e) => (e.t, e.text.as_str(), true),
+            Event::Speech(e) if e.r#final => (e.t, e.text.as_str(), false),
+            _ => return false,
+        };
+        if text.trim().is_empty() || kalino_voice::words::filler(text) {
+            return false;
+        }
+        if !self.can_try_fast_cmd(text, !typed) {
+            return false;
+        }
+        let Some(cmd) = fast_cmd::parse(text) else {
+            return false;
+        };
+        match executor.execute(cmd, self.s.desktop.as_ref()) {
+            FastCmdOutcome::Done { kind, args, label, detail, reply, elapsed_ms } => {
+                lock(&self.s.steps).push(Pass {
+                    observe: 0.0,
+                    plan: 0.0,
+                    act: elapsed_ms as f64 / 1000.0,
+                    kind: kind.clone(),
+                    label: label.clone(),
+                    status: "done".into(),
+                });
+                self.s.log(
+                    Who::EXECUTOR,
+                    &format!("fast_cmd {kind} done in {elapsed_ms}ms ({detail})"),
+                    false,
+                    &[
+                        ("fast_cmd", json!(true)),
+                        ("kind", json!(kind)),
+                        ("elapsed_ms", json!(elapsed_ms)),
+                    ],
+                );
+                self.s.chat("assistant", &label, "", &detail, "");
+                self.s.view.step(&label, true);
+                let effects = self.core.complete_fast_cmd(
+                    t, text, typed, &kind, args, &label, &detail, &reply,
+                );
+                *lock(&self.s.core) = self.core.state();
+                for e in effects {
+                    self.effect(e);
+                }
+                true
+            }
+            FastCmdOutcome::Fallback { reason } => {
+                self.s.log(
+                    Who::CORE,
+                    &format!("fast_cmd {} fallback ({reason}); delegating to planner", cmd.kind_name()),
+                    true,
+                    &[
+                        ("fast_cmd", json!(false)),
+                        ("kind", json!(cmd.kind_name())),
+                        ("reason", json!(reason)),
+                    ],
+                );
+                false
+            }
+        }
+    }
+
     pub fn deliver(&mut self, ev: Event) {
         if let (Some(hold), Event::Speech(_)) = (self.hold_by_ear, &ev) {
             let always = self.s.always.load(Ordering::SeqCst);
             self.core.set_hold(if always { hold } else { 0.0 });
+        }
+        if self.try_fast_cmd(&ev) {
+            return;
         }
         let effects = self.core.handle(ev);
         *lock(&self.s.core) = self.core.state();

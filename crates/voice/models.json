@@ -3,6 +3,7 @@
  "presets": {
   "qwen3-0.6b": {"model": "recognizer"},
   "qwen3-1.7b": {"model": "recognizer_large"},
+  "qwen3-torch": {"url":"http://127.0.0.1:18900/v1","model":"Qwen/Qwen3-ASR-0.6B","key_env":""},
   "groq": {"url":"https://api.groq.com/openai/v1","model":"whisper-large-v3-turbo","key_env":"GROQ_API_KEY"},
   "openai": {"url":"https://api.openai.com/v1","model":"gpt-transcribe","key_env":"OPENAI_API_KEY"},
   "siliconflow": {"url":"https://api.siliconflow.cn/v1","model":"FunAudioLLM/SenseVoiceSmall","key_env":"SILICONFLOW_API_KEY"}

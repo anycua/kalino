@@ -157,10 +157,10 @@ fn spring_physics_preserves_velocity_and_respects_less_motion() {
     assert_eq!(reduced.value(), (400.0, 150.0));
     assert_eq!(reduced.velocity(), (0.0, 0.0));
 
-    // Continuous corner radius clamps at 26dp for cards and stays h/2 for pills
+    // Continuous corner radius clamps at 30dp for cards and stays h/2 for pills
     assert_eq!(capsule_radius(8.0), 4.0);
     assert_eq!(capsule_radius(44.0), 22.0);
-    assert_eq!(capsule_radius(180.0), 26.0);
+    assert_eq!(capsule_radius(180.0), 30.0);
 }
 
 #[test]

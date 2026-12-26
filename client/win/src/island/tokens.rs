@@ -1,5 +1,4 @@
-//! Visual design tokens for the Kalino Dynamic Island: obsidian glass surface, semantic accents,
-//! 7-layer soft elevation shadow, typography families, and geometry bounds.
+//! Shared SkyVox surfaces, ink and signal colors, type families and geometry bounds.
 
 use crate::canvas::Rgb;
 
@@ -27,55 +26,80 @@ impl RgbaF {
     }
 }
 
-// ------------------------------------------------------------------ Color palette
-
-/// Primary obsidian glass surface `#0E0F12` at 94% opacity.
-pub const BG_OBSIDIAN: Rgb = (0x0E, 0x0F, 0x12);
-pub const BG_ALPHA_ONLINE: f64 = 0.94;
-pub const BG_ALPHA_OFFLINE: f64 = 0.88;
+pub const BG_OBSIDIAN: Rgb = (6, 6, 8);
+pub const BG_OBSIDIAN_CARD: Rgb = (18, 18, 22);
+/// Slightly lifted surface for hovered controls.
+pub const BG_OBSIDIAN_RAISED: Rgb = (32, 32, 37);
+pub const BG_ALPHA_ONLINE: f64 = 0.98;
+pub const BG_ALPHA_OFFLINE: f64 = 0.97;
 /// Translucent opacity when holding `Ctrl` for click-through inspection.
 pub const CTRL_PASS_ALPHA: f64 = 0.28;
 
-/// Subtle surface layering without colored strokes.
+/// Neutral helpers and subtle surface layering.
 pub const WHITE: Rgb = (255, 255, 255);
 pub const BLACK: Rgb = (0, 0, 0);
-pub const CARD_BG_ALPHA: f64 = 0.085;
-pub const CARD_HOVER_ALPHA: f64 = 0.115;
-pub const CARD_SELECTED_ALPHA: f64 = 0.15;
-pub const TOP_GLOW_ALPHA: f64 = 0.075;
-pub const BOTTOM_SHADE_ALPHA: f64 = 0.18;
-pub const HAIRLINE_ALPHA: f64 = 0.08;
+pub const CARD_BG_ALPHA: f64 = 0.88;
+pub const CARD_HOVER_ALPHA: f64 = 0.08;
+pub const CARD_SELECTED_ALPHA: f64 = 0.14;
+pub const TOP_GLOW_ALPHA: f64 = 0.055;
+pub const BOTTOM_SHADE_ALPHA: f64 = 0.26;
+pub const HAIRLINE_ALPHA: f64 = 0.16;
 
-/// Semantic accents (one focus, one accent per state).
-pub const ACCENT_LISTEN: Rgb = (0x3D, 0xDC, 0x97); // #3DDC97
-pub const ACCENT_THINK: Rgb = (0x5A, 0xA2, 0xFF);  // #5AA2FF
-pub const ACCENT_SHIMMER: Rgb = (0x7E, 0x74, 0xFF); // Subtle indigo-violet internal sweep for Thinking
-pub const ACCENT_APPROVE: Rgb = (0xFF, 0xB5, 0x47); // #FFB547
-pub const ACCENT_DANGER: Rgb = (0xFF, 0x5A, 0x52);  // #FF5A52
+pub const ACCENT_NEBULA: Rgb = (126, 149, 166);
+pub const ACCENT_NEBULA_SOFT: Rgb = (205, 220, 229);
+pub const ACCENT_NEBULA_DEEP: Rgb = (74, 74, 84);
 
-/// Typography ink scale.
-pub const TEXT_PRIMARY: Rgb = (244, 246, 250);
-pub const TEXT_SECONDARY: Rgb = (176, 184, 198);
-pub const TEXT_MUTED: Rgb = (128, 136, 152);
-pub const DOT_OFFLINE: Rgb = (112, 118, 130);
+/// Fiery ember orange energy family (listening particle jet, active pulse, approval warning, Fast badge).
+pub const ACCENT_EMBER: Rgb = (0xFF, 0x6B, 0x2B);       // #FF6B2B
+pub const ACCENT_EMBER_GLOW: Rgb = (0xFF, 0x9E, 0x44);  // #FF9E44
+
+pub const ACCENT_LISTEN: Rgb = (0x52, 0xE2, 0xB0);
+pub const ACCENT_THINK: Rgb = (0x7A, 0xCC, 0xFF);
+pub const ACCENT_SHIMMER: Rgb = (0x79, 0xE7, 0xF5);
+pub const ACCENT_APPROVE: Rgb = ACCENT_EMBER_GLOW;  // #FF9E44 Fiery amber approval / Fast badge
+pub const ACCENT_DANGER: Rgb = (0xFF, 0x5A, 0x52);  // #FF5A52 Coral red emergency stop
+
+/// Ice-silver high-contrast typography ink scale.
+pub const TEXT_PRIMARY: Rgb = WHITE;
+pub const TEXT_SECONDARY: Rgb = (214, 214, 223);
+pub const TEXT_MUTED: Rgb = (167, 171, 181);
+pub const DOT_OFFLINE: Rgb = TEXT_MUTED;
+
+/// Lower luminance for persistent reading surfaces. Transient signals use the vivid ink above.
+pub mod reading {
+    use super::Rgb;
+    pub const BG_OBSIDIAN: Rgb = (13, 14, 18);
+    pub const BG_OBSIDIAN_CARD: Rgb = (21, 23, 31);
+    pub const BG_OBSIDIAN_RAISED: Rgb = (32, 35, 44);
+    pub const TEXT_PRIMARY: Rgb = (232, 235, 242);
+    pub const TEXT_SECONDARY: Rgb = (169, 177, 193);
+    pub const TEXT_MUTED: Rgb = (154, 161, 178);
+    pub const RULE: Rgb = (90, 97, 115);
+    pub const ACCENT_SHIMMER: Rgb = (136, 174, 212);
+    pub const ACCENT_LISTEN: Rgb = (107, 194, 155);
+    pub const ACCENT_EMBER_GLOW: Rgb = (226, 156, 107);
+    pub const ACCENT_DANGER: Rgb = (220, 120, 107);
+}
 
 // ------------------------------------------------------------------ 7-layer soft ambient shadow
 
 /// `(y_offset_dp, spread_dp, alpha)` from outermost soft ambient penumbra to tight contact shadow.
 pub const SHADOW_LAYERS: [(f64, f64, f64); 7] = [
-    (12.0, 14.0, 0.035),
-    (9.0, 10.5, 0.045),
-    (6.5, 7.5, 0.055),
-    (4.5, 5.2, 0.065),
-    (3.0, 3.4, 0.075),
-    (1.8, 2.0, 0.085),
-    (0.8, 0.9, 0.100),
+    (5.0, 9.0, 0.012),
+    (4.0, 7.0, 0.017),
+    (3.0, 5.5, 0.023),
+    (2.5, 4.0, 0.032),
+    (2.0, 3.0, 0.046),
+    (1.5, 2.0, 0.060),
+    (0.8, 1.0, 0.090),
 ];
 
 // ------------------------------------------------------------------ Typography
 
 pub const FONT_LATIN: &str = "Segoe UI Variable Text";
 pub const FONT_CJK: &str = "Microsoft YaHei UI";
+pub const FONT_MONO: &str = "Cascadia Mono";
+pub const FONT_MONO_FALLBACK: &str = "Consolas";
 pub const FONT_ICONS: &str = "Segoe Fluent Icons";
 pub const FONT_ICONS_FALLBACK: &str = "Segoe MDL2 Assets";
 
@@ -121,7 +145,7 @@ pub const REPLY_CARD_HEIGHT: (f64, f64) = (64.0, 280.0);
 pub const MAX_FPS: f64 = 120.0;
 pub const MIN_FRAME_INTERVAL: f64 = 1.0 / MAX_FPS;
 
-/// Continuous corner radius `min(height / 2, 26)` so pills morph smoothly into cards.
+/// Continuous corner radius `min(height / 2, 30)` so compact pills stay full-round while cards open into generous 30dp corners.
 pub fn capsule_radius(height: f64) -> f64 {
-    (height * 0.5).min(26.0).max(2.0)
+    (height * 0.5).min(30.0).max(2.0)
 }

@@ -3,6 +3,7 @@
 //! and interaction boundaries can be verified in headless unit tests.
 
 pub mod approval;
+pub mod ascii;
 pub mod hub;
 pub mod physics;
 pub mod spring;
@@ -393,7 +394,8 @@ pub fn wave_bars(loudness: f64, phase: f64) -> [f64; 4] {
 
 /// Smooth breathing/pulse intensity in `0.0..=1.0`.
 pub fn pulse(phase: f64) -> f64 {
-    (0.5 + 0.5 * (phase * 2.8).sin()).clamp(0.0, 1.0)
+    let t = 0.5 + 0.5 * (phase * 2.8).sin();
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Selects the animation timer cadence so idle capsules stop the timer completely.
@@ -704,7 +706,7 @@ pub fn mode_target_size(mode: &IslandMode) -> (f64, f64) {
         IslandMode::AlwaysListening { .. } => ALWAYS_SIZE,
         IslandMode::Listening { text, .. } => {
             let units = bubble::text_units(text) as f64;
-            let width = (180.0 + units * 7.2).clamp(280.0, 460.0);
+            let width = (214.0 + units * 8.3).clamp(354.0, 460.0);
             (width, 44.0)
         }
         IslandMode::Thinking { text, meta } => {
@@ -712,20 +714,20 @@ pub fn mode_target_size(mode: &IslandMode) -> (f64, f64) {
             let badge_w = if meta.fast { 76.0 } else { 0.0 }
                 + if !meta.effort.is_empty() { 54.0 } else { 0.0 }
                 + if meta.step > 0 { 42.0 } else { 0.0 };
-            let width = (152.0 + badge_w + units * 6.8).clamp(300.0, 460.0);
+            let width = (168.0 + badge_w + units * 7.8).clamp(316.0, 460.0);
             (width, 44.0)
         }
         IslandMode::Working { text, acting, .. } => {
             let units = bubble::text_units(text) as f64;
-            let chrome = if *acting { 172.0 } else { 132.0 };
-            let width = (chrome + units * 7.0).clamp(300.0, 460.0);
+            let chrome = if *acting { 212.0 } else { 158.0 };
+            let width = (chrome + units * 7.8).clamp(300.0, 460.0);
             (width, 44.0)
         }
         IslandMode::Approving { card, .. } => {
             let detail = card.detail_line();
             let extra = if detail.is_empty() { 0.0 } else { 22.0 };
             let why_lines = bubble::format_lines(&card.why, 42, 3).len().max(1) as f64;
-            let h = (120.0 + why_lines.max(2.0) * 18.0 + extra)
+            let h = (120.0 + why_lines.max(2.0) * 21.0 + extra)
                 .clamp(APPROVAL_MIN_HEIGHT, APPROVAL_MAX_HEIGHT);
             (APPROVAL_WIDTH, h)
         }
@@ -737,7 +739,7 @@ pub fn mode_target_size(mode: &IslandMode) -> (f64, f64) {
         } => {
             let shown = if *expanded { all_lines } else { preview_lines };
             let max_units = shown.iter().map(|l| bubble::text_units(l)).max().unwrap_or(0) as f64;
-            let width = (52.0 + max_units * 7.4).clamp(REPLY_CARD_WIDTH.0, REPLY_CARD_WIDTH.1);
+            let width = (52.0 + max_units * 8.0).clamp(REPLY_CARD_WIDTH.0, REPLY_CARD_WIDTH.1);
             let line_h = 20.0;
             let content_h = (shown.len().max(1) as f64) * line_h;
             let footer_h = if all_lines.len() > preview_lines.len() || *expanded {

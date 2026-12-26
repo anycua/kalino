@@ -8,6 +8,7 @@
 pub mod chars;
 pub mod terminal;
 pub mod machine;
+pub mod fast_cmd;
 pub mod recorded;
 pub mod clock;
 #[cfg(test)]

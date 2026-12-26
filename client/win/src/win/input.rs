@@ -270,7 +270,7 @@ impl Input {
         if !vks.is_empty() {
             let held = self.down.lock().unwrap();
             if let Some(spec) = self.hotkeys.matches_combo(&held, mods, vks) {
-                return unable(format!("shortcut {spec} is reserved by a Kalino global hotkey"));
+                return unable(format!("shortcut {spec} is reserved by a SkyVox global hotkey"));
             }
         }
         Ok(())
@@ -468,7 +468,7 @@ impl Input {
     }
 
     /// A combo such as "ctrl+shift+k": the modifiers down, the keys pressed and released, the modifiers up.
-    /// Avoids injecting combinations that match a registered Kalino global hotkey.
+    /// Avoids injecting combinations that match a registered SkyVox global hotkey.
     pub fn combo(&self, generation: u64, text: &str) -> Result<(), Error> {
         let _scope = ActionScope::new(&self.motion);
         self.ready(generation, None)?;

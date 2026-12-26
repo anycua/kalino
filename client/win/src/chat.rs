@@ -1,193 +1,189 @@
-//! The conversation panel's look: every line of the session (transcript::Conversation), the user's words in blue bubbles
-//! on the right by the user's avatar, the assistant's in white ones on the left by Kalino's mark with the model's words
-//! under them in small grey print, how things stand on a grey pill or, with a tone, on a card in the tone's colour; a
-//! top bar with a ⋯ and a × over them, and a grip in the bottom left corner. The same panel as the Mac's
-//! (client/mac/Sources/KalinoMac/ChatPanel.swift). The platform sets the lettering (Letters) and shows the pixels.
+//! SkyVox session log.
 
-use crate::canvas::{fill, line, tint, triangle, Rgb};
-use crate::mark::{self, Shape};
-use crate::pose::Pose;
+use crate::canvas::{fill, line, stroke, tint, Rgb};
+use crate::island::tokens::reading::{
+    ACCENT_DANGER, ACCENT_EMBER_GLOW, ACCENT_LISTEN, ACCENT_SHIMMER, BG_OBSIDIAN,
+    BG_OBSIDIAN_CARD, RULE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use crate::mark::Shape;
 use crate::transcript::Line;
 
-/// What sets words and draws the platform's icons.
 pub trait Letters {
-    /// Text wrapped to `width` pixels (at spaces, and inside a word or a run of Chinese where it must); None for none.
     fn wrapped(&self, text: &str, px: i32, width: i32, bold: bool) -> Option<Shape>;
-    /// An icon, a code point of Segoe MDL2 Assets.
-    fn icon(&self, code: char, px: i32) -> Option<Shape>;
+    fn mono(&self, text: &str, px: i32) -> Option<Shape>;
 }
 
-pub const HEADER: f64 = 34.0;       // logical units, as the Mac's points
-const EDGE: f64 = 10.0;             // between the panel's sides and the lines
-const GAP: f64 = 14.0;              // between lines
-const AVATAR: f64 = 32.0;
-const TAIL: f64 = 6.0;
-const PAPER: Rgb = (237, 237, 237);
-const INK: Rgb = (26, 26, 26);
-const FAINT: Rgb = (128, 128, 128);
-const BLUE: Rgb = (0, 122, 255);
-const WHITE: Rgb = (255, 255, 255);
-const RULE: Rgb = (214, 214, 214);
-const GRIP: Rgb = (158, 158, 158);
-const USER_FACE: Rgb = (112, 145, 189);
-const ITS_FACE: Rgb = (48, 48, 54);
-const PERSON: char = '\u{E77B}';     // Segoe MDL2 Assets: Contact
-const MORE: char = '\u{E712}';
-const CLOSE: char = '\u{E711}';
-const TICK: char = '\u{E73E}';
+pub const HEADER: f64 = 46.0;
+const EDGE: f64 = 15.0;
+const GAP: f64 = 15.0;
+const SHELL_RADIUS: f64 = 18.0;
+const GRIP: Rgb = TEXT_MUTED;
 
-/// What a line is drawn with, from its top left.
 enum Piece {
     Box { x: i32, y: i32, w: i32, h: i32, radius: i32, color: Rgb, alpha: f64 },
-    Tip([(f64, f64); 3], Rgb),
     Words { l: Shape, x: i32, y: i32, color: Rgb },
 }
 
-/// One line as drawn: its pieces and its height.
 struct Block {
     pieces: Vec<Piece>,
     height: i32,
 }
 
-fn tone(tone: &str) -> Option<(Rgb, char)> {
-    Some(match tone {
-        "tip" => ((0, 122, 255), '\u{E82F}'),       // a light bulb
-        "ok" => ((52, 199, 89), TICK),              // white on a green disc
-        "wait" => ((255, 149, 0), '\u{E823}'),      // a clock
-        "error" => ((255, 59, 48), '\u{E814}'),     // a warning sign
-        _ => return None,
-    })
+fn role(line: &Line) -> (&'static str, Rgb) {
+    match line.who.as_str() {
+        "user" => ("[ YOU ]", ACCENT_SHIMMER),
+        "assistant" => ("[ SKYVOX ]", ACCENT_LISTEN),
+        "tool" => ("[ TOOL ]", ACCENT_EMBER_GLOW),
+        "step" => ("[ STEP ]", ACCENT_EMBER_GLOW),
+        "guard" => ("[ ! GUARD ]", ACCENT_DANGER),
+        _ => match line.tone.as_str() {
+            "error" => ("[ ! ERROR ]", ACCENT_DANGER),
+            "ok" => ("[ OK ]", ACCENT_LISTEN),
+            "wait" => ("[ WAIT ]", ACCENT_EMBER_GLOW),
+            "tip" => ("[ TIP ]", ACCENT_SHIMMER),
+            _ => ("[ SYS ]", TEXT_SECONDARY),
+        },
+    }
 }
 
 pub struct Chat<'a> {
     letters: &'a dyn Letters,
-    scale: f64,                      // pixels a logical unit
-    face: Shape,                     // Kalino's, in its avatar
+    scale: f64,
 }
 
 impl<'a> Chat<'a> {
-    pub fn new(letters: &'a dyn Letters, scale: f64) -> Chat<'a> {
-        let face = (24.0 * scale).round() as i32;
-        Chat { letters, scale, face: mark::shape(face, face, &Pose::default()) }
+    pub fn new(letters: &'a dyn Letters, scale: f64) -> Self {
+        Self { letters, scale }
     }
 
     fn k(&self, v: f64) -> i32 {
         (v * self.scale).round() as i32
     }
 
-    /// An avatar: a rounded square in its colour with a white icon or Kalino's mark in it.
-    fn avatar(&self, x: i32, user: bool) -> Vec<Piece> {
-        let (a, color) = (self.k(AVATAR), if user { USER_FACE } else { ITS_FACE });
-        let mut out = vec![Piece::Box { x, y: 0, w: a, h: a, radius: self.k(5.0), color, alpha: 1.0 }];
-        let face = if user { self.letters.icon(PERSON, self.k(15.0)) } else { Some(self.face.clone()) };
-        if let Some(l) = face {
-            out.push(Piece::Words { x: x + (a - l.w) / 2, y: (a - l.h) / 2, color: WHITE, l });
+    fn block(&self, line: &Line, width: i32, number: usize) -> Option<Block> {
+        let (tag, ink) = role(line);
+        let main = matches!(line.who.as_str(), "user" | "assistant");
+        let card_pad_x = if main { self.k(10.0) } else { 0 };
+        let card_pad_y = if main { self.k(9.0) } else { 0 };
+        let inner_w = (width - card_pad_x * 2).max(self.k(80.0));
+        let indent = self.k(16.0);
+        let room = (inner_w - indent - self.k(4.0)).max(self.k(48.0));
+        let body = self.letters.wrapped(&line.text, self.k(if main { 15.0 } else { 14.0 }), room, false)?;
+        let mut pieces = Vec::with_capacity(14);
+        let head = self.k(22.0);
+        let at = card_pad_y + head + self.k(7.0);
+        let mut bottom = at + body.h;
+
+        // Pre-calculate detail layout so the rounded card backdrop wraps the entire message cleanly.
+        let detail_shape = self.letters.wrapped(&line.detail, self.k(13.0), (room - self.k(56.0)).max(self.k(32.0)), false);
+        let detail_y = bottom + self.k(6.0);
+        if let Some(ref l) = detail_shape {
+            bottom = detail_y + l.h;
         }
-        out
-    }
+        let thin = self.k(1.0).max(1);
+        let block_h = bottom + thin + card_pad_y;
 
-    /// The user's words in a blue bubble by the user's avatar on the right; the assistant's in a white one by its own
-    /// on the left, with the model's words under them in small grey print.
-    fn bubble(&self, user: bool, text: &str, detail: &str, width: i32) -> Option<Block> {
-        let (a, t, pad, vpad) = (self.k(AVATAR), self.k(TAIL), self.k(11.0), self.k(9.0));
-        let room = width - 2 * (a + self.k(8.0)) - pad * 2;     // both avatars and the padding beside the words
-        let words = self.letters.wrapped(text, self.k(14.0), room, false)?;
-        let small = self.letters.wrapped(detail, self.k(11.0), room, false);
-        let inner_w = words.w.max(small.as_ref().map_or(0, |d| d.w));
-        let inner_h = words.h + small.as_ref().map_or(0, |d| self.k(3.0) + d.h);
-        let (bw, bh) = (inner_w + pad * 2 + t, (inner_h + vpad * 2).max(a + self.k(4.0)));
-        let left = if user { width - a - self.k(4.0) - bw } else { a + self.k(4.0) };
-        let body = if user { left } else { left + t };          // the bubble's box, the tail outside it
-        let mut pieces = self.avatar(if user { width - a } else { 0 }, user);
-        let fill_with = if user { BLUE } else { WHITE };
-        pieces.push(Piece::Box { x: body, y: 0, w: bw - t, h: bh, radius: self.k(5.0), color: fill_with, alpha: 1.0 });
-        let (edge, point) = if user { (body + bw - t, left + bw) } else { (body, left) };
-        let (mid, half) = (a as f64 / 2.0, self.k(5.0) as f64);
-        pieces.push(Piece::Tip([(edge as f64, mid - half), (point as f64, mid), (edge as f64, mid + half)], fill_with));
-        let x = body + pad;
-        let y = (bh - inner_h) / 2;
-        let below = y + words.h + self.k(3.0);
-        pieces.push(Piece::Words { l: words, x, y, color: if user { WHITE } else { INK } });
-        if let Some(l) = small {
-            pieces.push(Piece::Words { l, x, y: below, color: if user { (220, 232, 255) } else { FAINT } });
+        if main {
+            pieces.push(Piece::Box {
+                x: 0,
+                y: 0,
+                w: width,
+                h: block_h,
+                radius: self.k(12.0),
+                color: BG_OBSIDIAN_CARD,
+                alpha: 0.78,
+            });
         }
-        Some(Block { pieces, height: bh })
-    }
 
-    /// How things stand: small grey words on a pale pill, in the middle.
-    fn note(&self, text: &str, width: i32) -> Option<Block> {
-        let (padx, pady) = (self.k(8.0), self.k(3.0));
-        let words = self.letters.wrapped(text, self.k(11.0), width - self.k(40.0) - padx * 2, false)?;
-        let (w, h) = (words.w + padx * 2, words.h + pady * 2);
-        let left = (width - w) / 2;
-        Some(Block { pieces: vec![Piece::Box { x: left, y: 0, w, h, radius: self.k(4.0), color: (217, 217, 217), alpha: 1.0 },
-                                  Piece::Words { l: words, x: left + padx, y: pady, color: (102, 102, 102) }],
-                     height: h })
-    }
-
-    /// A note with a tone (how to, done, under way, went wrong): across the conversation, on a tint of its colour, a
-    /// bar of it at the left, its icon in it, dark words beside it.
-    fn card(&self, text: &str, color: Rgb, icon: char, width: i32) -> Option<Block> {
-        let left = self.k(4.0 + 3.0 + 8.0);
-        let at = left + self.k(18.0 + 7.0);
-        let words = self.letters.wrapped(text, self.k(12.5), width - at - self.k(10.0), false)?;
-        let h = words.h + self.k(8.0) * 2;
-        let mut pieces = vec![Piece::Box { x: 0, y: 0, w: width, h, radius: self.k(9.0), color, alpha: 0.13 },
-                              Piece::Box { x: self.k(4.0), y: self.k(6.0), w: self.k(3.0), h: h - self.k(12.0),
-                                           radius: self.k(1.5), color, alpha: 1.0 }];
-        let top = self.k(8.0);
-        if icon == TICK {                                // the tick on a disc of the colour
-            let d = self.k(17.0);
-            pieces.push(Piece::Box { x: left, y: top, w: d, h: d, radius: d / 2, color, alpha: 1.0 });
-            if let Some(l) = self.letters.icon(icon, self.k(11.0)) {
-                pieces.push(Piece::Words { x: left + (d - l.w) / 2, y: top + (d - l.h) / 2, color: WHITE, l });
+        if let Some(l) = self.letters.mono(tag, self.k(12.5)) {
+            let pad = self.k(7.0);
+            let bw = l.w + pad * 2;
+            pieces.push(Piece::Box {
+                x: card_pad_x,
+                y: card_pad_y,
+                w: bw,
+                h: head,
+                radius: head / 2,
+                color: ink,
+                alpha: if main { 0.14 } else { 0.10 },
+            });
+            pieces.push(Piece::Words { x: card_pad_x + pad, y: card_pad_y + (head - l.h) / 2, l, color: ink });
+            if let Some(id) = self.letters.mono(&format!("#{number:03}"), self.k(12.0)) {
+                let end = card_pad_x + inner_w - id.w;
+                if end > card_pad_x + bw + pad {
+                    let pitch = self.k(7.0).max(2);
+                    for x in ((card_pad_x + bw + pitch * 2)..(end - pitch)).step_by(pitch as usize) {
+                        pieces.push(Piece::Box {
+                            x,
+                            y: card_pad_y + head / 2,
+                            w: self.k(1.5),
+                            h: self.k(1.5),
+                            radius: 0,
+                            color: RULE,
+                            alpha: 0.56,
+                        });
+                    }
+                    pieces.push(Piece::Words { x: end, y: card_pad_y + (head - id.h) / 2, l: id, color: TEXT_MUTED });
+                }
             }
-        } else if let Some(l) = self.letters.icon(icon, self.k(15.0)) {
-            pieces.push(Piece::Words { x: left + (self.k(18.0) - l.w) / 2, y: top + self.k(1.0), color, l });
         }
-        pieces.push(Piece::Words { l: words, x: at, y: top, color: INK });
-        Some(Block { pieces, height: h })
+        pieces.push(Piece::Words {
+            l: body,
+            x: card_pad_x + indent,
+            y: at,
+            color: if main { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        });
+        if let Some(l) = detail_shape {
+            if let Some(step) = self.letters.mono("[STEP]", self.k(12.0)) {
+                pieces.push(Piece::Words { l: step, x: card_pad_x + indent, y: detail_y + self.k(1.0), color: ACCENT_EMBER_GLOW });
+            }
+            pieces.push(Piece::Words { l, x: card_pad_x + indent + self.k(56.0), y: detail_y, color: TEXT_SECONDARY });
+        }
+        // Vertical guide follows the wrapped text height, including multi-line tool details.
+        let guide_x = card_pad_x + self.k(6.0);
+        let guide_top = card_pad_y + head + self.k(2.0);
+        if bottom > guide_top {
+            pieces.push(Piece::Box { x: guide_x, y: guide_top, w: thin, h: bottom - guide_top, radius: 0, color: RULE, alpha: 0.68 });
+        }
+        pieces.push(Piece::Box { x: guide_x, y: bottom, w: self.k(7.0), h: thin, radius: 0, color: ink, alpha: 0.64 });
+        Some(Block { pieces, height: block_h })
     }
 
-    fn block(&self, l: &Line, width: i32) -> Option<Block> {
-        match (l.who.as_str(), tone(&l.tone)) {
-            ("user", _) | ("assistant", _) => self.bubble(l.who == "user", &l.text, &l.detail, width),
-            (_, Some((color, icon))) => self.card(&l.text, color, icon, width),
-            _ => self.note(&l.text, width),
-        }
-    }
-
-    /// The top bar: the ⋯, the name and the ×, and a line under them.
     fn header(&self, px: &mut [u8], w: i32, h: i32) {
         let header = self.k(HEADER);
-        if let Some(t) = self.letters.wrapped("Kalino", self.k(13.0), w, true) {
-            tint(px, w, h, &t, (w - t.w) / 2, (header - t.h) / 2, INK);
+        fill(px, w, h, (0, 0, w, header), 0, BG_OBSIDIAN_CARD, 1.0);
+        let btn_w = self.k(28.0);
+        let btn_h = self.k(24.0);
+        let btn_y = (header - btn_h) / 2;
+        fill(px, w, h, (self.k(10.0), btn_y, btn_w, btn_h), self.k(10.0), BG_OBSIDIAN, 0.72);
+        fill(px, w, h, (w - self.k(10.0) - btn_w, btn_y, btn_w, btn_h), self.k(10.0), BG_OBSIDIAN, 0.72);
+        let title = "[ SKYVOX // LOG ]";
+        for (label, cx, color) in [
+            ("[≡]", self.k(10.0) + btn_w / 2, ACCENT_SHIMMER),
+            (title, w / 2, TEXT_SECONDARY),
+            ("[×]", w - self.k(10.0) - btn_w / 2, TEXT_SECONDARY),
+        ] {
+            if let Some(l) = self.letters.mono(label, self.k(13.5)) {
+                tint(px, w, h, &l, cx - l.w / 2, (header - l.h) / 2, color);
+            }
         }
-        if let Some(m) = self.letters.icon(MORE, self.k(14.0)) {
-            tint(px, w, h, &m, self.k(12.0), (header - m.h) / 2, GRIP);
-        }
-        let disc = self.k(16.0);
-        let (x, y) = (w - self.k(12.0) - disc, (header - disc) / 2);
-        fill(px, w, h, (x, y, disc, disc), disc / 2, (204, 204, 204), 1.0);
-        if let Some(c) = self.letters.icon(CLOSE, self.k(8.0)) {
-            tint(px, w, h, &c, x + (disc - c.w) / 2, y + (disc - c.h) / 2, (90, 90, 90));
-        }
-        fill(px, w, h, (0, header - self.k(1.0), w, self.k(1.0).max(1)), 0, RULE, 1.0);
+        fill(px, w, h, (self.k(14.0), header - 1, (w - self.k(28.0)).max(0), 1), 0, RULE, 0.50);
     }
 
     /// The conversation drawn `w` by `h` pixels, scrolled `back` pixels from its end; how far back that is once kept to
     /// the lines there are.
     pub fn draw(&self, px: &mut [u8], w: i32, h: i32, lines: &[Line], back: i32) -> i32 {
         px.fill(0);
-        fill(px, w, h, (0, 0, w, h), self.k(12.0), PAPER, 0.93);
-        let (header, edge, gap, foot) = (self.k(HEADER), self.k(EDGE), self.k(GAP), self.k(12.0));
+        let shell_r = self.k(SHELL_RADIUS);
+        fill(px, w, h, (0, 0, w, h), shell_r, BG_OBSIDIAN, 0.98);
+        let (header, edge, gap, foot) = (self.k(HEADER), self.k(EDGE), self.k(GAP), self.k(14.0));
         let mut blocks = Vec::new();
         let mut room = h * 3 + back;                    // enough lines to fill it, scrolled back
-        for l in lines.iter().rev() {
+        for (index, l) in lines.iter().enumerate().rev() {
             if room <= 0 {
                 break;
             }
-            if let Some(b) = self.block(l, w - edge * 2) {
+            if let Some(b) = self.block(l, w - edge * 2, index + 1) {
                 room -= b.height + gap;
                 blocks.push(b);
             }
@@ -204,11 +200,46 @@ impl<'a> Chat<'a> {
             bottom = top - gap;
         }
         self.header(px, w, h);
-        for reach in [4.0, 8.0, 12.0] {                 // the grip: short slanted lines across the corner, in its margin
-            let (at, low) = (self.scale * 3.5, h as f64 - self.scale * 3.5);
-            line(px, w, h, (at, low - reach * self.scale), (at + reach * self.scale, low), 1.2 * self.scale, GRIP);
+        for reach in [4.0, 8.0] {                       // subtle corner resize grip inset comfortably inside the 18dp corner
+            let (at, low) = (self.scale * 9.0, h as f64 - self.scale * 9.0);
+            line(px, w, h, (at, low - reach * self.scale), (at + reach * self.scale, low), 1.1 * self.scale, GRIP);
         }
+        clip_rounded_corners(px, w, h, shell_r);
+        stroke(px, w, h, (0, 0, w, h), shell_r, 1.0 * self.scale, RULE, 0.42);
         back
+    }
+}
+
+/// Applies smooth anti-aliased rounded-corner masking so scrolled body and header pixels never bleed past `radius`.
+fn clip_rounded_corners(px: &mut [u8], w: i32, h: i32, radius: i32) {
+    if w <= 0 || h <= 0 || radius <= 1 {
+        return;
+    }
+    let rad = (radius as f64).min(w as f64 * 0.5).min(h as f64 * 0.5);
+    let band = (rad.ceil() as i32 + 1).min(w).min(h);
+    let y_ranges = [0..band, (h - band).max(band)..h];
+    for yr in y_ranges {
+        for py in yr {
+            let dy = (rad - py as f64 - 0.5).max(py as f64 + 0.5 - (h as f64 - rad)).max(0.0);
+            if dy <= 0.0 {
+                continue;
+            }
+            for xr in [0..band, (w - band).max(band)..w] {
+                for px_i in xr {
+                    let dx = (rad - px_i as f64 - 0.5).max(px_i as f64 + 0.5 - (w as f64 - rad)).max(0.0);
+                    if dx <= 0.0 {
+                        continue;
+                    }
+                    let cov = (rad + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                    if cov < 1.0 {
+                        let o = ((py * w + px_i) * 4) as usize;
+                        for ch in &mut px[o..o + 4] {
+                            *ch = (*ch as f64 * cov).round() as u8;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -217,10 +248,6 @@ fn paint(canvas: &mut [u8], cw: i32, ch: i32, pieces: &[Piece], left: i32, top: 
         match m {
             Piece::Box { x, y, w, h, radius, color, alpha } =>
                 fill(canvas, cw, ch, (left + x, top + y, *w, *h), *radius, *color, *alpha),
-            Piece::Tip(p, color) => {
-                let at = p.map(|(x, y)| (x + left as f64, y + top as f64));
-                triangle(canvas, cw, ch, at, *color);
-            }
             Piece::Words { l, x, y, color } => tint(canvas, cw, ch, l, left + x, top + y, *color),
         }
     }

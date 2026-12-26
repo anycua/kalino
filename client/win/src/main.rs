@@ -1,7 +1,7 @@
-// kalino-agent: the Windows hands and eyes of the Kalino core, a small HTTP server on the loopback address.
+// skyvox-agent: the Windows hands and eyes of SkyVox, a small HTTP server on the loopback address.
 //
-//     kalino-agent [--port 28765] [--token-file PATH | --token T | --no-token] [--keys] [--fake]
-//     kalino-agent --pipe 28765
+//     skyvox-agent [--port 28765] [--token-file PATH | --token T | --no-token] [--keys] [--fake]
+//     skyvox-agent --pipe 28765
 //
 // Global shortcuts use a low-level keyboard hook for press/release events. --keys additionally enables
 // legacy trigger taps, keyboard takeover and bare Esc. --fake serves a
@@ -22,7 +22,7 @@ fn real_desktop() -> Arc<dyn desktop::Desktop> {
     win::init();
     win::follow_parent();
     if !win::first_instance() {
-        fail("kalino-agent is already running");
+        fail("SkyVox agent is already running");
     }
     win::desktop()
 }

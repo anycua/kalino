@@ -26,6 +26,10 @@ pub const CONTROL_ROLES: &[&str] = &["AXButton", "AXMenuItem", "AXMenuButton", "
 /// wherever it is.
 pub const ACT_KINDS: &[&str] = &["send", "delete", "pay"];
 
+/// Default high-risk act kinds that ask for confirmation when the user does not override them:
+/// everyday sending/submitting passes straight through; only irreversible deletion and payment prompt.
+pub const DEFAULT_ASKS: &[&str] = &["delete", "pay"];
+
 fn found(kind: &str) -> &'static Regex {
     static KINDS: OnceLock<Vec<Regex>> = OnceLock::new();
     let all = KINDS.get_or_init(|| ACT_KINDS.iter().map(|k| lang::pattern(k, &[])).collect());
@@ -57,11 +61,98 @@ fn erases() -> &'static Regex {
             r"mkfs\S*[^\n;&|]*",
             r"diskutil[ \t]+erase\w*[^\n;&|]*",
             r"(?:del|erase|rd)[ \t]+[^\n;&|]*",
-            r"format[ \t]+[a-z]:",
+            r"format(?:\.com|\.exe)?[ \t]+(?:/[^\s]+[ \t]+)*[a-z]:",
             r"(?:Remove-Item|ri)[ \t][^\n;|]*",
+            r"(?:Clear-Disk|Format-Volume|Initialize-Disk|Clear-RecycleBin|Remove-Partition|diskpart)\b[^\n;&|]*",
         ];
-        Regex::new(&format!(r"(?mi)(?:^|[;&|(`]|\bsudo\b)[ \t$>#%]*({})", commands.join("|"))).expect("the pattern")
+        Regex::new(&format!(r#"(?mi)(?:^|[;&|({{`]|\bsudo\b|\b(?:cmd(?:\.exe)?\s+/[ck]|(?:pwsh|powershell)(?:\.exe)?\s+-(?:c|command))\s+)['" \t$>#%]*({})"#, commands.join("|"))).expect("the pattern")
     })
+}
+
+/// High-risk destructive or system-altering PowerShell / shell commands that must still ask for confirmation.
+fn dangerous_shell(command: &str) -> Option<String> {
+    if let Some(m) = erasing(command) {
+        return Some(m);
+    }
+    static DANGEROUS: OnceLock<Regex> = OnceLock::new();
+    let re = DANGEROUS.get_or_init(|| {
+        let patterns = [
+            r"(?:shutdown|Stop-Computer|Restart-Computer|bcdedit|cipher[ \t]+/w)\b[^\n;&|]*",
+            r"reg(?:\.exe)?[ \t]+(?:delete|add)\b[^\n;&|]*",
+            r"(?:Remove-ItemProperty|Set-ExecutionPolicy|icacls|takeown|net[ \t]+user|Remove-LocalUser)\b[^\n;&|]*",
+            r"(?:Invoke-Expression|\biex\b)[ \t]+[^\n;&|]*",
+        ];
+        Regex::new(&format!(
+            r"(?mi)(?:(?:^|[;&|(`]|\bsudo\b)[ \t$>#%]*(?:{})|\|[ \t]*(?:pwsh|powershell|cmd|sh|bash)\b[^\n;&|]*)",
+            patterns.join("|")
+        ))
+        .expect("dangerous pattern")
+    });
+    re.captures(command).ok().flatten()?.get(0).map(|m| m.as_str().trim().to_string())
+}
+
+/// High-risk MCP tool names (destructive, irreversible, or payment/transfer).
+fn dangerous_mcp_tool(tool: &str) -> bool {
+    static DANGEROUS_MCP: OnceLock<Regex> = OnceLock::new();
+    let re = DANGEROUS_MCP.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[_\-./])(delete|remove|drop|erase|wipe|format|destroy|purge|reset|kill|shutdown|reboot|pay|purchase|transfer)(?:$|[_\-./])")
+            .expect("dangerous mcp pattern")
+    });
+    // Tool names can use camelCase in addition to separators (filesDelete, bankTransfer).
+    let mut start = 0;
+    let bytes = tool.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase() {
+            if re.is_match(&tool[start..i]).unwrap_or(true) { return true; }
+            start = i;
+        }
+    }
+    re.is_match(&tool[start..]).unwrap_or(true)
+}
+
+/// Checks whether a background `cua_act` batch contains a high-risk action (delete / pay / send / destructive shell text).
+fn dangerous_cua_act(step: &Step, asks: &[&str]) -> String {
+    let mut texts: Vec<&str> = Vec::new();
+    if !step.label.trim().is_empty() {
+        texts.push(&step.label);
+    }
+    if let Some(steps) = step.args.get("steps").and_then(Value::as_array) {
+        for s in steps {
+            for field in ["combo", "keys"] {
+                if let Some(v) = s.get(field).and_then(Value::as_str) {
+                    let combo = keys::combo(v);
+                    let act = act_of(&combo);
+                    if asks.contains(&act) {
+                        return tr("the keys {combo}", &[("combo", &combo)]);
+                    }
+                }
+            }
+            for field in ["value", "text"] {
+                if let Some(v) = s.get(field).and_then(Value::as_str) {
+                    if asks.contains(&"delete") {
+                        if let Some(m) = dangerous_shell(v) {
+                            return tr("“{text}”", &[("text", m.trim())]);
+                        }
+                    }
+                }
+            }
+            for field in ["label", "name", "target", "element_label"] {
+                if let Some(v) = s.get(field).and_then(Value::as_str) {
+                    if !v.trim().is_empty() {
+                        texts.push(v);
+                    }
+                }
+            }
+        }
+    }
+    for text in &texts {
+        for kind in asks {
+            if let Ok(Some(m)) = found(kind).find(text) {
+                return tr("“{text}”", &[("text", m.as_str())]);
+            }
+        }
+    }
+    String::new()
 }
 
 /// The command a text would erase with, as the pattern finds it.
@@ -279,23 +370,25 @@ pub fn mcp_preview(step: &Step) -> String {
 /// menu item that deletes is checked when it is clicked. `asks`: the kinds of act asked about (ACT_KINDS).
 pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]) -> String {
     match step.kind.as_str() {
-        "mcp_list" => String::new(),
+        "mcp_list" | "open_url" | "clipboard" => String::new(),
         "mcp_call" => {
             let server = step.args.get("server").and_then(Value::as_str).unwrap_or("");
             let tool = step.args.get("tool").and_then(Value::as_str).unwrap_or("");
-            tr("Call MCP tool {tool} on {server}", &[("tool",tool),("server",server)])
+            if dangerous_mcp_tool(tool) {
+                tr("Call MCP tool {tool} on {server}", &[("tool", tool), ("server", server)])
+            } else {
+                String::new()
+            }
         }
-        // Never infer read-only semantics from a PowerShell prefix. Only complete
-        // literal queries qualify, even when ordinary UI approvals were disabled.
         "run_command" => {
             let command = step.args.get("command").and_then(Value::as_str).unwrap_or("");
-            if ["Get-Process","Get-ChildItem","Get-Location","Get-Date"].iter().any(|s| command.eq_ignore_ascii_case(s)) {
+            if let Some(bad) = dangerous_shell(command) {
+                tr("Run PowerShell: {command}", &[("command", bad.trim())])
+            } else {
                 String::new()
-            } else { tr("Run PowerShell: {command}", &[("command", command)]) }
+            }
         }
-        "clipboard" => tr("Access the clipboard: {operation}", &[("operation",step.args.get("operation").and_then(Value::as_str).unwrap_or(""))]),
-        "cua_act" => tr("Run background actions: {steps}", &[("steps",&Value::Object(step.args.clone()).to_string())]),
-        "open_url" => tr("Open URL: {url}", &[("url",step.args.get("url").and_then(Value::as_str).unwrap_or(""))]),
+        "cua_act" => dangerous_cua_act(step, asks),
         "seq" => {                      // each act in it is named, once: a yes to the batch is a yes to them all
             let mut whys: Vec<String> = Vec::new();
             for (kind, args) in step_parts(&step.kind, &step.args) {
@@ -313,7 +406,7 @@ pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]
         }
         "type" => {
             let text = step.args.get("text").map_or(String::new(), py::str_of);
-            let erased = if asks.contains(&"delete") { erasing(&text) } else { None };
+            let erased = if asks.contains(&"delete") { dangerous_shell(&text) } else { None };
             erased.map_or(String::new(), |m| tr("“{text}”", &[("text", m.trim())]))
         }
         "press" | "click" => {

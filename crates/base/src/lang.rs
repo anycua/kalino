@@ -76,10 +76,18 @@ static CURRENT: RwLock<Option<&'static str>> = RwLock::new(None);
 /// std::env::set_var), so the pick is kept here, read where the variable is.
 static PICKED: RwLock<Option<String>> = RwLock::new(None);
 
-/// KALINO_LANG as this process has it: what use_language picked, else the environment's.
-fn kalino_lang() -> String {
+/// SKYVOX_LANG (falling back to legacy KALINO_LANG) as this process has it: what use_language picked, else the environment's.
+fn env_lang() -> String {
+    std::env::var("SKYVOX_LANG")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("KALINO_LANG").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_default()
+}
+
+fn skyvox_lang() -> String {
     let picked = PICKED.read().unwrap_or_else(|e| e.into_inner()).clone();
-    picked.unwrap_or_else(|| std::env::var("KALINO_LANG").unwrap_or_default())
+    picked.unwrap_or_else(env_lang)
 }
 
 /// The user's language, picked once.
@@ -88,12 +96,12 @@ pub fn current() -> &'static str {
         return code;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = agent::pick(&[&named(&args), &kalino_lang(), &kept()]);
+    let code = agent::pick(&[&named(&args), &skyvox_lang(), &kept()]);
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(code);
     code
 }
 
-/// Show lines in this language from now on (a run whose cases were recorded in it): as KALINO_LANG would, before
+/// Show lines in this language from now on (a run whose cases were recorded in it): as SKYVOX_LANG would, before
 /// what the settings file keeps, after what the command line names.
 pub fn use_language(code: &str) {
     *PICKED.write().unwrap_or_else(|e| e.into_inner()) = Some(code.to_string());
@@ -101,10 +109,10 @@ pub fn use_language(code: &str) {
 }
 
 /// Show lines in this language from now on, in this process and the ones after it (the settings file, which holds
-/// no more than this today, is made anew when it cannot be read). What KALINO_LANG says, when that is another one:
+/// no more than this today, is made anew when it cannot be read). What SKYVOX_LANG says, when that is another one:
 /// it goes before what is kept, in the processes after this.
 pub fn remember(code: &str) -> std::io::Result<String> {
-    let over = std::env::var("KALINO_LANG").unwrap_or_default();     // the environment's: the next processes have it
+    let over = env_lang();     // the environment's: the next processes have it
     let mut had = match places::read_private(&settings()) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
@@ -118,7 +126,14 @@ pub fn remember(code: &str) -> std::io::Result<String> {
 /// What an agent is started with to speak as the core does: the user's language, and where the languages file is
 /// (written out from TEXT by whoever starts an agent that reads it from a file).
 pub fn agent_env(texts: &Path) -> Vec<(&'static str, String)> {
-    vec![("KALINO_LANG", current().to_string()), ("KALINO_TEXTS", texts.display().to_string())]
+    let lang = current().to_string();
+    let texts = texts.display().to_string();
+    vec![
+        ("SKYVOX_LANG", lang.clone()),
+        ("KALINO_LANG", lang),
+        ("SKYVOX_TEXTS", texts.clone()),
+        ("KALINO_TEXTS", texts),
+    ]
 }
 
 /// A line in the user's language, its {names} filled in as Python's str.format fills them (in one pass, and only when

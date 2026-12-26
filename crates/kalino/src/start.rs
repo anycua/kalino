@@ -51,9 +51,9 @@ fn hold_start() -> std::io::Result<fs::File> {
 /// be held, which no other start would help.
 fn not_held(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::WouldBlock {
-        return tr("Kalino is already running (in another terminal?): one at a time", &[]);
+        return tr("SkyVox is already running (in another terminal?): one at a time", &[]);
     }
-    tr("Kalino cannot use {file} ({error}): let it write there, or set XDG_DATA_HOME to a folder it can write.",
+    tr("SkyVox cannot use {file} ({error}): let it write there, or set XDG_DATA_HOME to a folder it can write.",
        &[("file", &start_lock().display().to_string()), ("error", &e.to_string())])
 }
 
@@ -184,7 +184,7 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
 /// What the agent is started with besides this process's environment: in a typed session, that it is one, so it asks
 /// the user for no microphone (own::TYPED_ONLY).
 fn agent_vars(asked: &Asked) -> Vec<(&'static str, &'static str)> {
-    if asked.no_mic { vec![own::TYPED_ONLY] } else { Vec::new() }
+    if asked.no_mic { vec![own::TYPED_ONLY, own::LEGACY_TYPED_ONLY] } else { Vec::new() }
 }
 
 /// The start once its agent is made: the agent comes up behind, and the ears load behind unless typing only (from the
@@ -338,7 +338,7 @@ pub fn untyped(text: &str) -> bool {
     if cfg!(windows) || !text.is_empty() || screen::input_tty() {
         return false;
     }
-    say(&tr("Typing only: put what to do after it: kalino --no-mic \"open the calculator\"", &[]));
+    say(&tr("Typing only: put what to do after it: skyvox --no-mic \"open the calculator\"", &[]));
     true
 }
 
@@ -385,14 +385,14 @@ fn usual(quiet: bool) -> Chosen {
     }
     if let Some((kind, cfg)) = &chosen {
         if !quiet {
-            done(&tr("Model: {name}, as last time (kalino login changes it)", &[("name", &name(kind, cfg, &store)?)]), None);
+            done(&tr("Model: {name}, as last time (skyvox login changes it)", &[("name", &name(kind, cfg, &store)?)]), None);
         }
         return Ok(chosen);
     }
     let (terminal, menu) = (screen::input_tty(), own::here().menu);
     let chosen = if terminal { choose::setup()? } else { choose::local_server(None, "") };
     if let Some((kind, cfg)) = &chosen {
-        done(&tr("Model: {name}, remembered (kalino login changes it)", &[("name", &name(kind, cfg, &store)?)]), None);
+        done(&tr("Model: {name}, remembered (skyvox login changes it)", &[("name", &name(kind, cfg, &store)?)]), None);
     } else if !menu.is_empty() {
         return Ok(Some((String::new(), Cfg::new())));
     } else if terminal {
@@ -410,7 +410,7 @@ fn permitted(agent: &own::Agent, voice: bool) -> Result<(), String> {
     if lacks(&agent.health(), voice).is_empty() {
         return Ok(());
     }
-    say(&format!("\n{}\n{}\n", tr("Kalino needs these permissions for the terminal you are using.", &[]),
+    say(&format!("\n{}\n{}\n", tr("SkyVox needs these permissions for the terminal you are using.", &[]),
                  tr("Turn each of them on in {where}:", &[("where", &tr(own::here().allow, &[]))])));
     loop {
         let missing = lacks(&agent.health(), voice);
@@ -440,12 +440,12 @@ fn permitted(agent: &own::Agent, voice: bool) -> Result<(), String> {
             }
             names.iter().map(|(k, n)| (n.clone(), there.contains(k))).collect()
         }, &|| if since.get().elapsed().as_secs_f64() > STILL_MISSING {
-            tr("On, and still no ✓? Quit the terminal app, open it again and run kalino.", &[])
+            tr("On, and still no ✓? Quit the terminal app, open it again and run skyvox.", &[])
         } else {
             tr("If asked to quit the terminal, choose Later. This goes on by itself.", &[])
         }, 1.0);
         if quit {
-            return Err(tr("Kalino was quit from its menu; stopped.", &[]));
+            return Err(tr("SkyVox was quit from its menu; stopped.", &[]));
         }
         agent.again()?;
     }
@@ -485,7 +485,7 @@ pub fn ready(kind: &str, cfg: &Cfg, voice: bool, hears: bool, text: &str) -> Res
             let prices = provider(kind, &store)?.and_then(|b| b.prices);
             let spent = Ledger::new(places::data().join("spend").join(format!("{kind}.json")), cap, prices).spent()
                 .unwrap_or(0.0);
-            note(&tr("Spending: ${spent} of at most ${cap} (kalino login {kind} --cap 10 changes it).",
+            note(&tr("Spending: ${spent} of at most ${cap} (skyvox login {kind} --cap 10 changes it).",
                      &[("cap", &general(cap)), ("spent", &format!("{spent:.2}")), ("kind", kind)]));
         } else if kind != "server" && kind != "chatgpt" {
             note(&tr("What it costs, it bills you itself; there is no cap here.", &[]));
@@ -525,12 +525,12 @@ pub fn general(x: f64) -> String {
 /// of its log; the code kalino then ends with.
 pub fn agent_gone(code: i32, log: &str) -> i32 {
     if code == 0 {
-        say(&tr("Kalino was quit from its menu; stopped.", &[]));
+        say(&tr("SkyVox was quit from its menu; stopped.", &[]));
         return 0;
     }
     let said: String = log.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
     let said = said.trim();
-    let mut line = tr("Kalino's agent stopped (exit {code}); stopped too.", &[("code", &code.to_string())]);
+    let mut line = tr("SkyVox's agent stopped (exit {code}); stopped too.", &[("code", &code.to_string())]);
     if !said.is_empty() {
         line = format!("{line}\n{}\n{said}", tr("Its log:", &[]));
     }

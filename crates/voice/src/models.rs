@@ -60,12 +60,12 @@ pub fn hub() -> PathBuf {
 
 /// The core's folder for what it keeps (data() in crates/base/src/places.rs).
 pub fn data() -> PathBuf {
-    var("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local").join("share")).join("kalino")
+    var("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local").join("share")).join("skyvox")
 }
 
 /// The voice's folder for what it can make again: ONNX Runtime's library unpacked from the wheel's (onnx::unpack).
 pub fn cache() -> PathBuf {
-    caches().join("kalino")
+    caches().join("skyvox")
 }
 
 impl Model {

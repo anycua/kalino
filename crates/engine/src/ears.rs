@@ -10,6 +10,7 @@
 //! A real microphone and real recordings are heard on the machine's clock (Real): when a turn opened is told on it,
 //! as a run that hears them runs on it.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -252,10 +253,64 @@ fn opened(url: &str, start: &Json) -> Result<(Socket, Value), String> {
         return Err(format!("{}: {why}", Exception::RuntimeError));
     }
     if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-        let _ = s.set_read_timeout(Some(POLL));
-        let _ = s.set_write_timeout(None);           // OPEN_WITHIN bounds the opening alone, not the audio's sends
+        // Switch to non-blocking mode after the opening handshake to avoid Windows SO_RCVTIMEO
+        // overlapped I/O races (ERROR_IO_PENDING / os error 997), and wait via select/poll instead.
+        let _ = s.set_read_timeout(None);
+        let _ = s.set_write_timeout(None);
+        if s.set_nonblocking(true).is_err() {
+            let _ = s.set_read_timeout(Some(POLL));
+        }
     }
     Ok((ws, ready))
+}
+
+fn wait_ws(ws: &Socket, writable: bool, timeout: Duration) {
+    match ws.get_ref() {
+        MaybeTlsStream::Plain(s) => gateway::wait_socket(s, writable, timeout),
+        _ => std::thread::sleep(timeout.min(Duration::from_millis(2))),
+    }
+}
+
+fn flush_ws(ws: &mut Socket, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match ws.flush() {
+            Ok(()) => return Ok(()),
+            Err(tungstenite::Error::Io(ref e)) if gateway::is_pending_io(e) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(link(tungstenite::Error::Io(io::Error::new(io::ErrorKind::TimedOut, e.to_string()))));
+                }
+                wait_ws(ws, true, left.min(POLL));
+            }
+            Err(e) => return Err(link(e)),
+        }
+    }
+}
+
+fn send_ws(ws: &mut Socket, mut msg: Message) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs_f64(OPEN_WITHIN);
+    loop {
+        match ws.write(msg) {
+            Ok(()) => return flush_ws(ws, deadline.saturating_duration_since(Instant::now())),
+            Err(tungstenite::Error::WriteBufferFull(unsent)) => {
+                msg = unsent;
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(format!("{}: websocket write timed out", Exception::TimeoutError));
+                }
+                flush_ws(ws, left)?;
+            }
+            Err(tungstenite::Error::Io(ref e)) if gateway::is_pending_io(e) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(link(tungstenite::Error::Io(io::Error::new(io::ErrorKind::TimedOut, e.to_string()))));
+                }
+                return flush_ws(ws, left);
+            }
+            Err(e) => return Err(link(e)),
+        }
+    }
 }
 
 /// A WebSocket connection to `url` (ws://, as tungstenite::connect opens one and says why not) whose TCP connection and
@@ -307,8 +362,12 @@ fn said(ws: &mut Socket) -> Result<Option<Value>, String> {
         Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
             Err(closed())
         }
+        Ok(Message::Ping(_)) => {
+            let _ = ws.flush();
+            Ok(None)
+        }
         Ok(_) => Ok(None),
-        Err(tungstenite::Error::Io(e)) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok(None),
+        Err(tungstenite::Error::Io(e)) if gateway::is_pending_io(&e) => Ok(None),
         Err(e) => Err(link(e)),
     }
 }
@@ -369,14 +428,15 @@ pub fn speak(url: &str, clip: &Clip, heard: &mut dyn FnMut(&str, bool, bool), st
         let piece = &audio[k..(k + step).min(audio.len())];
         let due = t0 + Duration::from_secs_f64((k + piece.len()) as f64 / 2.0 / RATE as f64);
         while Instant::now() < due && !over() {
-            if let Some(m) = said(&mut ws)? {
-                take(&m, &mut final_at)?;
+            match said(&mut ws)? {
+                Some(m) => take(&m, &mut final_at)?,
+                None => wait_ws(&ws, false, due.saturating_duration_since(Instant::now()).min(POLL)),
             }
         }
         if over() {
             break;
         }
-        ws.send(Message::binary(piece.to_vec())).map_err(link)?;
+        send_ws(&mut ws, Message::binary(piece.to_vec()))?;
         if judging {
             let _ = tx.send(piece.to_vec());
         }
@@ -384,7 +444,7 @@ pub fn speak(url: &str, clip: &Clip, heard: &mut dyn FnMut(&str, bool, bool), st
     }
     drop(tx);
     let fired_at = *fired.lock().unwrap_or_else(|e| e.into_inner());
-    ws.send(Message::text(json!({"type": "finish"}).to_string())).map_err(link)?;
+    send_ws(&mut ws, Message::text(json!({"type": "finish"}).to_string()))?;
     let until = Instant::now() + Duration::from_secs_f64(FINAL_WITHIN);
     while final_at.is_none() {
         if Instant::now() >= until {
@@ -392,10 +452,11 @@ pub fn speak(url: &str, clip: &Clip, heard: &mut dyn FnMut(&str, bool, bool), st
         }
         match said(&mut ws)? {
             Some(m) => take(&m, &mut final_at)?,
-            None => {}
+            None => wait_ws(&ws, false, POLL),
         }
     }
     let _ = ws.close(None);
+    let _ = flush_ws(&mut ws, Duration::from_millis(100));
     Ok(Timing { started: Some(at), speech_end: Some(end), closed: fired_at.unwrap_or(stop),
                 endpointed: judging.then_some(fired_at.is_some()), final_at, ended: false, error: String::new(), windows: None })
 }
@@ -504,7 +565,20 @@ fn listen_at(url: &str, mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + 
     }
     let (mut ended, mut told) = (false, false);    // the microphone has ended; the gateway's going has been told
     while !ended {
-        let mut turn: Option<Turn> = None;
+        let mut active: Option<(Option<u64>, Turn)> = None;
+        let mut pending: VecDeque<(Option<u64>, Turn)> = VecDeque::new();
+        let take_turn = |turn_id: Option<u64>, pending: &mut VecDeque<(Option<u64>, Turn)>, active: &mut Option<(Option<u64>, Turn)>| -> Option<Turn> {
+            if let Some(id) = turn_id {
+                if let Some(pos) = pending.iter().position(|(tid, _)| *tid == Some(id)) {
+                    return pending.remove(pos).map(|(_, t)| t);
+                }
+                if active.as_ref().is_some_and(|(tid, _)| *tid == Some(id)) {
+                    return active.take().map(|(_, t)| t);
+                }
+                return None;
+            }
+            pending.pop_front().map(|(_, t)| t).or_else(|| active.take().map(|(_, t)| t))
+        };
         let went = (|| -> Result<(), String> {
             let (mut ws, ready) = opened(url, &first)?;
             if ready["turns"] != true {
@@ -512,46 +586,92 @@ fn listen_at(url: &str, mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + 
             }
             let mut finished: Option<Instant> = None;          // when "finish" went out: the gateway then closes
             loop {
+                if over() {
+                    // Explicit user stop/cancel: cancel any in-flight or queued gateway decodes immediately
+                    // instead of waiting for a long recognition to finish.
+                    ended = true;
+                    let _ = send_ws(&mut ws, Message::text(json!({"type": "finish", "cancel": true}).to_string()));
+                    let _ = ws.close(None);
+                    let _ = flush_ws(&mut ws, Duration::from_millis(50));
+                    return Ok(());
+                }
+                let mut sent_any = false;
                 while finished.is_none() {
                     let piece = if over() { Ok(None) } else { pieces.try_recv() };
                     match piece {
-                        Ok(Some(piece)) => ws.send(Message::binary(piece)).map_err(link)?,
+                        Ok(Some(piece)) => {
+                            send_ws(&mut ws, Message::binary(piece))?;
+                            sent_any = true;
+                        }
                         Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                             ended = true;
+                            if over() {
+                                let _ = send_ws(&mut ws, Message::text(json!({"type": "finish", "cancel": true}).to_string()));
+                                let _ = ws.close(None);
+                                let _ = flush_ws(&mut ws, Duration::from_millis(50));
+                                return Ok(());
+                            }
                             finished = Some(Instant::now());
-                            ws.send(Message::text(json!({"type": "finish"}).to_string())).map_err(link)?;
+                            send_ws(&mut ws, Message::text(json!({"type": "finish"}).to_string()))?;
+                            sent_any = true;
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                     }
                 }
+                let has_inflight = active.is_some() || !pending.is_empty();
                 let m = match said(&mut ws) {
                     Ok(Some(m)) => m,
                     Ok(None) if finished.is_some_and(|t| t.elapsed().as_secs_f64() > FINAL_WITHIN) => {
-                        return if turn.is_none() { Ok(()) } else { Err(closed()) };     // no final in time
+                        return if !has_inflight { Ok(()) } else { Err(closed()) };     // no final in time
                     }
-                    Ok(None) => continue,
-                    Err(_) if turn.is_none() && ended => return Ok(()),
+                    Ok(None) => {
+                        if !sent_any {
+                            wait_ws(&ws, false, POLL);
+                        }
+                        continue;
+                    }
+                    Err(_) if !has_inflight && ended => return Ok(()),
                     Err(e) => return Err(e),
                 };
                 let text = m["text"].as_str().unwrap_or("");
-                match (m["type"].as_str().unwrap_or(""), turn.as_mut()) {
-                    ("began", _) => {
-                        turn = Some(Turn::new(begin, m["now"].as_f64().unwrap_or(0.0)));
+                let turn_id = m["turn"].as_u64();
+                match m["type"].as_str().unwrap_or("") {
+                    "began" => {
+                        if let Some(prev) = active.take() {
+                            pending.push_back(prev);
+                        }
+                        active = Some((turn_id, Turn::new(begin, m["now"].as_f64().unwrap_or(0.0))));
                         told = false;
                     }
-                    ("error", None) => return Err(format!("{}: {}", Exception::RuntimeError, m["message"].as_str().unwrap_or(""))),
-                    (_, None) => {}
-                    (kind @ ("partial" | "lull"), Some(t)) => t.so_far(text, kind == "lull"),
-                    ("over", Some(t)) => t.over(m["speech_end"].as_f64().unwrap_or(0.0), m["endpointed"].as_bool().unwrap_or(false),
-                                                m["windows"].clone()),
-                    ("final", Some(_)) => {
-                        if let Some(t) = turn.take() {
+                    kind @ ("partial" | "lull") => {
+                        if let Some((aid, t)) = active.as_mut() {
+                            if turn_id.is_none() || *aid == turn_id {
+                                t.so_far(text, kind == "lull");
+                            }
+                        }
+                    }
+                    "over" => {
+                        let matched = match active.as_ref() {
+                            Some((aid, _)) if turn_id.is_none() || *aid == turn_id => active.take(),
+                            _ => None,
+                        };
+                        if let Some((aid, mut t)) = matched {
+                            t.over(m["speech_end"].as_f64().unwrap_or(0.0), m["endpointed"].as_bool().unwrap_or(false),
+                                   m["windows"].clone());
+                            pending.push_back((aid.or(turn_id), t));
+                        }
+                    }
+                    "final" => {
+                        if let Some(t) = take_turn(turn_id, &mut pending, &mut active) {
                             t.last(text, ended);
                         }
                     }
-                    ("error", Some(_)) => {
-                        if let Some(t) = turn.take() {
-                            t.lost(&format!("{}: {}", Exception::RuntimeError, m["message"].as_str().unwrap_or("")), ended);
+                    "error" => {
+                        let err = format!("{}: {}", Exception::RuntimeError, m["message"].as_str().unwrap_or(""));
+                        if let Some(t) = take_turn(turn_id, &mut pending, &mut active) {
+                            t.lost(&err, ended);
+                        } else if turn_id.is_none() {
+                            return Err(err);
                         }
                     }
                     _ => {}
@@ -560,18 +680,34 @@ fn listen_at(url: &str, mic: Box<dyn Iterator<Item = Result<Vec<u8>, String>> + 
         })();
         if let Err(ex) = went {
             if over() {                              // the listening is over: the gateway may go
+                for (_, t) in pending.drain(..) {
+                    t.lost("", true);
+                }
+                if let Some((_, t)) = active.take() {
+                    t.lost("", true);
+                }
                 break;
             }
-            if turn.is_none() && !told {
-                turn = Some(Turn::new(begin, 0.0));
+            if pending.is_empty() && active.is_none() && !told {
+                active = Some((None, Turn::new(begin, 0.0)));
             }
-            if let Some(t) = turn.take() {
+            for (_, t) in pending.drain(..) {
+                t.lost(&ex, ended);
+            }
+            if let Some((_, t)) = active.take() {
                 t.lost(&ex, ended);
             }
             told = true;
             std::thread::sleep(Duration::from_secs_f64(if ended { 0.0 } else { BACK_AFTER }));
             while let Ok(piece) = pieces.try_recv() {     // said while nobody heard it
                 ended = ended || piece.is_none();
+            }
+        } else if over() {
+            for (_, t) in pending.drain(..) {
+                t.lost("", true);
+            }
+            if let Some((_, t)) = active.take() {
+                t.lost("", true);
             }
         }
         ended = ended || over();

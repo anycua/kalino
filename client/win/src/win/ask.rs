@@ -6,8 +6,15 @@
 use super::paint::{font, font_weight};
 use super::screen::scale;
 use super::hotkey::{physical_key, set_capture_target, WM_RECORDED};
+use crate::canvas::Rgb;
 use crate::hotkey::{format_modifiers, is_modifier_vk, HotkeyError, HotkeySpec, VK_ESCAPE,
     MOD_CONTROL, MOD_ALT, MOD_SHIFT, MOD_WIN, VK_RCONTROL, VK_RMENU};
+use crate::island::ascii::{generate_shell_particles, lerp_rgb};
+use crate::island::tokens::{
+    ACCENT_NEBULA, ACCENT_NEBULA_DEEP, ACCENT_NEBULA_SOFT,
+    reading::{ACCENT_DANGER, ACCENT_DANGER as ACCENT_EMBER, ACCENT_EMBER_GLOW, ACCENT_LISTEN,
+        BG_OBSIDIAN, BG_OBSIDIAN_CARD, BG_OBSIDIAN_RAISED, TEXT_PRIMARY, ACCENT_SHIMMER},
+};
 use crate::lang;
 use crate::model_menu::Question;
 use std::cell::RefCell;
@@ -31,24 +38,72 @@ const CAPTURE_BOX: i32 = 20;
 const CAPTURE_STATUS: i32 = 21;
 /// Win32 static control styles (`winuser.h`).
 const SS_CENTER: u32 = 0x0001;
+const SS_NOPREFIX: u32 = 0x0080;
 const SS_CENTERIMAGE: u32 = 0x0200;
 
-const SURFACE: COLORREF = rgb(0x14, 0x16, 0x1b);
-const EDGE: COLORREF = rgb(0x22, 0x26, 0x30);
-const INK: COLORREF = rgb(0xf3, 0xf6, 0xff);
+const fn from_rgb(c: Rgb) -> COLORREF {
+    rgb(c.0, c.1, c.2)
+}
+
+const SURFACE: COLORREF = from_rgb(BG_OBSIDIAN);
+const EDGE: COLORREF = from_rgb(BG_OBSIDIAN_CARD);
+const RAISED: COLORREF = from_rgb(BG_OBSIDIAN_RAISED);
+const DWM_BORDER: COLORREF = from_rgb(ACCENT_NEBULA_DEEP);
+const INK: COLORREF = from_rgb(TEXT_PRIMARY);
+
+unsafe fn draw_particle_border(
+    dc: HDC,
+    r: RECT,
+    rad_dp: f64,
+    base_bg: Rgb,
+    core: Rgb,
+    soft: Rgb,
+    hi: Rgb,
+    seed: u32,
+) {
+    let s = scale().max(1.0);
+    let w_dp = ((r.right - r.left) as f64 / s).max(8.0);
+    let h_dp = ((r.bottom - r.top) as f64 / s).max(8.0);
+    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+    for pt in generate_shell_particles(w_dp, h_dp, rad_dp, seed, false) {
+        let raw = if pt.tone < 0.58 {
+            lerp_rgb(core, soft, pt.tone / 0.58)
+        } else {
+            lerp_rgb(soft, hi, (pt.tone - 0.58) / 0.42)
+        };
+        let blended = lerp_rgb(base_bg, raw, pt.alpha.clamp(0.18, 0.96));
+        SetDCBrushColor(dc, from_rgb(blended));
+        let px = r.left + (pt.x * s).round() as i32;
+        let py = r.top + (pt.y * s).round() as i32;
+        let sz = ((pt.radius * 1.55 * s).round() as i32).clamp(1, (2.2 * s).round() as i32);
+        let pr = RECT { left: px, top: py, right: px + sz, bottom: py + sz };
+        let _ = FillRect(dc, &pr, brush);
+    }
+}
 
 fn dark_frame(hwnd: HWND) {
     unsafe {
+        super::ui::apply_window_icon(hwnd);
         for (attr, value) in [
             (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
             (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32),
-            (DWMWA_BORDER_COLOR, EDGE.0),
+            (DWMWA_BORDER_COLOR, DWM_BORDER.0),
             (DWMWA_CAPTION_COLOR, SURFACE.0),
             (DWMWA_TEXT_COLOR, INK.0),
         ] {
             let _ = DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
         }
     }
+}
+
+unsafe fn fill_round_rect(dc: HDC, r: RECT, rad_dp: f64, color: COLORREF) {
+    let saved = SaveDC(dc);
+    let dia = (rad_dp * 2.0 * scale().max(1.0)).round() as i32;
+    let _ = SelectObject(dc, GetStockObject(NULL_PEN));
+    let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, color);
+    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, dia, dia);
+    let _ = RestoreDC(dc, saved);
 }
 
 unsafe fn dark_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -64,14 +119,25 @@ unsafe fn dark_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = GetWindowRect(field, &mut r);
                 let mut origin = POINT { x: r.left, y: r.top };
                 let _ = ScreenToClient(hwnd, &mut origin);
-                let inset = (scale() * 5.0).round() as i32;
+                let inset = (scale() * 6.0).round() as i32;
+                let well = RECT {
+                    left: origin.x - inset,
+                    top: origin.y - inset,
+                    right: origin.x + r.right - r.left + inset,
+                    bottom: origin.y + r.bottom - r.top + inset,
+                };
                 let saved = SaveDC(dc);
-                SelectObject(dc, GetStockObject(DC_BRUSH));
-                SelectObject(dc, GetStockObject(DC_PEN));
-                SetDCBrushColor(dc, EDGE);
-                SetDCPenColor(dc, rgb(62, 73, 94));
-                let _ = RoundRect(dc, origin.x - inset, origin.y - inset,
-                    origin.x + r.right - r.left + inset, origin.y + r.bottom - r.top + inset, inset*3, inset*3);
+                fill_round_rect(dc, well, 10.0, EDGE);
+                draw_particle_border(
+                    dc,
+                    well,
+                    10.0,
+                    BG_OBSIDIAN,
+                    ACCENT_NEBULA_DEEP,
+                    ACCENT_NEBULA,
+                    ACCENT_NEBULA_SOFT,
+                    613,
+                );
                 let _ = RestoreDC(dc, saved);
             }
             LRESULT(1)
@@ -90,26 +156,35 @@ unsafe fn dark_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let mut r = item.rcItem;
             let save = SaveDC(dc);
             let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+            let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
             let primary = item.CtlID == IDOK_ as u32;
-            let color = match (primary, pressed) {
-                (true, false) => rgb(50, 102, 202), (true, true) => rgb(39, 79, 166),
-                (false, false) => EDGE, (false, true) => rgb(55, 63, 82),
+            let fill_color = match (primary, pressed) {
+                (true, false) => from_rgb(lerp_rgb(BG_OBSIDIAN, ACCENT_SHIMMER, 0.14)),
+                (true, true) => from_rgb(lerp_rgb(BG_OBSIDIAN, ACCENT_SHIMMER, 0.22)),
+                (false, false) => EDGE,
+                (false, true) => RAISED,
             };
             SetDCBrushColor(dc, SURFACE);
             FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SelectObject(dc, GetStockObject(DC_PEN));
-            SetDCBrushColor(dc, color);
-            SetDCPenColor(dc, if item.itemState.0 & ODS_FOCUS.0 != 0 { COLOR_BORDER_PROMPT } else { color });
-            let d = (r.bottom-r.top)/2;
-            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+            let inner = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
+            fill_round_rect(dc, inner, 10.0, fill_color);
+            let (core, soft, hi) = if primary {
+                (ACCENT_NEBULA, ACCENT_NEBULA_SOFT, TEXT_PRIMARY)
+            } else if focused {
+                (ACCENT_NEBULA_SOFT, ACCENT_EMBER_GLOW, TEXT_PRIMARY)
+            } else {
+                (ACCENT_NEBULA_DEEP, ACCENT_NEBULA, ACCENT_NEBULA_SOFT)
+            };
+            draw_particle_border(dc, inner, 10.0, BG_OBSIDIAN, core, soft, hi, 821 + item.CtlID);
             let mut buf = [0u16; 128];
             let len = GetWindowTextW(item.hwndItem, &mut buf).max(0) as usize;
+            let label = format!("[ {} ]", String::from_utf16_lossy(&buf[..len]));
+            let mut wide: Vec<u16> = label.encode_utf16().collect();
             let f = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
             SelectObject(dc, HGDIOBJ(f.0 as *mut _));
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, INK);
-            DrawTextW(dc, &mut buf[..len], &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            SetTextColor(dc, if primary { from_rgb(ACCENT_SHIMMER) } else { INK });
+            DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
             let _ = RestoreDC(dc, save);
             LRESULT(1)
         }
@@ -159,11 +234,12 @@ pub fn ask(q: &Question) -> Option<String> {
     let height = k(174.0) + note_h;
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: instance, lpszClassName: w!("KalinoAsk"),
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: instance, lpszClassName: w!("SkyVoxAsk"),
+                             hIcon: super::ui::app_icon_big().unwrap_or_default(),
                              hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&wc);
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, w!("KalinoAsk"), &HSTRING::from("Kalino"),
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, w!("SkyVoxAsk"), &HSTRING::from("SkyVox"),
                                        WS_POPUP | WS_CAPTION | WS_SYSMENU, (sw - width) / 2, (sh - height) / 2, width,
                                        height, None, None, Some(instance), None) else { return None };
         dark_frame(hwnd);
@@ -177,7 +253,8 @@ pub fn ask(q: &Question) -> Option<String> {
             c
         };
         let inner = width - pad * 2 - k(6.0);
-        child(w!("STATIC"), &q.heading, WINDOW_STYLE(0), (pad, pad, inner, k(22.0)), 0);
+        child(w!("STATIC"), &format!("// {}", crate::island::ascii::rebrand(&q.heading)),
+            WINDOW_STYLE(SS_NOPREFIX), (pad, pad, inner, k(22.0)), 0);
         if !q.note.is_empty() {
             child(w!("STATIC"), &q.note, WINDOW_STYLE(0), (pad, pad + k(24.0), inner, note_h), 0);
         }
@@ -246,8 +323,6 @@ struct CaptureState {
     picked: Option<HotkeySpec>,
     tone: CaptureTone,
     box_rect: RECT,
-    border_w: i32,
-    radius: i32,
     brush_prompt: HBRUSH,
     brush_ready: HBRUSH,
     brush_error: HBRUSH,
@@ -262,20 +337,17 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-const COLOR_BORDER_PROMPT: COLORREF = rgb(93, 156, 255);
-const COLOR_BG_PROMPT: COLORREF = rgb(26, 39, 61);
-const COLOR_FG_PROMPT: COLORREF = rgb(207, 226, 255);
-const COLOR_STATUS_PROMPT: COLORREF = rgb(166, 193, 234);
+const COLOR_BG_PROMPT: COLORREF = from_rgb(BG_OBSIDIAN_RAISED);
+const COLOR_FG_PROMPT: COLORREF = from_rgb(TEXT_PRIMARY);
+const COLOR_STATUS_PROMPT: COLORREF = from_rgb(ACCENT_NEBULA_SOFT);
 
-const COLOR_BORDER_READY: COLORREF = rgb(61, 220, 151);
-const COLOR_BG_READY: COLORREF = rgb(20, 49, 43);
-const COLOR_FG_READY: COLORREF = rgb(190, 255, 224);
-const COLOR_STATUS_READY: COLORREF = COLOR_BORDER_READY;
+const COLOR_BG_READY: COLORREF = rgb(24, 36, 35);
+const COLOR_FG_READY: COLORREF = from_rgb(ACCENT_LISTEN);
+const COLOR_STATUS_READY: COLORREF = from_rgb(ACCENT_LISTEN);
 
-const COLOR_BORDER_ERROR: COLORREF = rgb(255, 125, 133);
-const COLOR_BG_ERROR: COLORREF = rgb(58, 30, 38);
-const COLOR_FG_ERROR: COLORREF = rgb(255, 219, 223);
-const COLOR_STATUS_ERROR: COLORREF = COLOR_BORDER_ERROR;
+const COLOR_BG_ERROR: COLORREF = rgb(0x28, 0x12, 0x14);
+const COLOR_FG_ERROR: COLORREF = from_rgb(ACCENT_EMBER_GLOW);
+const COLOR_STATUS_ERROR: COLORREF = from_rgb(ACCENT_EMBER);
 
 fn finish_capture(hwnd: HWND, result: CaptureOutcome) {
     CAPTURE.with(|c| {
@@ -359,7 +431,7 @@ fn handle_captured_key(hwnd: HWND, vk: u32, (ctrl, alt, shift, win): (bool, bool
                     st.tone = CaptureTone::Ready;
                 }
             });
-            set_ctrl_text(hwnd, CAPTURE_BOX, &formatted);
+            set_ctrl_text(hwnd, CAPTURE_BOX, &crate::island::ascii::hotkey_badge(&formatted));
             set_ctrl_text(
                 hwnd,
                 CAPTURE_STATUS,
@@ -428,27 +500,43 @@ unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             CAPTURE.with(|c| {
                 if let Some(st) = c.borrow().as_ref() {
-                    let (border_color, bg_brush) = match st.tone {
-                        CaptureTone::Prompt => (COLOR_BORDER_PROMPT, st.brush_prompt),
-                        CaptureTone::Ready => (COLOR_BORDER_READY, st.brush_ready),
-                        CaptureTone::Error => (COLOR_BORDER_ERROR, st.brush_error),
+                    let (bg_color, core, soft, hi, seed) = match st.tone {
+                        CaptureTone::Prompt => (
+                            COLOR_BG_PROMPT,
+                            ACCENT_NEBULA,
+                            ACCENT_NEBULA_SOFT,
+                            TEXT_PRIMARY,
+                            901,
+                        ),
+                        CaptureTone::Ready => (
+                            COLOR_BG_READY,
+                            ACCENT_LISTEN,
+                            ACCENT_NEBULA_SOFT,
+                            TEXT_PRIMARY,
+                            902,
+                        ),
+                        CaptureTone::Error => (
+                            COLOR_BG_ERROR,
+                            ACCENT_EMBER,
+                            ACCENT_EMBER_GLOW,
+                            ACCENT_DANGER,
+                            903,
+                        ),
                     };
                     unsafe {
-                        let pen = CreatePen(PS_SOLID, st.border_w, border_color);
-                        let old_pen = SelectObject(hdc, pen.into());
-                        let old_brush = SelectObject(hdc, bg_brush.into());
-                        let _ = RoundRect(
+                        SetDCBrushColor(hdc, SURFACE);
+                        let _ = FillRect(hdc, &st.box_rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+                        fill_round_rect(hdc, st.box_rect, 12.0, bg_color);
+                        draw_particle_border(
                             hdc,
-                            st.box_rect.left,
-                            st.box_rect.top,
-                            st.box_rect.right,
-                            st.box_rect.bottom,
-                            st.radius,
-                            st.radius,
+                            st.box_rect,
+                            12.0,
+                            BG_OBSIDIAN,
+                            core,
+                            soft,
+                            hi,
+                            seed,
                         );
-                        SelectObject(hdc, old_brush);
-                        SelectObject(hdc, old_pen);
-                        let _ = DeleteObject(pen.into());
                     }
                 }
             });
@@ -539,7 +627,8 @@ pub fn capture_hotkey(
         let wc = WNDCLASSW {
             lpfnWndProc: Some(capture_proc),
             hInstance: instance,
-            lpszClassName: w!("KalinoCaptureHotkey"),
+            lpszClassName: w!("SkyVoxCaptureHotkey"),
+            hIcon: super::ui::app_icon_big().unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
@@ -568,8 +657,6 @@ pub fn capture_hotkey(
                 picked: None,
                 tone: CaptureTone::Prompt,
                 box_rect,
-                border_w: k(2.0).max(2),
-                radius: k(10.0).max(6),
                 brush_prompt,
                 brush_ready,
                 brush_error,
@@ -579,8 +666,8 @@ pub fn capture_hotkey(
 
         let Ok(hwnd) = CreateWindowExW(
             ex,
-            w!("KalinoCaptureHotkey"),
-            &HSTRING::from("Kalino"),
+            w!("SkyVoxCaptureHotkey"),
+            &HSTRING::from("SkyVox"),
             style,
             (sw - win_w) / 2,
             (sh - win_h) / 2,
@@ -604,7 +691,7 @@ pub fn capture_hotkey(
         // windows-rs 0.101 takes a null HIMC (the native NULL association).
         ImmAssociateContext(hwnd, HIMC::default());
         let f_heading = font_weight(k(15.0), 650);
-        let f_body = font(k(13.0));
+        let f_body = font(k(14.0));
         let f_key = font_weight(k(20.0), 700);
         let child = |class: PCWSTR, text: &str, cstyle: WINDOW_STYLE, r: (i32, i32, i32, i32), id: i32, f: HFONT| {
             let c = CreateWindowExW(
@@ -626,7 +713,8 @@ pub fn capture_hotkey(
             c
         };
 
-        child(w!("STATIC"), heading, WINDOW_STYLE(0), (pad, pad, inner, heading_h), 0, f_heading);
+        child(w!("STATIC"), &format!("// {heading}"), WINDOW_STYLE(SS_NOPREFIX),
+            (pad, pad, inner, heading_h), 0, f_heading);
         if !note.is_empty() {
             child(
                 w!("STATIC"),
@@ -641,7 +729,7 @@ pub fn capture_hotkey(
         let inset = k(4.0).max(3);
         child(
             w!("STATIC"),
-            &current.format(),
+            &crate::island::ascii::hotkey_badge(&current.format()),
             WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE),
             (
                 box_rect.left + inset,

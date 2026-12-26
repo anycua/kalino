@@ -50,7 +50,7 @@ fn cpu_fallback() {
     for ep in [Ep::DirectMl { device: 999 }, Ep::Cuda { device: 999 }] {
         assert_eq!(Net::open_with(&path, 1, ep).unwrap().actual_backend(), "cpu");
     }
-    let log = fs::read_to_string(dir.join("kalino/onnx.log")).unwrap();
+    let log = fs::read_to_string(dir.join("skyvox/onnx.log")).unwrap();
     assert_eq!(log.matches("falling back to CPU").count(), 2);
     assert!(log.contains("DirectMl") && log.contains("Cuda"));
 }

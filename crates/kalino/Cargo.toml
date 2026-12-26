@@ -3,13 +3,14 @@ name = "kalino"
 version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
-description = "The kalino program: its command line, the questions it asks in a terminal, the model picked and kept, and the start"
+description = "SkyVox core program: command line, model selection, local speech recognition, and desktop automation session"
 
 [lib]
+name = "kalino"
 path = "src/lib.rs"
 
 [[bin]]
-name = "kalino"
+name = "skyvox"
 path = "src/main.rs"
 
 [dependencies]

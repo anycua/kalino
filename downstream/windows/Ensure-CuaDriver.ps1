@@ -4,7 +4,7 @@
 
 $ErrorActionPreference = 'SilentlyContinue'
 
-$logDir = Join-Path $env:LOCALAPPDATA 'kalino'
+$logDir = Join-Path $env:LOCALAPPDATA 'SkyVox'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $logFile = Join-Path $logDir 'cua-driver.log'
 

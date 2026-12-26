@@ -17,7 +17,7 @@ pub const SECURE: &str = "Windows shows its secure screen: it asks whether an ap
                           computer is locked. No program can see that screen or act on it. Only the user can answer it.";
 const ADMINISTRATOR: &str = "a window of a program run as administrator is in the way: Windows lets no other program click \
                              on it, nor click or type at all while it is in front. The user can do this part, or start \
-                             Kalino from a terminal run as administrator";
+                             SkyVox from a terminal run as administrator";
 
 /// Whether the secure screen is up: the desktop that takes the input is one this program may not open.
 pub fn secure() -> bool {

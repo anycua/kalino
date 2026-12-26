@@ -238,7 +238,7 @@ pub fn round_line(p: usize, n: usize) -> String {
 // the model declined the request.
 
 pub fn spend_limit_line() -> String {
-    tr("The spending cap for this API is reached; stopping here. To go on, raise the cap (the menu, or kalino login \
+    tr("The spending cap for this API is reached; stopping here. To go on, raise the cap (the menu, or skyvox login \
         <provider> --cap).", &[])
 }
 
@@ -248,7 +248,7 @@ pub fn no_credit_line() -> String {
 }
 
 pub fn key_refused_line() -> String {
-    tr("The API does not take this key. Run kalino login in another terminal to give another, then ask again.", &[])
+    tr("The API does not take this key. Run skyvox login in another terminal to give another, then ask again.", &[])
 }
 
 pub fn refused_line() -> String {
@@ -320,7 +320,7 @@ pub fn gave_up_line(trouble: &str, server: &str) -> String {
         return key_refused_line();
     }
     if trouble == Trouble::BLIND {
-        return tr("This model cannot see screenshots, so it cannot work here. Run kalino login in another terminal to \
+        return tr("This model cannot see screenshots, so it cannot work here. Run skyvox login in another terminal to \
                    pick one that can, then ask again.", &[]);
     }
     let how = match trouble {
@@ -329,7 +329,7 @@ pub fn gave_up_line(trouble: &str, server: &str) -> String {
         Trouble::TIMEOUT if !server.is_empty() => {
             tr("See whether {server} still runs, then say “continue”.", &[("server", server)])
         }
-        _ => tr("Say “continue” to try again, or run kalino login in another terminal to pick another model.", &[]),
+        _ => tr("Say “continue” to try again, or run skyvox login in another terminal to pick another model.", &[]),
     };
     tr("{what}, so I stopped. {how}", &[("what", &trouble_line(trouble, server)), ("how", &how)])
 }
@@ -357,7 +357,7 @@ impl Who {
     pub const RUNTIME: &'static str = "runtime";
 }
 
-/// A paid API's model Kalino has no prices for: it cannot keep its spending under the cap, so it is not used.
+/// A paid API's model SkyVox has no prices for: it cannot keep its spending under the cap, so it is not used.
 pub fn unpriced_line<S: AsRef<str>>(model: &str, like: &[S]) -> String {
     let like = if like.is_empty() {
         String::new()
@@ -365,7 +365,7 @@ pub fn unpriced_line<S: AsRef<str>>(model: &str, like: &[S]) -> String {
         format!(": {}", like.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(&tr(", ", &[])))
     };
     let file = places::prices_file().display().to_string();
-    tr("Kalino has no prices for the model {model}, so it cannot keep its spending under the cap; pick one it has \
+    tr("SkyVox has no prices for the model {model}, so it cannot keep its spending under the cap; pick one it has \
         prices for{like}", &[("model", model), ("like", &like)])
         + &tr("; or give the prices of {model} in {file}, input and output in US dollars per million tokens",
               &[("model", model), ("file", &file)])

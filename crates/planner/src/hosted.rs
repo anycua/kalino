@@ -233,7 +233,7 @@ pub fn stop_line(e: &Error) -> Option<String> {
         Error::Spend(Refused::Unpriced(model)) => unpriced_line(model, &priced_like(model)),
         Error::Spend(Refused::Uncounted { path, why }) => {
             let file = path.display().to_string();
-            tr("Kalino cannot keep count of what this API costs in {file} ({error}), so it makes no paid calls. \
+            tr("SkyVox cannot keep count of what this API costs in {file} ({error}), so it makes no paid calls. \
                 Stopping here.", &[("file", &file), ("error", why)])
         }
         Error::Spend(Refused::Cap(_)) => spend_limit_line(),

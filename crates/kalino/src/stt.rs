@@ -80,7 +80,7 @@ impl OpenAiSttTake {
     }
 
     fn request(&self, pcm: Vec<u8>) -> Result<String, Failed> {
-        let boundary = format!("kalino{:x}", std::time::SystemTime::now()
+        let boundary = format!("skyvox{:x}", std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         let mut data = Vec::with_capacity(pcm.len() + 1024);
         let lang_field = if self.model == "gpt-transcribe" { "languages[]" } else { "language" };

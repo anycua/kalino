@@ -119,7 +119,7 @@ impl Client {
             Ok(_) => Self::parse(data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data)),
         };
         parsed.unwrap_or_else(|e| {
-            eprintln!("kalino: ignoring MCP config {} ({e})", path.display());
+            eprintln!("skyvox: ignoring MCP config {} ({e})", path.display());
             Self::default()
         })
     }
@@ -326,7 +326,7 @@ impl Session {
             "initialize",
             Some(json!({
                 "protocolVersion":"2024-11-05","capabilities":{},
-                "clientInfo":{"name":"kalino","version":env!("CARGO_PKG_VERSION")}
+                "clientInfo":{"name":"skyvox","version":env!("CARGO_PKG_VERSION")}
             })),
             end,
         )?)?;

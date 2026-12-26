@@ -187,8 +187,8 @@ pub fn execute(kind: &str, args: &Value) -> Result<String, String> {
         "clipboard" => match args["operation"].as_str() {
             Some("read") => "Get-Clipboard -Raw",
             Some("write") => {
-                cmd.env("KALINO_CLIP", args["text"].as_str().ok_or("missing text")?);
-                "Set-Clipboard -Value $env:KALINO_CLIP"
+                cmd.env("SKYVOX_CLIP", args["text"].as_str().ok_or("missing text")?);
+                "Set-Clipboard -Value $env:SKYVOX_CLIP"
             }
             _ => return Err("invalid clipboard operation".into()),
         },

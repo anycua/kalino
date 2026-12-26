@@ -11,7 +11,7 @@ $RepoRoot = 'D:\Development\kalino'
 $AppRoot = 'D:\APP\Kalino-Dev'
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Kalino 生态组件一键同步检查器 ($(if ($Apply) {'执行更新模式 -Apply'} else {'只读预览模式'}))" -ForegroundColor Cyan
+Write-Host "  SkyVox 生态组件一键同步检查器 ($(if ($Apply) {'执行更新模式 -Apply'} else {'只读预览模式'}))" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -101,15 +101,15 @@ if ($Rebuild) {
     }
 
     $pairs = @(
-        @{ Src = (Join-Path $RepoRoot 'client\win\target\release\kalino-agent.exe'); Dst = (Join-Path $AppRoot 'kalino-agent.exe') },
-        @{ Src = (Join-Path $RepoRoot 'crates\target\release\kalino.exe');           Dst = (Join-Path $AppRoot 'kalino.exe') },
-        @{ Src = (Join-Path $RepoRoot 'crates\voice\target\release\kalino-hear.exe'); Dst = (Join-Path $AppRoot 'gpu\kalino-hear.exe') }
+        @{ Src = (Join-Path $RepoRoot 'client\win\target\release\skyvox-agent.exe'); Dst = (Join-Path $AppRoot 'skyvox-agent.exe') },
+        @{ Src = (Join-Path $RepoRoot 'crates\target\release\skyvox.exe');           Dst = (Join-Path $AppRoot 'skyvox.exe') },
+        @{ Src = (Join-Path $RepoRoot 'crates\voice\target\release\skyvox-hear.exe'); Dst = (Join-Path $AppRoot 'gpu\skyvox-hear.exe') }
     )
 
-    $running = Get-Process -Name 'kalino','kalino-agent','kalino-hear' -ErrorAction SilentlyContinue
+    $running = Get-Process -Name 'skyvox','skyvox-agent','skyvox-hear','kalino','kalino-agent','kalino-hear' -ErrorAction SilentlyContinue
     if ($running) {
         $names = ($running | Select-Object -ExpandProperty Name -Unique) -join ', '
-        Write-Host "部署中止：检测到正在运行的进程 ($names)。请先退出 Kalino 后再执行 -Rebuild，避免产生新旧混合版本。" -ForegroundColor Red
+        Write-Host "部署中止：检测到正在运行的进程 ($names)。请先退出 SkyVox 后再执行 -Rebuild，避免产生新旧混合版本。" -ForegroundColor Red
         exit 2
     }
 

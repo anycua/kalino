@@ -2,13 +2,13 @@
 name = "kalino-voice"
 edition = "2021"
 license = "Apache-2.0"
-description = "Kalino's speech recognition on the CPU (Qwen3-ASR-0.6B through ONNX Runtime), the same on every platform"
+description = "SkyVox speech recognition engine (Qwen3-ASR and Zipformer2 via ONNX Runtime)"
 
 [lib]
 path = "src/lib.rs"
 
 [[bin]]
-name = "kalino-hear"
+name = "skyvox-hear"
 path = "src/main.rs"
 
 [features]

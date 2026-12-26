@@ -173,7 +173,7 @@ pub fn api(kind: &str, model: &str, ask_here: bool, again: bool) -> Chosen {
     }
     if needs_key && value(&cfg, "key").is_empty() {
         let env = if b.env.is_empty() { String::new() } else { tr(", or set {env}", &[("env", &b.env)]) };
-        say(&(tr("{provider} has no key yet: kalino login {kind}", &[("provider", &title), ("kind", kind)]) + &env));
+        say(&(tr("{provider} has no key yet: skyvox login {kind}", &[("provider", &title), ("kind", kind)]) + &env));
         return Ok(None);
     }
     if value(&cfg, "model").is_empty() && ask_here {     // an API with no model of its own to start with
@@ -266,7 +266,7 @@ fn listed_model(kind: &str, cfg: &Cfg) -> Result<String, SettingsError> {
     if PAID.contains(&kind) {
         let names: Vec<String> = got.models.into_iter().filter(|m| priced(m)).collect();
         if names.is_empty() {
-            say(&tr("{provider} lists no model Kalino has prices for", &[("provider", &title)]));
+            say(&tr("{provider} lists no model SkyVox has prices for", &[("provider", &title)]));
             return Ok(model_of(&[], 0));
         }
         let other = tr("Another model, with prices you give", &[]);
@@ -541,7 +541,7 @@ pub fn serve_hint() {
     let Some(gpu) = gpu.filter(|_| !ways.is_empty()) else { return };
     say("");
     let shared = if gpu.shared { tr(", shared with the CPU", &[]) } else { String::new() };
-    say(&tr("This machine's {gpu} ({gib}{shared}) can serve Qwen4-35B-A3B itself; start it, then run kalino:",
+    say(&tr("This machine's {gpu} ({gib}{shared}) can serve Qwen4-35B-A3B itself; start it, then run skyvox:",
             &[("gpu", &gpu.name), ("gib", &format!("{:.0}G", gpu.gib)), ("shared", &shared)]));
     let room = screen::columns().saturating_sub(INDENT.len() + 7);
     for s in ways {
@@ -559,12 +559,12 @@ pub fn needs(kind: &str, cfg: &Cfg, missing: &[String]) -> Result<String, Settin
     let b = provider(kind, &store())?.unwrap_or_else(|| panic!("no provider {kind}"));
     let title = tr(&b.title, &[]);
     if missing.iter().any(|m| m == "login") {
-        return Ok(tr("{provider} is not signed in: kalino login chatgpt", &[("provider", &title)]));
+        return Ok(tr("{provider} is not signed in: skyvox login chatgpt", &[("provider", &title)]));
     }
     let how = if kind == "server" {
-        tr("kalino --server http://…/v1 --model <name>", &[])
+        tr("skyvox --server http://…/v1 --model <name>", &[])
     } else {
-        format!("kalino login {kind}{}{}", if missing.iter().any(|m| m == "cap") { " --cap 5" } else { "" },
+        format!("skyvox login {kind}{}{}", if missing.iter().any(|m| m == "cap") { " --cap 5" } else { "" },
                 if missing.iter().any(|m| m == "model") { " --model <name>" } else { "" })
     };
     let said: Vec<String> = missing.iter().map(|f| wrong(kind, f, &value(cfg, f))).filter(|w| !w.is_empty()).collect();
@@ -575,17 +575,17 @@ pub fn needs(kind: &str, cfg: &Cfg, missing: &[String]) -> Result<String, Settin
     Ok(tr("{provider} still needs: {fields}; {how}", &[("provider", &title), ("fields", &fields.join(&tr(", ", &[]))), ("how", &how)]))
 }
 
-/// The command that makes a model named on the command line the one kalino starts with: a server is given there anew,
+/// The command that makes a model named on the command line the one skyvox starts with: a server is given there anew,
 /// any other with its model, when that is not the one kept for it.
 pub fn for_good(kind: &str, cfg: &Cfg) -> Result<String, SettingsError> {
     let other = kind != "server" && value(cfg, "model") != value(&saved(kind, &store())?, "model");
-    Ok(format!("kalino login {kind}{}", if other { format!(" --model {}", value(cfg, "model")) } else { String::new() }))
+    Ok(format!("skyvox login {kind}{}", if other { format!(" --model {}", value(cfg, "model")) } else { String::new() }))
 }
 
 /// Said when there is no model and no terminal to pick one in: the commands that give one.
 pub fn no_model() {
-    say(&tr("No model yet: run kalino login in a terminal to pick one, or name it: kalino login deepseek (or claude, \
-             gemini, openai) with your key, kalino login chatgpt for a ChatGPT plan, or kalino --server http://…/v1 for \
+    say(&tr("No model yet: run skyvox login in a terminal to pick one, or name it: skyvox login deepseek (or claude, \
+             gemini, openai) with your key, skyvox login chatgpt for a ChatGPT plan, or skyvox --server http://…/v1 for \
              a model server of your own", &[]));
     serve_hint();
 }

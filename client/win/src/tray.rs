@@ -1,4 +1,4 @@
-//! The tray icon as pixels: Kalino's mark in the taskbar's ink, alive while the user is heard: it looks about and
+//! The tray icon as pixels: SkyVox's mark in the taskbar's ink, alive while the user is heard: it looks about and
 //! blinks, and hops as they speak (pose.rs). An icon is made and handed to the taskbar only when it looks different, and
 //! nothing runs while the mark stands still (rest).
 

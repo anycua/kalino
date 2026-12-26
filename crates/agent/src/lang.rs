@@ -18,7 +18,11 @@ fn file() -> &'static Value {
 /// The user's language, decided once.
 pub fn code() -> &'static str {
     static CODE: OnceLock<&'static str> = OnceLock::new();
-    CODE.get_or_init(|| pick(&[&std::env::var("KALINO_LANG").unwrap_or_default()]))
+    CODE.get_or_init(|| {
+        let skyvox = std::env::var("SKYVOX_LANG").unwrap_or_default();
+        let legacy = std::env::var("KALINO_LANG").unwrap_or_default();
+        pick(&[&skyvox, &legacy])
+    })
 }
 
 /// The language of the first setting that names one the file has ("zh" of "zh-CN" or "zh_CN.UTF-8"), else English.

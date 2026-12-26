@@ -7,6 +7,7 @@ use crate::lang;
 use crate::model_menu::{Act, Entry};
 use std::sync::Arc;
 use crate::motion::MouseGuard;
+use crate::settings::{custom_stt_summary, AsrBackend};
 use crate::wire::Json;
 use serde_json::{json, Value};
 
@@ -56,7 +57,7 @@ impl ReasoningLevel {
 }
 
 /// Snapshot of runtime & provider state rendered inside the Expanded Hub.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct HubSnapshot {
     pub nav: HubNav,
     pub models: Arc<Vec<Entry>>,
@@ -74,6 +75,11 @@ pub struct HubSnapshot {
     pub mouse_guard: MouseGuard,
     pub hotkeys: HotkeyConfig,
     pub panel_shown: bool,
+    pub asr_backend: AsrBackend,
+    pub custom_stt_url: String,
+    pub custom_stt_model: String,
+    pub custom_stt_key: String,
+    pub update_available: Option<String>,
 }
 
 impl Default for HubSnapshot {
@@ -95,6 +101,11 @@ impl Default for HubSnapshot {
             mouse_guard: MouseGuard::Relaxed,
             hotkeys: HotkeyConfig::default(),
             panel_shown: false,
+            asr_backend: AsrBackend::default(),
+            custom_stt_url: String::new(),
+            custom_stt_model: String::new(),
+            custom_stt_key: String::new(),
+            update_available: None,
         }
     }
 }
@@ -183,6 +194,11 @@ impl HubSnapshot {
             mouse_guard,
             hotkeys,
             panel_shown,
+            asr_backend: AsrBackend::default(),
+            custom_stt_url: String::new(),
+            custom_stt_model: String::new(),
+            custom_stt_key: String::new(),
+            update_available: None,
         }
     }
 
@@ -205,12 +221,18 @@ pub enum HubPage {
     Models,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct HubNav {
     pub page: HubPage,
     pub scroll: f64,
     path: Vec<(usize, String, f64)>,
     more_scroll: f64,
+}
+
+impl HubNav {
+    pub fn current_title(&self) -> Option<&str> {
+        self.path.last().map(|p| p.1.as_str())
+    }
 }
 
 pub fn guard_description(mode: MouseGuard) -> String {
@@ -260,9 +282,15 @@ impl HubSnapshot {
 
     pub fn title(&self) -> String {
         match self.nav.page {
-            HubPage::Main => lang::tr("Kalino Control Center", &[]),
+            HubPage::Main => {
+                if lang::code() == "zh" {
+                    "SkyVox 控制中心".into()
+                } else {
+                    "SkyVox Control Center".into()
+                }
+            }
             HubPage::More => lang::tr("More settings", &[]),
-            HubPage::Models => self.nav.path.last().map(|p| p.1.clone())
+            HubPage::Models => self.nav.current_title().map(str::to_owned)
                 .unwrap_or_else(|| lang::tr("Models and providers", &[])),
         }
     }
@@ -305,12 +333,14 @@ pub struct SettingRow {
     pub detail: String,
     pub checked: bool,
     pub warning: bool,
+    pub is_note: bool,
 }
 
 pub struct SettingsLayout {
     pub back: RectF,
     pub close: RectF,
     pub viewport: RectF,
+    pub asr_segs: Option<[(AsrBackend, RectF); 4]>,
     pub rows: Vec<SettingRow>,
     pub max_scroll: f64,
     pub offset: f64,
@@ -322,18 +352,43 @@ impl SettingsLayout {
         let close = HubLayout::compute(width).close_btn;
         let viewport = RectF { x: 16.0, y: 46.0, w: (width - 32.0).max(1.0), h: (height - 60.0).max(0.0) };
         let mut rows = Vec::new();
+        let mut asr_segs = None;
         let mut y = viewport.y;
-        let mut add = |hit, title: String, detail: String, checked, warning, h| {
-            let rect = RectF { x: viewport.x, y, w: viewport.w, h };
-            rows.push(SettingRow { rect, hit, title, detail, checked, warning });
-            y += h + 4.0;
+        let add = |rows: &mut Vec<SettingRow>, y: &mut f64, hit, title: String, detail: String, checked, warning, is_note, h, gap| {
+            let rect = RectF { x: viewport.x, y: *y, w: viewport.w, h };
+            rows.push(SettingRow { rect, hit, title, detail, checked, warning, is_note });
+            *y += h + gap;
         };
         use HubHit::*;
         match snap.nav.page {
             HubPage::More => {
-                add(Some(Models), lang::tr("Models and providers", &[]),
-                    format!("{}  ›", snap.display_model()), false, false, 38.0);
-                add(None, lang::tr("Global hotkeys", &[]), String::new(), false, false, 21.0);
+                let zh = lang::code() == "zh";
+                add(&mut rows, &mut y, Some(Models), lang::tr("Models and providers", &[]),
+                    format!("{}  ›", snap.display_model()), false, false, false, 32.0, 3.0);
+                add(&mut rows, &mut y, None, if zh { "语音识别后端".into() } else { "Speech recognition backend".into() },
+                    String::new(), false, false, false, 19.0, 2.0);
+                let seg_w = viewport.w / 4.0;
+                let seg_h = 28.0;
+                asr_segs = Some([
+                    (crate::settings::AsrBackend::XAsrStream, RectF { x: viewport.x, y, w: seg_w, h: seg_h }),
+                    (crate::settings::AsrBackend::XAsrOffline, RectF { x: viewport.x + seg_w, y, w: seg_w, h: seg_h }),
+                    (crate::settings::AsrBackend::Qwen3Torch, RectF { x: viewport.x + seg_w * 2.0, y, w: seg_w, h: seg_h }),
+                    (crate::settings::AsrBackend::CustomApi, RectF { x: viewport.x + seg_w * 3.0, y, w: seg_w, h: seg_h }),
+                ]);
+                y += seg_h + 3.0;
+                let (asr_info, asr_cta) = if snap.asr_backend == crate::settings::AsrBackend::CustomApi {
+                    (
+                        custom_stt_summary(&snap.custom_stt_url, &snap.custom_stt_model, &snap.custom_stt_key),
+                        if zh { "配置 ›".into() } else { "Configure ›".into() },
+                    )
+                } else {
+                    (
+                        snap.asr_backend.description().to_string(),
+                        if zh { "自定义 API ›".into() } else { "Custom API ›".into() },
+                    )
+                };
+                add(&mut rows, &mut y, Some(ConfigureCustomStt), asr_info, asr_cta, false, false, true, 24.0, 4.0);
+                add(&mut rows, &mut y, None, lang::tr("Global hotkeys", &[]), String::new(), false, false, false, 19.0, 2.0);
                 for action in [HotkeyAction::Listen, HotkeyAction::AlwaysListen, HotkeyAction::Stop,
                     HotkeyAction::Quick, HotkeyAction::Panel] {
                     let ok = snap.available[action as usize];
@@ -341,45 +396,86 @@ impl SettingsLayout {
                         else if snap.hotkeys.parsed(action).ok().and_then(|spec| snap.hotkeys.conflict_for(action, spec)).is_some() {
                             lang::tr("Conflict", &[])
                         } else { lang::tr("Unavailable", &[]) };
-                    add(Some(Hotkey(action)), hotkey_label(action),
-                        format!("{}    {}", snap.hotkeys.get(action), state), false, !ok, 29.0);
+                    add(&mut rows, &mut y, Some(Hotkey(action)), hotkey_label(action),
+                        format!("{}  ·  {}", crate::island::ascii::hotkey_badge(snap.hotkeys.get(action)), state), false, !ok, false, 24.0, 3.0);
                 }
-                add(Some(ResetHotkeys), lang::tr("Reset global hotkeys to defaults", &[]),
-                    "↺".into(), false, false, 29.0);
-                add(None, lang::tr("Island and workspace", &[]), String::new(), false, false, 21.0);
-                add(Some(ToggleIsland), lang::tr("Show top island", &[]), String::new(), snap.island_shown, false, 30.0);
-                add(Some(TogglePanel), lang::tr("Show chat history", &[]), String::new(), snap.panel_shown, false, 30.0);
-                add(Some(ResetPosition), lang::tr("Move island to top center", &[]), "↑".into(), false, false, 30.0);
+                add(&mut rows, &mut y, Some(ResetHotkeys), lang::tr("Reset global hotkeys to defaults", &[]),
+                    "↺".into(), false, false, false, 24.0, 4.0);
+                add(&mut rows, &mut y, None, lang::tr("Island and workspace", &[]), String::new(), false, false, false, 19.0, 2.0);
+                add(&mut rows, &mut y, Some(ToggleIsland), lang::tr("Show top island", &[]), String::new(), snap.island_shown, false, false, 25.0, 3.0);
+                add(&mut rows, &mut y, Some(TogglePanel), lang::tr("Show chat history", &[]), String::new(), snap.panel_shown, false, false, 25.0, 3.0);
+                add(&mut rows, &mut y, Some(ResetPosition), lang::tr("Move island to top center", &[]), "↑".into(), false, false, false, 25.0, 3.0);
+                let (upd_title, upd_detail) = match &snap.update_available {
+                    Some(ver) => (
+                        if zh { format!("发现新版本 {ver}") } else { format!("Update available: {ver}") },
+                        if zh { "一键升级  ›".into() } else { "Update now  ›".into() },
+                    ),
+                    None => (
+                        if zh { "检查更新".into() } else { "Check for updates".into() },
+                        format!("v{}  ›", env!("CARGO_PKG_VERSION")),
+                    ),
+                };
+                add(&mut rows, &mut y, Some(CheckUpdate), upd_title, upd_detail, false, false, false, 25.0, 3.0);
             }
             HubPage::Models => {
                 let entries = snap.entries().unwrap_or_default();
                 if entries.is_empty() {
-                    add(None, snap.display_model(), String::new(), false, false, 32.0);
+                    add(&mut rows, &mut y, None, snap.display_model(), String::new(), false, false, false, 32.0, 4.0);
                 }
                 for (i, entry) in entries.iter().enumerate() {
                     match entry {
                         Entry::Sub { title, checked, .. } =>
-                            add(Some(Model(i)), title.clone(), "›".into(), *checked, false, 36.0),
+                            add(&mut rows, &mut y, Some(Model(i)), crate::island::ascii::rebrand(title), "›".into(), *checked, false, false, 36.0, 4.0),
                         Entry::Item { title, checked, act } =>
-                            add(act.as_ref().map(|_| Model(i)), title.clone(), String::new(), *checked, false, 34.0),
+                            add(&mut rows, &mut y, act.as_ref().map(|_| Model(i)), crate::island::ascii::rebrand(title), String::new(), *checked, false, false, 34.0, 4.0),
                         Entry::Header(t) | Entry::Text { text: t, .. } =>
-                            add(None, t.clone(), String::new(), false, false, 26.0),
-                        Entry::Separator => add(None, String::new(), String::new(), false, false, 6.0),
+                            add(&mut rows, &mut y, None, crate::island::ascii::rebrand(t), String::new(), false, false, false, 26.0, 4.0),
+                        Entry::Separator => add(&mut rows, &mut y, None, String::new(), String::new(), false, false, false, 6.0, 4.0),
                     }
                 }
             }
             HubPage::Main => {}
         }
-        let max_scroll = (y - 4.0 - viewport.y - viewport.h).max(0.0);
-        let offset = snap.nav.scroll.clamp(0.0, max_scroll);
-        for row in &mut rows { row.rect.y -= offset; }
-        Self { back, close, viewport, rows, max_scroll, offset }
+        let mut layout = Self { back, close, viewport, asr_segs, rows, max_scroll: 0.0, offset: 0.0 };
+        layout.resize(width, height, snap.nav.scroll);
+        layout
+    }
+
+    /// During spring transitions only geometry changes. Keep translated rows intact.
+    pub fn resize(&mut self, width: f64, height: f64, scroll: f64) {
+        self.close = HubLayout::compute(width).close_btn;
+        self.viewport.w = (width - 32.0).max(1.0);
+        self.viewport.h = (height - 60.0).max(0.0);
+        let content = self.rows.last().map_or(0.0, |r| r.rect.y + r.rect.h + self.offset - self.viewport.y);
+        self.max_scroll = (content - self.viewport.h).max(0.0);
+        let offset = scroll.clamp(0.0, self.max_scroll);
+        let dy = self.offset - offset;
+        for row in &mut self.rows {
+            row.rect.y += dy;
+            row.rect.w = self.viewport.w;
+        }
+        if let Some(segs) = &mut self.asr_segs {
+            let seg_w = self.viewport.w / 4.0;
+            for (idx, (_, r)) in segs.iter_mut().enumerate() {
+                r.x = self.viewport.x + seg_w * idx as f64;
+                r.y += dy;
+                r.w = seg_w;
+            }
+        }
+        self.offset = offset;
     }
 
     pub fn hit_test(&self, x: f64, y: f64) -> Option<HubHit> {
         if self.back.contains(x, y) { return Some(HubHit::Back); }
         if self.close.contains(x, y) { return Some(HubHit::Close); }
         if !self.viewport.contains(x, y) { return None; }
+        if let Some(segs) = &self.asr_segs {
+            for (backend, r) in segs {
+                if r.contains(x, y) {
+                    return Some(HubHit::AsrBackend(*backend));
+                }
+            }
+        }
         self.rows.iter().find(|r| r.rect.contains(x, y)).and_then(|r| r.hit)
     }
 }
@@ -392,9 +488,12 @@ pub enum HubHit {
     Back,
     Models,
     Model(usize),
+    AsrBackend(AsrBackend),
+    ConfigureCustomStt,
     ResetHotkeys,
     ToggleIsland,
     ResetPosition,
+    CheckUpdate,
     Reasoning(ReasoningLevel),
     FastToggle,
     AlwaysToggle,
@@ -410,9 +509,12 @@ pub enum HubHit {
 pub enum HubAction {
     Close,
     Navigate(HubHit),
+    SetAsrBackend(AsrBackend),
+    ConfigureCustomStt,
     ResetHotkeys,
     ToggleIsland,
     ResetPosition,
+    CheckUpdate,
     PostInbox(Json),
     ToggleAlways,
     SetMouseGuard(MouseGuard),
@@ -453,9 +555,12 @@ pub fn action_for_hit(hit: HubHit, snap: &HubSnapshot) -> HubAction {
     match hit {
         HubHit::Close => HubAction::Close,
         HubHit::MoreMenu | HubHit::Back | HubHit::Models | HubHit::Model(_) => HubAction::Navigate(hit),
+        HubHit::AsrBackend(backend) => HubAction::SetAsrBackend(backend),
+        HubHit::ConfigureCustomStt => HubAction::ConfigureCustomStt,
         HubHit::ResetHotkeys => HubAction::ResetHotkeys,
         HubHit::ToggleIsland => HubAction::ToggleIsland,
         HubHit::ResetPosition => HubAction::ResetPosition,
+        HubHit::CheckUpdate => HubAction::CheckUpdate,
         HubHit::Reasoning(level) => HubAction::PostInbox(reasoning_event(&snap.provider_id, level)),
         HubHit::FastToggle => HubAction::PostInbox(fast_event(&snap.provider_id, !snap.fast)),
         HubHit::AlwaysToggle => HubAction::ToggleAlways,
@@ -510,7 +615,7 @@ impl HubLayout {
 
         // Section 1: Brain card
         let brain_y = 48.0;
-        let brain_h = 118.0;
+        let brain_h = 126.0;
         let brain_card = RectF {
             x: pad,
             y: brain_y,
@@ -518,7 +623,7 @@ impl HubLayout {
             h: brain_h,
         };
         let card_pad = 12.0;
-        let seg_y = brain_y + 72.0;
+        let seg_y = brain_y + 80.0;
         let seg_h = 30.0;
         let fast_w = 82.0;
         let seg_gap = 8.0;
@@ -579,7 +684,7 @@ impl HubLayout {
         };
         let always_key = RectF { x: always_toggle.x + always_toggle.w + 8.0, ..always_toggle };
 
-        let guard_y = ctrl_y + 70.0;
+        let guard_y = ctrl_y + 76.0;
         let guard_w = (inner_w - card_pad * 2.0) / 3.0;
         let guard_segs = [
             (
@@ -613,8 +718,8 @@ impl HubLayout {
 
         // 2x2 grid of hotkey recorder pills
         let guard_hint = RectF { x: pad + card_pad, y: guard_y + 32.0, w: guard_w * 3.0, h: 18.0 };
-        let hotkey_hint = RectF { y: guard_hint.y + 25.0, ..guard_hint };
-        let hk_y0 = hotkey_hint.y + 23.0;
+        let hotkey_hint = RectF { y: guard_hint.y + 28.0, ..guard_hint };
+        let hk_y0 = hotkey_hint.y + 26.0;
         let hk_gap_x = 8.0;
         let hk_gap_y = 8.0;
         let hk_col_w = (inner_w - card_pad * 2.0 - hk_gap_x) * 0.5;

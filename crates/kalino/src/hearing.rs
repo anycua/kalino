@@ -38,14 +38,13 @@ const TELLS_EVERY: Duration = Duration::from_millis(250);    // between two word
 
 /// What there is to do without a voice, for the user.
 pub fn typing() -> String {
-    tr("To type instead: kalino --no-mic \"open the calculator\"", &[])
+    tr("To type instead: skyvox --no-mic \"open the calculator\"", &[])
 }
 
-/// That this install hears nobody, and what there is to do, for the user (Python's words, whose kalino-hear is these
-/// ears in a program of their own).
+/// That this install hears nobody, and what there is to do, for the user.
 pub fn no_ears() -> String {
-    tr("This install has no speech recognition (kalino-hear): install kalino again (from source without Rust: \
-        kalino[ears]).", &[]) + "\n" + &typing()
+    tr("This install has no speech recognition (skyvox-hear): install skyvox again (from source without Rust: \
+        skyvox[ears]).", &[]) + "\n" + &typing()
 }
 
 /// Why there are no ears here, for the user; empty when there are. The ears need ONNX Runtime's library, as it is or
@@ -66,14 +65,14 @@ pub fn did_not_come(why: &str) -> String {
         }
     }
     let first = match hosts[..] {
-        [] => return tr("The voice models did not come ({error}). Run kalino again to go on from there.",
+        [] => return tr("The voice models did not come ({error}). Run skyvox again to go on from there.",
                         &[("error", why)]) + "\n" + &typing(),
         [host] => tr("The voice models did not come: {host} cannot be reached.", &[("host", host)]),
         [host, other, ..] => tr("The voice models did not come: neither {host} nor {other} can be reached.",
                                 &[("host", host), ("other", other)]),
     };
     let hint = tr("To go through a proxy, set HTTPS_PROXY to its address; to use another mirror of huggingface.co, set HF_ENDPOINT to its address.", &[]);
-    [first, tr("Once the network is back, run kalino again: what has come already stays.", &[]), hint, typing()]
+    [first, tr("Once the network is back, run skyvox again: what has come already stays.", &[]), hint, typing()]
         .join("\n")
 }
 
@@ -599,7 +598,6 @@ pub fn load(threads: usize, coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears
 
 #[cfg(not(feature = "stand-in-ears"))]
 pub fn load_with(threads: usize, coming: &Coming, wanted: &Wanted, local: &LocalAsr, stt: &Config) -> Result<Arc<Ears>, String> {
-    use kalino_voice::asr::Spoken;
     use kalino_voice::endpoint::Judge;
     use kalino_voice::gateway::{Recognizer, Take};
     use kalino_voice::listen::{Listener, LocalJudge};
@@ -621,12 +619,13 @@ pub fn load_with(threads: usize, coming: &Coming, wanted: &Wanted, local: &Local
             Ok(Arc::new(OpenAiSttTake::new(&config, context, language)?) as Arc<dyn Take>)
         })
     } else {
-        let model = Arc::new(local.load(threads).map_err(|why| did_not_start(&why))?);
+        let model = local.load_model(threads).map_err(|why| did_not_start(&why))?;
         let warmup = model.clone();
-        std::thread::spawn(move || warmup.warmup_gpu());
-        Box::new(move |context, language| {
-            Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
-        })
+        std::thread::spawn(move || warmup.warmup());
+        if matches!(model, kalino_voice::hear::LocalModel::Zipformer(_)) {
+            eprintln!("ASR engine=zipformer2 threads={threads}");
+        }
+        Box::new(move |context, language| model.start(context, language))
     };
     still()?;
     let judges = Box::new(move || Box::new(LocalJudge::new(listener.clone())) as Box<dyn Judge>);
@@ -667,7 +666,7 @@ pub fn hear_with(host: &str, port: &str, threads: &str, local: &LocalAsr) -> i32
     match served(&host, port, threads.parse().unwrap_or_else(|_| kalino_voice::hear::default_threads()).max(1), local) {
         Ok(()) => 0,
         Err(why) => {
-            eprintln!("kalino-hear: {why}");
+            eprintln!("skyvox-hear: {why}");
             1
         }
     }

@@ -1,10 +1,10 @@
 # Windows 本地语音与工具
 
-`kalino start` 默认使用 Qwen3-ASR 0.6B。首次选择 1.7B 时会下载约 2.4 GB，包括外置解码权重。两个预设都支持 `--voice-model-dir PATH`，目录需包含 sherpa-onnx 格式的前端、编码器、解码器、配套外置权重和 tokenizer。
+`skyvox start` 默认使用 Qwen3-ASR 0.6B。首次选择 1.7B 时会下载约 2.4 GB，包括外置解码权重。两个预设都支持 `--voice-model-dir PATH`，目录需包含 sherpa-onnx 格式的前端、编码器、解码器、配套外置权重和 tokenizer，或流式/离线 Zipformer2（X-ASR）ONNX 文件与 `tokens.txt`。
 
 ```powershell
-kalino start --voice-preset qwen3-1.7b --voice-device directml --voice-decoder-device cpu --hotwords GitHub,PowerShell,DirectML
-kalino start --voice-preset qwen3-0.6b --threads 6 --no-cua
+skyvox start --voice-preset qwen3-1.7b --voice-device directml --voice-decoder-device cpu --hotwords GitHub,PowerShell,DirectML
+skyvox start --voice-preset qwen3-0.6b --threads 6 --no-cua
 ```
 
 默认 CPU 线程数取逻辑并行度，限制在 4 至 8。设置 `KALINO_VOICE_METRICS=1` 可在标准错误中查看模型实际后端与各阶段耗时。加速后端初始化失败会回退到 CPU。选择 CUDA 需要带 CUDA 特性的构建。
@@ -37,7 +37,7 @@ kalino start --voice-preset qwen3-0.6b --threads 6 --no-cua
 
 ## MCP 外部工具接入（`mcp.json`）
 
-Windows 本机的 `kalino start` 启动时读取一次 `%USERPROFILE%\.config\kalino\mcp.json`。设置了 `XDG_CONFIG_HOME` 时使用其下的 `kalino\mcp.json`。可用 `kalino start --mcp-config "D:\Kalino\mcp.json"` 指定文件，或用 `kalino start --no-mcp` 完全禁用。远程桌面和 OSWorld 的 `kalino live` 会话不会获得本机工具。
+Windows 本机的 `skyvox start` 启动时读取一次 `%USERPROFILE%\.config\skyvox\mcp.json`（首次访问时若尚无 `skyvox` 目录会自动无损复制旧 `kalino` 目录配置）。设置了 `XDG_CONFIG_HOME` 时使用其下的 `skyvox\mcp.json`。可用 `skyvox start --mcp-config "D:\SkyVox\mcp.json"` 指定文件，或用 `skyvox start --no-mcp` 完全禁用。远程桌面和 OSWorld 的 `skyvox live` 会话不会获得本机工具。
 
 下面的命令和端口仅供示例。请先确认已安装的命令路径、实际工具名和本机服务监听地址。只加载自己信任的配置，发现工具时就可能启动其中的程序。
 

@@ -15,13 +15,25 @@ pub fn fail(why: &str) -> ! {
     std::process::exit(2);
 }
 
-/// Where the core looks for the token (agent_token in crates/base/src/places.rs): ~/.config/kalino/agent.token.
+/// Where the core looks for the token (agent_token in crates/base/src/places.rs): ~/.config/skyvox/agent.token.
+/// If the target file does not exist yet while the legacy ~/.config/kalino/agent.token exists, copies it without
+/// modifying or deleting the legacy directory.
 fn token_file() -> PathBuf {
     let config = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
         PathBuf::from(home).join(".config")
     });
-    config.join("kalino").join("agent.token")
+    let target = config.join("skyvox").join("agent.token");
+    if !target.exists() {
+        let legacy = config.join("kalino").join("agent.token");
+        if legacy.is_file() {
+            if let Some(dir) = target.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::copy(&legacy, &target);
+        }
+    }
+    target
 }
 
 /// 24 bytes from the operating system, encoded as hex for the bearer header.
@@ -106,7 +118,7 @@ pub fn start(real_desktop: impl FnOnce() -> Arc<dyn Desktop>, log: fn(&str),
             "--pipe" => return pipe(args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| fail("--pipe needs a port"))),
             "-h" | "--help" => {
                 let extra = if allow_no_token { " | --no-token" } else { "" };
-                println!("kalino-agent [--port {PORT}] [--token-file PATH | --token T{extra}] [--keys] [--fake] | --pipe PORT");
+                println!("skyvox-agent [--port {PORT}] [--token-file PATH | --token T{extra}] [--keys] [--fake] | --pipe PORT");
                 return;
             }
             _ => fail(&format!("unknown argument {a}")),
@@ -123,7 +135,7 @@ pub fn start(real_desktop: impl FnOnce() -> Arc<dyn Desktop>, log: fn(&str),
     let handler = agent.clone();
     let server = Server::bind(port, &token, Arc::new(move |r| handler.handle(r)))
         .unwrap_or_else(|e| fail(&format!("cannot listen on 127.0.0.1:{port}: {e}")));
-    let line = format!("kalino-agent {} on 127.0.0.1:{}", VERSION, server.port());
+    let line = format!("skyvox-agent {} on 127.0.0.1:{}", VERSION, server.port());
     log(&line);
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{line}");

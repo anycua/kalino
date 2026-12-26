@@ -25,14 +25,14 @@ use crate::hotkey::{
 };
 use crate::island::approval::ApprovalCard;
 use crate::island::hub::{HubAction, HubSnapshot};
-use crate::island::tokens::{ACCENT_APPROVE, ACCENT_THINK};
+use crate::island::tokens::{ACCENT_APPROVE, ACCENT_THINK, BG_OBSIDIAN, TEXT_PRIMARY};
 use crate::island::ThinkingMeta;
 use crate::keys;
 use crate::lang;
 use crate::model_menu::{self, Act, Entry};
 use crate::motion::{MotionGuard, MotionOutcome, MouseGuard};
 use crate::pose;
-use crate::settings::Settings;
+use crate::settings::{AsrBackend, Settings};
 use crate::tray::{Look, TrayMark};
 use crate::wire::{epoch, monotonic, Json};
 use serde_json::{json, Value};
@@ -143,6 +143,8 @@ pub struct Ui {
     keyboard_thread: AtomicU32,
     settings: Mutex<Settings>,
     status: Mutex<(Json, Arc<Vec<Entry>>)>, // one immutable menu tree per provider update
+    update_available: Mutex<Option<String>>,
+    update_checking: AtomicBool,
     keys_watched: AtomicBool,
     tray: AtomicIsize,
     overlay: AtomicIsize,
@@ -192,6 +194,8 @@ pub fn init(
         keyboard_thread: AtomicU32::new(0),
         settings: Mutex::new(settings),
         status: Mutex::new((Json::new(), Arc::new(model_menu::entries(&Json::new())))),
+        update_available: Mutex::new(None),
+        update_checking: AtomicBool::new(false),
         keys_watched: AtomicBool::new(false),
         tray: AtomicIsize::new(0),
         overlay: AtomicIsize::new(0),
@@ -495,14 +499,26 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
         None => (false, false, false, false, 0.0),
     };
     let hub = hub_open.then(|| {
-        let (mouse_guard, hotkeys) = {
+        let (mouse_guard, hotkeys, asr_backend, custom_stt_url, custom_stt_model, custom_stt_key) = {
             let st = u.settings.lock().unwrap();
-            (st.mouse_guard, st.hotkeys.clone())
+            (
+                st.mouse_guard,
+                st.hotkeys.clone(),
+                st.asr_backend,
+                st.custom_stt_url.clone(),
+                st.custom_stt_model.clone(),
+                st.custom_stt_key.clone(),
+            )
         };
         let providers = u.status.lock().unwrap();
         let mut snap = HubSnapshot::from_cached(
             &providers.0, providers.1.clone(), connected, always, listening, mouse_guard, hotkeys, panel::shown(),
         );
+        snap.asr_backend = asr_backend;
+        snap.custom_stt_url = custom_stt_url;
+        snap.custom_stt_model = custom_stt_model;
+        snap.custom_stt_key = custom_stt_key;
+        snap.update_available = u.update_available.lock().unwrap().clone();
         snap.island_shown = island::enabled();
         let active = super::hotkey::bindings();
         snap.available = HotkeyAction::ALL.map(|a| hook_active() && active.get(a).is_some());
@@ -526,7 +542,7 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
     }
 }
 
-/// Event-driven screen-space HUD renderer (2dp rounded target frame, click ripple ring,
+/// Event-driven screen-space HUD renderer (2dp target frame, click ripple ring,
 /// amber approval highlight, 80ms takeover fade-out; completely silent with timer killed when idle).
 fn render(hwnd: HWND) {
     let u = ui();
@@ -641,14 +657,14 @@ fn render(hwnd: HWND) {
         px.fill(0);
         let k = |v: f64| (v * s).round() as i32;
         if !line.is_empty() {
-            let size = k(15.0);
-            let mut text = line.clone();
+            let size = k(16.0);
+            let mut text = format!("[ SYS ]  {}", crate::island::ascii::rebrand(&line));
             while text_width(&text, size) > w * 4 / 5 && text.chars().count() > 2 {
                 text = text.chars().take(text.chars().count() - 2).collect::<String>() + "…";
                 text = text.replacen("……", "…", 1);
             }
             if let Some(l) = lettered(&text, size, (k(12.0), k(6.0))) {
-                lay(px, w, h, &l, (w - l.w) / 2, k(36.0), k(8.0));
+                lay(px, w, h, &l, (w - l.w) / 2, k(36.0), k(2.0));
             }
         }
         let mut caption_top: Option<i32> = None;
@@ -663,39 +679,52 @@ fn render(hwnd: HWND) {
             if cut {
                 text = format!("…{text}");
             }
-            if let Some(l) = lettered(&text, size, (k(16.0), k(8.0))) {
+            if let Some(l) = lettered(&format!(">_  {text}"), size, (k(16.0), k(8.0))) {
                 let y = h - k(90.0) - l.h;
                 caption_top = Some(y);
-                lay(px, w, h, &l, (w - l.w) / 2, y, k(10.0));
+                lay(px, w, h, &l, (w - l.w) / 2, y, k(2.0));
             }
         }
         if let Some(bf) = bubble_frame {
             let max_text_w = (w * 3 / 5).min(k(560.0)).max(k(180.0));
-            let font_px = k(15.0);
+            let font_px = k(16.0);
             if let Some(words) = Gdi.wrapped(&bf.text, font_px, max_text_w, false) {
                 let (padx, pady) = (k(16.0), k(10.0));
-                let bw = words.w + padx * 2;
-                let bh = words.h + pady * 2;
+                let bw = words.w.max(k(98.0)) + padx * 2;
+                let head = k(24.0);
+                let bh = words.h + pady * 2 + head;
                 let bx = (w - bw) / 2;
                 let by = match caption_top {
                     Some(cap_y) => (cap_y - k(14.0) - bh).max(k(72.0)),
                     None => (h - k(90.0) - bh).max(k(72.0)),
                 };
-                fill(px, w, h, (bx, by, bw, bh), k(12.0), (22, 24, 28), 0.82 * bf.alpha);
-                tint_alpha(px, w, h, &words, bx + padx, by + pady, (255, 255, 255), bf.alpha);
+                fill(px, w, h, (bx, by, bw, bh), k(2.0), BG_OBSIDIAN, 0.98 * bf.alpha);
+                if let Some(tag) = Gdi.mono("[ SKYVOX ]", k(14.0)) {
+                    tint_alpha(px, w, h, &tag, bx + padx, by + pady, ACCENT_THINK, bf.alpha);
+                }
+                tint_alpha(px, w, h, &words, bx + padx, by + pady + head, TEXT_PRIMARY, bf.alpha);
             }
         }
 
         let hud_col = if approval_active { ACCENT_APPROVE } else { ACCENT_THINK };
-        // 2dp rounded target frame (blue during action, amber during inline approval)
+        // Dark keyline under the signal stays visible on white pages.
         if let Some([bx, by, bw, bh]) = target_box {
             let rx = k(bx);
             let ry = k(by);
             let rw = k(bw).max(4);
             let rh = k(bh).max(4);
-            let rad = k(6.0).min(rw / 2).min(rh / 2);
+            let rad = 0;
+            stroke(px, w, h, (rx - 1, ry - 1, rw + 2, rh + 2), rad, (3.5 * s).max(2.5), BG_OBSIDIAN, 0.78 * hud_alpha);
             fill(px, w, h, (rx, ry, rw, rh), rad, hud_col, 0.08 * hud_alpha);
             stroke(px, w, h, (rx, ry, rw, rh), rad, (2.0 * s).max(1.5), hud_col, 0.92 * hud_alpha);
+            if rw >= k(76.0) && ry >= k(22.0) {
+                let label = if approval_active { "[ ! GUARD ]" } else { "[ TARGET ]" };
+                if let Some(tag) = Gdi.mono(label, k(12.0)) {
+                    fill(px, w, h, (rx, ry - tag.h - k(4.0), tag.w + k(10.0), tag.h + k(4.0)), 0,
+                        BG_OBSIDIAN, 0.98 * hud_alpha);
+                    tint_alpha(px, w, h, &tag, rx + k(5.0), ry - tag.h - k(2.0), hud_col, hud_alpha);
+                }
+            }
         }
         // Expanding click ripple ring
         if let Some((x, y, prog)) = ring_info {
@@ -709,6 +738,95 @@ fn render(hwnd: HWND) {
 }
 
 // ------------------------------------------------------------------ the tray icon
+
+const SKYVOX_ICO: &[u8] = include_bytes!("../../../../assets/skyvox.ico");
+
+/// Load the closest-size frame from the embedded SkyVox V2 `.ico` (16..256 px).
+fn skyvox_tray_icon(size: i32) -> Option<HICON> {
+    if SKYVOX_ICO.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([SKYVOX_ICO[4], SKYVOX_ICO[5]]) as usize;
+    if count == 0 || SKYVOX_ICO.len() < 6 + count * 16 {
+        return None;
+    }
+    let target = size.clamp(16, 256);
+    let mut best: Option<(i32, usize, usize)> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = match SKYVOX_ICO[off] {
+            0 => 256,
+            v => v as i32,
+        };
+        let bytes_len = u32::from_le_bytes([
+            SKYVOX_ICO[off + 8],
+            SKYVOX_ICO[off + 9],
+            SKYVOX_ICO[off + 10],
+            SKYVOX_ICO[off + 11],
+        ]) as usize;
+        let data_off = u32::from_le_bytes([
+            SKYVOX_ICO[off + 12],
+            SKYVOX_ICO[off + 13],
+            SKYVOX_ICO[off + 14],
+            SKYVOX_ICO[off + 15],
+        ]) as usize;
+        if bytes_len == 0 || data_off.saturating_add(bytes_len) > SKYVOX_ICO.len() {
+            continue;
+        }
+        // Prefer exact match, else smallest frame >= target, else largest available.
+        let score = if w == target {
+            0
+        } else if w > target {
+            w - target
+        } else {
+            1000 + (target - w)
+        };
+        if best.map_or(true, |(b_score, _, _)| score < b_score) {
+            best = Some((score, data_off, bytes_len));
+        }
+    }
+    let (_, data_off, bytes_len) = best?;
+    let frame = &SKYVOX_ICO[data_off..data_off + bytes_len];
+    let h = unsafe {
+        CreateIconFromResourceEx(frame, true, 0x0003_0000, target, target, LR_DEFAULTCOLOR)
+    }
+    .ok()?;
+    (!h.is_invalid()).then_some(h)
+}
+
+/// Process-cached small and big SkyVox V2 icons (`ICON_SMALL` / `ICON_BIG`) decoded from `assets/skyvox.ico`.
+fn cached_window_icons() -> (Option<HICON>, Option<HICON>) {
+    static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    let &(small, big) = ICONS.get_or_init(|| {
+        let dpi = (scale() * 96.0).round() as u32;
+        let sm_sz = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
+        let lg_sz = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) }.max(32);
+        let sm = skyvox_tray_icon(sm_sz).map_or(0, |h| h.0 as isize);
+        let lg = skyvox_tray_icon(lg_sz).map_or(0, |h| h.0 as isize);
+        (sm, lg)
+    });
+    (
+        (small != 0).then(|| HICON(small as *mut _)),
+        (big != 0).then(|| HICON(big as *mut _)),
+    )
+}
+
+pub(crate) fn app_icon_big() -> Option<HICON> {
+    cached_window_icons().1
+}
+
+/// Attaches the embedded SkyVox V2 icon to a Win32 window for titlebar, taskbar and Alt+Tab parity.
+pub(crate) fn apply_window_icon(hwnd: HWND) {
+    let (small, big) = cached_window_icons();
+    unsafe {
+        if let Some(h) = small {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(h.0 as isize)));
+        }
+        if let Some(h) = big {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(h.0 as isize)));
+        }
+    }
+}
 
 /// An icon of `n` by `n` pixels, BGRA with the colour not multiplied by the alpha.
 fn icon(px: &[u8], n: i32) -> HICON {
@@ -787,6 +905,7 @@ struct Tray {
     mark: TrayMark,
     look: Look,
     icon: HICON,
+    icon_size: i32,
     due: f64,                       // when the mark is looked at next
 }
 
@@ -798,17 +917,36 @@ impl Tray {
     /// The mark as it stands now, handed to the taskbar when it looks different or its words (`tip`) are to change, and
     /// looked at again when it next may look different.
     fn show(&mut self, hwnd: HWND, how: NOTIFY_ICON_MESSAGE, tip: Option<&str>, heard: Option<f64>) {
-        let now = monotonic();
-        let made = self.mark.step(now, self.look, heard).map(|px| icon(px, self.look.size));
-        let rest = heard.map(|_| self.mark.rest(now));
-        self.due = rest.map_or(f64::INFINITY, |r| now + r);
-        unsafe {
-            match rest {
-                Some(r) => {
-                    SetTimer(Some(hwnd), MOVE, (r * 1000.0) as u32, None);
-                }
-                None => {
-                    let _ = KillTimer(Some(hwnd), MOVE);
+        let mut made: Option<HICON> = None;
+        let mut used_brand_icon = false;
+        if self.icon.is_invalid() || self.icon_size != self.look.size {
+            if let Some(h) = skyvox_tray_icon(self.look.size) {
+                made = Some(h);
+                self.icon_size = self.look.size;
+                used_brand_icon = true;
+            }
+        } else {
+            used_brand_icon = true;
+        }
+
+        if used_brand_icon {
+            self.due = f64::INFINITY;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), MOVE);
+            }
+        } else {
+            let now = monotonic();
+            made = self.mark.step(now, self.look, heard).map(|px| icon(px, self.look.size));
+            let rest = heard.map(|_| self.mark.rest(now));
+            self.due = rest.map_or(f64::INFINITY, |r| now + r);
+            unsafe {
+                match rest {
+                    Some(r) => {
+                        SetTimer(Some(hwnd), MOVE, (r * 1000.0) as u32, None);
+                    }
+                    None => {
+                        let _ = KillTimer(Some(hwnd), MOVE);
+                    }
                 }
             }
         }
@@ -867,10 +1005,15 @@ fn tray(hwnd: HWND, add: bool) {
                 mark: TrayMark::new((epoch() * 1e6) as u64),
                 look,
                 icon: HICON::default(),
+                icon_size: 0,
                 due: f64::INFINITY,
             });
             t.look = look;
-            let tip = lang::tr("Kalino: {line}", &[("line", &s.line())]);
+            let tip = if lang::code() == "zh" {
+                format!("SkyVox：{}", s.line())
+            } else {
+                format!("SkyVox: {}", s.line())
+            };
             t.show(hwnd, if add { NIM_ADD } else { NIM_MODIFY }, Some(&tip), heard(agent));
         }
         // Come in while the taskbar takes an icon (a message sent to this window is handled then): done after it.
@@ -1052,7 +1195,16 @@ fn handle_hub_action(action: HubAction) {
     let u = ui();
     match action {
         HubAction::Close | HubAction::Navigate(_) | HubAction::ResetPosition => {}
+        HubAction::SetAsrBackend(backend) => {
+            set_asr_backend(backend);
+            island::refresh();
+        }
+        HubAction::ConfigureCustomStt => {
+            configure_custom_stt(false);
+            island::refresh();
+        }
         HubAction::ToggleIsland => set_island_shown(!island::enabled()),
+        HubAction::CheckUpdate => trigger_update_or_check(),
         HubAction::ResetHotkeys => { reset_hotkeys(); island::refresh(); }
         HubAction::PostInbox(ev) => {
             // Optimistically mirror reasoning/speed into local provider status for instant Hub feedback.
@@ -1131,6 +1283,307 @@ fn set_mouse_guard(mode: MouseGuard) {
         MouseGuard::Strict => lang::tr("Strict", &[]),
     };
     caption(&lang::tr("Mouse guard: {mode}", &[("mode", &label)]));
+}
+
+fn spawn_asr_switcher(backend: AsrBackend) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let Some(script) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("Switch-SkyVox-ASR.ps1")))
+        .filter(|p| p.is_file())
+    else {
+        return false;
+    };
+
+    for shell in ["pwsh.exe", "powershell.exe"] {
+        let mut cmd = std::process::Command::new(shell);
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script)
+        .args(["-Mode", backend.cli_mode()])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        match cmd.spawn() {
+            Ok(_) => {
+                crate::place::log(&format!(
+                    "spawned {} via {shell} (-Mode {})",
+                    script.display(),
+                    backend.cli_mode()
+                ));
+                return true;
+            }
+            Err(e) => {
+                crate::place::log(&format!("failed to spawn {shell} for ASR switch: {e}"));
+            }
+        }
+    }
+    false
+}
+
+fn switch_asr_with_notice(backend: AsrBackend) {
+    let zh = lang::code() == "zh";
+    let status = match (backend, zh) {
+        (AsrBackend::Qwen3Torch, true) => "正在启动 Qwen3 GPU 服务…".to_string(),
+        (AsrBackend::Qwen3Torch, false) => "Starting Qwen3 GPU service…".to_string(),
+        (_, true) => format!("正在切换语音后端：{}…", backend.label()),
+        (_, false) => format!("Switching speech backend: {}…", backend.label()),
+    };
+    if spawn_asr_switcher(backend) {
+        caption(&status);
+    } else {
+        let fallback = if zh {
+            format!("已保存语音后端：{}，重启后生效", backend.label())
+        } else {
+            format!("Saved speech backend: {} (takes effect after restart)", backend.label())
+        };
+        caption(&fallback);
+    }
+}
+
+fn updater_script_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let script = exe.parent()?.join("Update-SkyVox.ps1");
+    script.is_file().then_some(script)
+}
+
+fn spawn_update_check(silent: bool) {
+    let u = ui();
+    if u.update_checking.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        struct ResetCheck;
+        impl Drop for ResetCheck {
+            fn drop(&mut self) {
+                ui().update_checking.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetCheck;
+        if silent {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        let Some(script) = updater_script_path() else {
+            if !silent {
+                let zh = lang::code() == "zh";
+                caption(if zh {
+                    "未找到更新脚本 Update-SkyVox.ps1"
+                } else {
+                    "Update-SkyVox.ps1 not found"
+                });
+            }
+            return;
+        };
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let current = env!("CARGO_PKG_VERSION");
+        let mut out = None;
+        for shell in ["pwsh.exe", "powershell.exe"] {
+            if let Ok(o) = std::process::Command::new(shell)
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+                .arg(&script)
+                .args(["-CheckOnly", "-CurrentVersion", current])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if o.status.success() {
+                    out = Some(String::from_utf8_lossy(&o.stdout).trim().to_string());
+                    break;
+                }
+            }
+        }
+        let zh = lang::code() == "zh";
+        let Some(raw) = out else {
+            if !silent {
+                caption(if zh { "检查更新失败，请检查网络连接" } else { "Update check failed" });
+            }
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            if !silent {
+                caption(if zh { "当前已是最新版本" } else { "SkyVox is up to date" });
+            }
+            return;
+        };
+        let has_update = val.get("has_update").and_then(Value::as_bool).unwrap_or(false);
+        let latest = val.get("latest").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if has_update && !latest.is_empty() {
+            *ui().update_available.lock().unwrap() = Some(latest.clone());
+            island::refresh();
+            caption(&if zh {
+                format!("发现新版本 {latest}（控制中心→更多设置可一键升级）")
+            } else {
+                format!("Update {latest} available in More settings")
+            });
+        } else {
+            *ui().update_available.lock().unwrap() = None;
+            island::refresh();
+            if !silent {
+                caption(&if zh {
+                    format!("当前已是最新版本 (v{current})")
+                } else {
+                    format!("SkyVox v{current} is up to date")
+                });
+            }
+        }
+    });
+}
+
+fn spawn_update_apply(version: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let Some(script) = updater_script_path() else {
+        return false;
+    };
+    for shell in ["pwsh.exe", "powershell.exe"] {
+        let mut cmd = std::process::Command::new(shell);
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+            .arg(&script)
+            .args(["-Apply", "-CurrentVersion", env!("CARGO_PKG_VERSION")])
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        if cmd.spawn().is_ok() {
+            crate::place::log(&format!("spawned update apply to {version} via {shell}"));
+            return true;
+        }
+    }
+    false
+}
+
+fn trigger_update_or_check() {
+    let pending = ui().update_available.lock().unwrap().clone();
+    let zh = lang::code() == "zh";
+    if let Some(ver) = pending {
+        if spawn_update_apply(&ver) {
+            caption(&if zh {
+                format!("正在下载并校验升级至 {ver}…")
+            } else {
+                format!("Downloading and verifying {ver}…")
+            });
+        } else {
+            caption(if zh {
+                "未找到更新脚本 Update-SkyVox.ps1"
+            } else {
+                "Update-SkyVox.ps1 not found"
+            });
+        }
+    } else {
+        caption(if zh { "正在检查新版本…" } else { "Checking for updates…" });
+        spawn_update_check(false);
+    }
+}
+
+fn set_asr_backend(backend: AsrBackend) {
+    let (current, has_custom_url) = {
+        let st = ui().settings.lock().unwrap();
+        (st.asr_backend, !st.custom_stt_url.trim().is_empty())
+    };
+    if backend == AsrBackend::CustomApi && !has_custom_url {
+        configure_custom_stt(true);
+        return;
+    }
+    if current == backend {
+        return;
+    }
+    set(|s| s.asr_backend = backend);
+    switch_asr_with_notice(backend);
+}
+
+fn configure_custom_stt(activate_on_save: bool) {
+    let zh = lang::code() == "zh";
+    let (cur_url, cur_model, cur_key, cur_backend) = {
+        let st = ui().settings.lock().unwrap();
+        (
+            st.custom_stt_url.clone(),
+            st.custom_stt_model.clone(),
+            st.custom_stt_key.clone(),
+            st.asr_backend,
+        )
+    };
+    let Some(url_raw) = super::ask::ask(&model_menu::Question {
+        heading: if zh { "自定义语音 API 地址" } else { "Custom speech API URL" }.into(),
+        note: if zh {
+            "例如 https://api.openai.com/v1 或 http://127.0.0.1:8000/v1"
+        } else {
+            "e.g. https://api.openai.com/v1 or http://127.0.0.1:8000/v1"
+        }
+        .into(),
+        value: cur_url.clone(),
+        secret: false,
+        choices: vec![],
+    }) else {
+        return;
+    };
+    let url = url_raw.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    let Some(model_raw) = super::ask::ask(&model_menu::Question {
+        heading: if zh { "自定义语音模型名（可选）" } else { "Custom speech model (optional)" }.into(),
+        note: if zh {
+            "例如 whisper-1 或留空沿用服务端默认模型"
+        } else {
+            "e.g. whisper-1, or leave blank for server default"
+        }
+        .into(),
+        value: cur_model,
+        secret: false,
+        choices: vec![],
+    }) else {
+        return;
+    };
+    let model = model_raw.trim().to_string();
+    let key_note = if cur_key.is_empty() {
+        if zh {
+            "可选，本地免鉴权接口可直接留空"
+        } else {
+            "Optional; leave empty for local unauthenticated servers"
+        }
+    } else if zh {
+        "已保存密钥；留空保留原密钥，输入新值可覆盖"
+    } else {
+        "Key saved; leave blank to keep current key, or enter a new one"
+    };
+    let Some(key_raw) = super::ask::ask(&model_menu::Question {
+        heading: if zh { "自定义语音 API Key（可选）" } else { "Custom speech API key (optional)" }.into(),
+        note: key_note.into(),
+        value: String::new(),
+        secret: true,
+        choices: vec![],
+    }) else {
+        return;
+    };
+    let next_key = if key_raw.trim().is_empty() {
+        cur_key
+    } else {
+        key_raw.trim().to_string()
+    };
+
+    let should_activate = activate_on_save || cur_backend == AsrBackend::CustomApi;
+    set(|s| {
+        s.custom_stt_url = url;
+        s.custom_stt_model = model;
+        s.custom_stt_key = next_key;
+        if should_activate {
+            s.asr_backend = AsrBackend::CustomApi;
+        }
+    });
+    if should_activate {
+        switch_asr_with_notice(AsrBackend::CustomApi);
+    } else {
+        caption(if zh {
+            "已保存自定义语音 API 配置"
+        } else {
+            "Saved custom speech API configuration"
+        });
+    }
 }
 
 fn hotkey_action_title(action: HotkeyAction) -> String {
@@ -1329,7 +1782,7 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
             add(MF_STRING, ID_RESET_TRIGGER, &lang::tr("Reset the shortcut to Right Ctrl", &[]));
             add(MF_SEPARATOR, 0, "");
         }
-        add(MF_STRING, ID_QUIT, &lang::tr("Quit Kalino", &[]));
+        add(MF_STRING, ID_QUIT, if lang::code() == "zh" { "退出 SkyVox" } else { "Quit SkyVox" });
         let p = match anchor {
             Some((x, y)) => POINT { x, y },
             None => {
@@ -1562,7 +2015,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
 // Keep the hook pump independent of settings IO, modal dialogs and tray drawing.
 fn start_keyboard(keys: bool) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
-    let started = std::thread::Builder::new().name("kalino-keys".into()).spawn(move || unsafe {
+    let started = std::thread::Builder::new().name("skyvox-keys".into()).spawn(move || unsafe {
         let u = ui();
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
@@ -1915,10 +2368,20 @@ pub fn cleanup_before_exit() {
 fn window(class: PCWSTR, proc_: WNDPROC, ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, size: (i32, i32)) -> HWND {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let wc = WNDCLASSW { lpfnWndProc: proc_, hInstance: instance, lpszClassName: class, ..Default::default() };
+        let wc = WNDCLASSW {
+            lpfnWndProc: proc_,
+            hInstance: instance,
+            lpszClassName: class,
+            hIcon: app_icon_big().unwrap_or_default(),
+            ..Default::default()
+        };
         RegisterClassW(&wc);
-        CreateWindowExW(ex, class, w!("Kalino"), style, 0, 0, size.0, size.1, None, None, Some(instance), None)
-            .unwrap_or_default()
+        let hwnd = CreateWindowExW(ex, class, w!("SkyVox"), style, 0, 0, size.0, size.1, None, None, Some(instance), None)
+            .unwrap_or_default();
+        if !hwnd.is_invalid() {
+            apply_window_icon(hwnd);
+        }
+        hwnd
     }
 }
 
@@ -1930,15 +2393,16 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
     agent.ear.set_always(u.settings.lock().unwrap().hears_always());
     let (w, h) = pixels();
     let overlay = window(
-        w!("KalinoOverlay"),
+        w!("SkyVoxOverlay"),
         Some(overlay_proc),
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         WS_POPUP,
         (w, h),
     );
-    let tray_window = window(w!("KalinoTray"), Some(tray_proc), WINDOW_EX_STYLE(0), WS_OVERLAPPED, (0, 0));
+    let tray_window = window(w!("SkyVoxTray"), Some(tray_proc), WINDOW_EX_STYLE(0), WS_OVERLAPPED, (0, 0));
     u.overlay.store(overlay.0 as isize, Ordering::SeqCst);
     u.tray.store(tray_window.0 as isize, Ordering::SeqCst);
+    spawn_update_check(true);
     unsafe {
         if let Err(e) = SetWindowDisplayAffinity(overlay, WDA_EXCLUDEFROMCAPTURE) {
             crate::place::log(&format!("the overlay may show in the pictures: {e}"));

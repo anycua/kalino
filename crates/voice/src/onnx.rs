@@ -8,6 +8,7 @@ use ort::environment::Environment;
 use ort::ep::CPU;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{RunOptions, Session, SessionInputValue, SessionOutputs};
+use ort::value::TensorElementType;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::env;
@@ -110,8 +111,8 @@ pub fn unpack(xz: &Path, cache: &Path) -> Result<PathBuf, String> {
         return Ok(lib);
     }
     let folder = lib.parent().unwrap_or(cache).to_path_buf();
-    let unwritable = |e: io::Error| format!("ONNX Runtime cannot be unpacked into {} ({e}): kalino keeps it there from \
-                                             its first start on. Let kalino write there, or name another folder in \
+    let unwritable = |e: io::Error| format!("ONNX Runtime cannot be unpacked into {} ({e}): skyvox keeps it there from \
+                                             its first start on. Let skyvox write there, or name another folder in \
                                              XDG_CACHE_HOME.", folder.display());
     fs::create_dir_all(&folder).map_err(unwritable)?;
     let mut data = Vec::new();
@@ -172,12 +173,12 @@ fn ready() -> Result<PathBuf, String> {
     }
 }
 
-fn environment() -> Result<&'static Environment, String> {
+pub fn environment() -> Result<&'static Environment, String> {
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     ENV.get_or_init(|| {
         let lib = ready()?;
         let builder = ort::init_from(&lib).map_err(|e| format!("ONNX Runtime ({}): {e}", lib.display()))?;
-        builder.with_name("kalino-voice").build().map_err(|e| e.to_string())
+        builder.with_name("skyvox-voice").build().map_err(|e| e.to_string())
     }).as_ref().map_err(Clone::clone)
 }
 
@@ -227,6 +228,34 @@ impl ExecutionBackend {
     }
 }
 
+/// Element type of an ONNX tensor input or output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElemType {
+    F32,
+    I64,
+    I32,
+    Other,
+}
+
+impl ElemType {
+    fn from_ort(ty: Option<TensorElementType>) -> Self {
+        match ty {
+            Some(TensorElementType::Float32) => Self::F32,
+            Some(TensorElementType::Int64) => Self::I64,
+            Some(TensorElementType::Int32) => Self::I32,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Name, shape (-1 for dynamic dimensions), and element type of a session tensor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputSpec {
+    pub name: String,
+    pub shape: Vec<i64>,
+    pub elem: ElemType,
+}
+
 /// A session, run by one caller at a time, with its inputs' and outputs' names and shapes (-1 for a size the graph
 /// leaves open).
 pub struct Net {
@@ -234,6 +263,8 @@ pub struct Net {
     session: Mutex<Session>,
     pub inputs: Vec<(String, Vec<i64>)>,
     pub outputs: Vec<(String, Vec<i64>)>,
+    input_specs: Vec<InputSpec>,
+    output_specs: Vec<InputSpec>,
 }
 
 /// The graph optimizations a session is opened with, the first whose kernels the library has: all of them; all but
@@ -339,12 +370,33 @@ impl Net {
             }
             Err(why) => return Err(why),
         };
-        let named = |o: &ort::value::Outlet| {
-            (o.name().to_string(), o.dtype().tensor_shape().map(|s| s.iter().copied().collect()).unwrap_or_default())
+        let spec = |o: &ort::value::Outlet| InputSpec {
+            name: o.name().to_string(),
+            shape: o.dtype().tensor_shape().map(|s| s.iter().copied().collect()).unwrap_or_default(),
+            elem: ElemType::from_ort(o.dtype().tensor_type()),
         };
-        let inputs = session.inputs().iter().map(named).collect();
-        let outputs = session.outputs().iter().map(named).collect();
-        Ok(Net { session: Mutex::new(session), inputs, outputs, backend })
+        let input_specs: Vec<InputSpec> = session.inputs().iter().map(spec).collect();
+        let output_specs: Vec<InputSpec> = session.outputs().iter().map(spec).collect();
+        let inputs = input_specs.iter().map(|s| (s.name.clone(), s.shape.clone())).collect();
+        let outputs = output_specs.iter().map(|s| (s.name.clone(), s.shape.clone())).collect();
+        Ok(Net { session: Mutex::new(session), inputs, outputs, input_specs, output_specs, backend })
+    }
+
+    /// Read a custom metadata value from the ONNX model's `custom_metadata_map`.
+    pub fn meta(&self, key: &str) -> Result<Option<String>, String> {
+        let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        let meta = session.metadata().map_err(|e| e.to_string())?;
+        Ok(meta.custom(key))
+    }
+
+    /// Input tensor specifications (name, shape, element type) in graph order.
+    pub fn input_types(&self) -> Vec<InputSpec> {
+        self.input_specs.clone()
+    }
+
+    /// Output tensor specifications (name, shape, element type) in graph order.
+    pub fn output_types(&self) -> Vec<InputSpec> {
+        self.output_specs.clone()
     }
 
     /// Run the session on these inputs and hand its outputs to `read`; `stop` ends the run early from elsewhere.
@@ -363,12 +415,80 @@ impl Net {
         let shape = self.inputs.iter().chain(&self.outputs).find(|(n, _)| n == name)?;
         shape.1.get(dim).filter(|&&d| d > 0).map(|&d| d as usize)
     }
+
+    /// CUDA device id when this session actually runs on the CUDA execution provider.
+    pub fn cuda_device(&self) -> Option<i32> {
+        match self.backend {
+            ExecutionBackend::Cuda { device } => Some(device),
+            _ => None,
+        }
+    }
+
+    /// Create a CUDA device allocator tied to this session.
+    pub fn create_cuda_allocator(&self) -> Result<ort::memory::Allocator, String> {
+        let device = self.cuda_device().ok_or("session is not running on CUDA")?;
+        let mem = ort::memory::MemoryInfo::new(
+            ort::memory::AllocationDevice::CUDA,
+            device,
+            ort::memory::AllocatorType::Device,
+            ort::memory::MemoryType::Default,
+        ).map_err(|e| e.to_string())?;
+        let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        ort::memory::Allocator::new(&session, mem).map_err(|e| e.to_string())
+    }
+
+    /// Create an [`ort::session::IoBinding`] for device-resident inference on this session.
+    pub fn create_binding(&self) -> Result<ort::session::IoBinding, String> {
+        let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        session.create_binding().map_err(|e| e.to_string())
+    }
+
+    /// Run this session using a prepared [`ort::session::IoBinding`]; `stop` ends the run early from elsewhere.
+    pub fn run_binding<T>(&self, binding: &ort::session::IoBinding, stop: Option<&Arc<RunOptions>>,
+                          read: impl FnOnce(&mut SessionOutputs<'_>) -> Result<T, String>) -> Result<T, String> {
+        let mut session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = match stop {
+            Some(ro) => session.run_binding_with_options(binding, &**ro),
+            None => session.run_binding(binding),
+        }.map_err(|e| e.to_string())?;
+        read(&mut out)
+    }
+}
+
+/// Bind a raw tensor value directly via ORT's C API `BindInput`, bypassing `ort`'s defensive clone on borrowed
+/// device views (such as `TensorRefMut::from_raw`).
+///
+/// # Safety
+/// The caller must keep `value` and its backing device buffer alive and unmutated until `binding.clear_inputs()`
+/// (or `binding.clear()`) is called after inference completes.
+pub unsafe fn bind_input_raw<T: ort::value::ValueTypeMarker + ?Sized>(
+    binding: &mut ort::session::IoBinding,
+    name: &std::ffi::CStr,
+    value: &ort::value::Value<T>,
+) -> Result<(), String> {
+    use ort::AsPointer;
+    let status = (ort::api().BindInput)(binding.ptr().cast_mut(), name.as_ptr(), value.ptr());
+    ort::Error::result_from_status(status).map_err(|e| e.to_string())
 }
 
 /// A float tensor's shape and values among a run's outputs.
 pub fn floats<'a>(out: &'a SessionOutputs<'_>, name: &str) -> Result<(Vec<usize>, &'a [f32]), String> {
     let value = out.get(name).ok_or_else(|| format!("no output {name}"))?;
     let (shape, data) = value.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+    Ok((shape.iter().map(|&d| d as usize).collect(), data))
+}
+
+/// An int64 tensor's shape and values among a run's outputs.
+pub fn i64s<'a>(out: &'a SessionOutputs<'_>, name: &str) -> Result<(Vec<usize>, &'a [i64]), String> {
+    let value = out.get(name).ok_or_else(|| format!("no output {name}"))?;
+    let (shape, data) = value.try_extract_tensor::<i64>().map_err(|e| e.to_string())?;
+    Ok((shape.iter().map(|&d| d as usize).collect(), data))
+}
+
+/// An int32 tensor's shape and values among a run's outputs.
+pub fn i32s<'a>(out: &'a SessionOutputs<'_>, name: &str) -> Result<(Vec<usize>, &'a [i32]), String> {
+    let value = out.get(name).ok_or_else(|| format!("no output {name}"))?;
+    let (shape, data) = value.try_extract_tensor::<i32>().map_err(|e| e.to_string())?;
     Ok((shape.iter().map(|&d| d as usize).collect(), data))
 }
 

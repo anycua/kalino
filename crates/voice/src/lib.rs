@@ -14,6 +14,7 @@
 pub const VERSION: &str = env!("KALINO_VERSION");
 
 pub mod mel;
+pub mod fbank;
 pub mod models;
 pub mod classes;
 pub mod bpe;
@@ -25,5 +26,6 @@ pub mod onnx;
 pub mod listen;
 pub mod echo;
 pub mod asr;
+pub mod zipformer;
 pub mod gateway;
 pub mod hear;

@@ -23,7 +23,7 @@ use kalino_engine::ears::{agent_mic, clip_mic, hear, hear_at, speak, start_messa
 use kalino_engine::live::{live_core, live_voice_core, r3, Ask, Listen, Live, RunResult, Setup, LIVE_SESSION, UNOPENED};
 use kalino_engine::machine::{Core, CoreConfig};
 use kalino_engine::terminal::{Conversation, Echo, Terminal, Timeline, View};
-use kalino_judge::safety::{kind_name, ACT_KINDS};
+use kalino_judge::safety::{kind_name, DEFAULT_ASKS};
 use kalino_models::systemone::SystemOne;
 use kalino_planner::brief::{Call, Failed, Machine, Planner, Shortcut};
 use kalino_planner::vlm::{Settings, VLMPlanner};
@@ -396,11 +396,11 @@ pub fn live(mut o: Options) -> i32 {
     let not_yet: Vec<&str> = [(!local, "--turns jev")]
         .into_iter().filter(|(asked, _)| *asked).map(|(_, switch)| switch).collect();
     if !not_yet.is_empty() {
-        eprintln!("kalino live: {} is not in this kalino; --turns local hears the turns here", not_yet.join(", "));
+        eprintln!("skyvox live: {} is not in this skyvox; --turns local hears the turns here", not_yet.join(", "));
         return 2;
     }
     let fail = |why: String| {
-        eprintln!("kalino live: {why}");
+        eprintln!("skyvox live: {why}");
         2
     };
     let store = providers_file();
@@ -455,12 +455,12 @@ pub fn live(mut o: Options) -> i32 {
         let health = match desk.health() {
             Ok(h) => h,
             Err(Trouble::Link(Fault::Token)) => {
-                screen::print(&tr("kalino-agent at {url} does not take the token in {file}: copy the one from that computer",
+                screen::print(&tr("skyvox-agent at {url} does not take the token in {file}: copy the one from that computer",
                                   &[("url", &o.computer), ("file", &o.computer_token_file)]));
                 return 2;
             }
             Err(_) => {
-                screen::print(&tr("Cannot reach {url}: start kalino-agent on that computer first", &[("url", &o.computer)]));
+                screen::print(&tr("Cannot reach {url}: start skyvox-agent on that computer first", &[("url", &o.computer)]));
                 return 2;
             }
         };
@@ -615,7 +615,7 @@ fn run(r: Run) -> i32 {
     let dialect = match dialect_of(&r.kind, &r.model, o) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("kalino: {}", e.0);
+            eprintln!("skyvox: {}", e.0);
             return 2;
         }
     };
@@ -628,7 +628,7 @@ fn run(r: Run) -> i32 {
                 Some(w)
             }
             Err(e) => {
-                eprintln!("kalino: the watcher at {}: {e}", o.watch);
+                eprintln!("skyvox: the watcher at {}: {e}", o.watch);
                 return 2;
             }
         }
@@ -645,7 +645,7 @@ fn run(r: Run) -> i32 {
     let typed = std::io::stdin().is_terminal() && (!o.mic.is_empty() || o.conversation);   // the user types to it too
     let then = if recordings > 0 { recordings - 1 } else { o.then.len() };   // recordings: the rest of them are then's
     let one_after_another = then > 0 || listened || (typed || r.machine.local) && o.text.is_empty();
-    let asks: Vec<String> = ACT_KINDS.iter().filter(|k| !o.dangerously_skip_approvals.iter().any(|s| s == *k))
+    let asks: Vec<String> = DEFAULT_ASKS.iter().filter(|k| !o.dangerously_skip_approvals.iter().any(|s| s == *k))
         .map(|k| k.to_string()).collect();
     let (hold, hold_by_ear) = holds(o, r.heard.as_ref().map(|h| &h.said));
     let voice_core = if o.wait_final || o.early == "prefill" {   // act once said: plan only after the final transcript

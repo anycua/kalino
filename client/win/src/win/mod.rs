@@ -57,9 +57,13 @@ pub fn cleanup_before_exit() {
     ui::cleanup_before_exit();
 }
 
-/// Started by kalino start: gone with it, however it ends (the core names itself in KALINO_PARENT).
+/// Started by SkyVox launcher: gone with it, however it ends (`SKYVOX_PARENT`, with legacy `KALINO_PARENT` fallback).
 pub fn follow_parent() {
-    let Some(pid) = std::env::var("KALINO_PARENT").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&p| p > 0) else {
+    let pid_var = std::env::var("SKYVOX_PARENT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("KALINO_PARENT").ok());
+    let Some(pid) = pid_var.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&p| p > 0) else {
         return;
     };
     let Ok(parent) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
@@ -84,7 +88,7 @@ pub fn init() {
 /// Whether this is the only agent running for the user.
 pub fn first_instance() -> bool {
     unsafe {
-        let h = CreateMutexW(None, true, w!("Local\\KalinoAgent"));
+        let h = CreateMutexW(None, true, w!("Local\\SkyVoxAgent"));
         let first = h.is_ok() && GetLastError() != ERROR_ALREADY_EXISTS;
         std::mem::forget(h);                     // held until the process ends
         first
@@ -176,7 +180,7 @@ impl Desktop for WinDesktop {
     }
 
     fn quiet(&self) -> Option<Region> {
-        screen::taskbar()                        // its clock ticks, and Kalino's mark moves in it as the user speaks
+        screen::taskbar()                        // its clock ticks, and SkyVox's mark moves in it as the user speaks
     }
 
     /// While the secure screen is up nothing can be read: then the screen as it was last seen, darkened, and across it
@@ -287,5 +291,17 @@ impl Desktop for WinDesktop {
 
     fn playing(&self, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
         playing::stream(take)
+    }
+
+    fn has_timed_audio(&self) -> bool {
+        true
+    }
+
+    fn microphone_timed(&self, take: &mut dyn FnMut(Option<f64>, &[u8]) -> bool) -> Result<(), Error> {
+        mic::stream_timed(take)
+    }
+
+    fn playing_timed(&self, take: &mut dyn FnMut(Option<f64>, &[u8]) -> bool) -> Result<(), Error> {
+        playing::stream_timed(take)
     }
 }

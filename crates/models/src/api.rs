@@ -45,7 +45,7 @@ use serde_json::{Map, Value};
 use crate::proxies::{self, Proxies};
 use crate::values;
 
-pub const USER_AGENT: &str = concat!("kalino/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("skyvox/", env!("CARGO_PKG_VERSION"));
 pub const AGAIN: [u16; 8] = [408, 409, 429, 500, 502, 503, 504, 529];      // statuses that may pass when asked again
 pub const RETRY_AFTER_MAX: f64 = 60.0;  // a retry-after longer than this is not waited for (the usual backoff is)
 /// Seconds a connection may have idled and still be used. Servers close theirs after about a minute; and one from

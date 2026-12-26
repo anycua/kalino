@@ -1,21 +1,32 @@
-//! Direct2D (`ID2D1DCRenderTarget`) + DirectWrite renderer for the Dynamic Island.
-//! Uses grayscale text anti-aliasing (`D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`) to eliminate
-//! ClearType color fringes on premultiplied transparent layered windows, with 7-layer soft
-//! shadows, obsidian glass `#0E0F12`, subtle top glow, and bottom darkening gradient.
+//! Direct2D (`ID2D1DCRenderTarget`) + DirectWrite renderer for the SkyVox Dynamic Island.
+//! Neutral graphite surfaces and semantic signal colors, with grayscale text AA.
+//! - SDF-dissolving micro-particle perimeter clouds & outer stardust drift (`style=particle`) cached
+//!   into an offscreen `ID2D1Bitmap` whenever capsule size stabilizes, keeping 120fps fluid and
+//!   settled states at 0 frames / 0% idle CPU.
 
 use super::surface::{IslandSurface, RenderContext};
 use crate::canvas::Rgb;
 use crate::hotkey::HotkeyAction;
-use crate::island::hub::{guard_description, hotkey_label, talk_hint, HubHit, HubLayout, HubPage, ReasoningLevel, SettingsLayout};
+use crate::island::ascii::{
+    hold_glyphs, progress_glyphs, dormant_stardust, ParticleRim,
+    generate_thinking_vortex, visit_wave_jet, hotkey_badge, lerp_rgb, rebrand,
+    segment_label, toggle_badge, wave_cell_color, ShellPalette, BRAND_NAME, BRAND_UPPER,
+};
+use crate::island::hub::{
+    guard_description, hotkey_label, talk_hint, HubHit, HubLayout, HubPage, ReasoningLevel,
+    SettingsLayout,
+};
 use crate::island::tokens::{
-    capsule_radius, RgbaF, ACCENT_APPROVE, ACCENT_DANGER, ACCENT_LISTEN, ACCENT_SHIMMER,
-    ACCENT_THINK, BG_ALPHA_OFFLINE, BG_ALPHA_ONLINE, BG_OBSIDIAN, BLACK, BOTTOM_SHADE_ALPHA,
-    CARD_BG_ALPHA, CARD_HOVER_ALPHA, CARD_SELECTED_ALPHA, DOT_OFFLINE, FONT_ICONS,
-    FONT_ICONS_FALLBACK, FONT_LATIN, HAIRLINE_ALPHA, SHADOW_LAYERS, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, TOP_GLOW_ALPHA, WHITE,
+    reading,
+    capsule_radius, RgbaF, ACCENT_DANGER, ACCENT_EMBER, ACCENT_EMBER_GLOW, ACCENT_LISTEN,
+    ACCENT_NEBULA, ACCENT_NEBULA_DEEP, ACCENT_NEBULA_SOFT, ACCENT_SHIMMER, BG_ALPHA_OFFLINE,
+    BG_ALPHA_ONLINE, BG_OBSIDIAN, BG_OBSIDIAN_CARD, BG_OBSIDIAN_RAISED, BLACK, BOTTOM_SHADE_ALPHA,
+    CARD_HOVER_ALPHA, CARD_SELECTED_ALPHA, DOT_OFFLINE, FONT_CJK, FONT_LATIN, FONT_MONO,
+    FONT_MONO_FALLBACK, SHADOW_LAYERS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TOP_GLOW_ALPHA,
+    WHITE,
 };
 use crate::island::{
-    button_rects, pulse, stop_button_rects, text_right_edge, truncate_head, truncate_tail,
+    button_rects, pulse, stop_button_rects, text_right_edge, truncate_tail,
     ApprovalLayout, IslandMode, RectF, ReplyLayout, UpgradedHit, HEADER_HEIGHT,
 };
 use crate::lang;
@@ -24,23 +35,22 @@ use crate::win::screen::Dib;
 use windows::core::{w, BOOL, HSTRING};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, IDWriteTextLayout, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -48,31 +58,119 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
+use std::cell::{Ref, RefCell};
+use crate::island::{approval::ApprovalCard, hub::HubSnapshot};
 
-const ICON_MIC: &str = "\u{E720}";
-const ICON_MORE: &str = "\u{E712}";
-const ICON_CLOSE: &str = "\u{E711}";
-const ICON_COPY: &str = "\u{E8C8}";
-const ICON_CHECK: &str = "\u{E73E}";
-const ICON_KEYBOARD: &str = "\u{E765}";
-const ICON_CHAT: &str = "\u{E8BD}";
+// Each call site has one immutable localized label. The agent chooses its language once.
+macro_rules! label {
+    ($expr:expr) => {{
+        static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        LABEL.get_or_init(|| $expr).as_str()
+    }};
+}
+
+#[derive(Default)]
+struct CachedText {
+    input: String,
+    variant: Option<usize>,
+    output: String,
+}
+
+impl CachedText {
+    fn get(&mut self, input: &str, variant: usize, build: impl FnOnce() -> String) -> &str {
+        if self.variant != Some(variant) || self.input != input {
+            input.clone_into(&mut self.input);
+            self.variant = Some(variant);
+            self.output = build();
+        }
+        &self.output
+    }
+}
+
+const CACHE_PAD_L: f64 = 18.0;
+const CACHE_PAD_T: f64 = 11.0;
+const CACHE_PAD_R: f64 = 18.0;
+const CACHE_PAD_B: f64 = 26.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShellCacheKey {
+    w_q: i32,
+    h_q: i32,
+    scale_q: i32,
+    online: bool,
+    palette: u8,
+}
+
+impl ShellCacheKey {
+    fn new(cap: RectF, scale: f64, online: bool, palette: ShellPalette) -> Self {
+        Self {
+            w_q: (cap.w * scale).round() as i32,
+            h_q: (cap.h * scale).round() as i32,
+            scale_q: (scale * 96.0).round() as i32,
+            online,
+            palette: palette_code(palette),
+        }
+    }
+}
+
+#[derive(Default)]
+struct HubLabels {
+    model: RefCell<CachedText>,
+    reasoning: [RefCell<CachedText>; 4],
+    guards: [RefCell<CachedText>; 3],
+    asr: [RefCell<CachedText>; 4],
+    hint: RefCell<CachedText>,
+    keys: [RefCell<CachedText>; 5],
+}
+
+struct CachedShell {
+    key: ShellCacheKey,
+    bitmap: ID2D1Bitmap,
+    w_dp: f64,
+    h_dp: f64,
+}
+
+#[derive(Default)]
+struct Caption {
+    text: String,
+    stable: usize,
+    layout: Option<(IDWriteTextLayout, f64)>,
+}
 
 pub struct D2dSurface {
+    scale: f64,
+    dwrite: IDWriteFactory,
+    caption: RefCell<Caption>,
+    fmt_caption: IDWriteTextFormat,
     factory: ID2D1Factory,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     shell_grad: ID2D1LinearGradientBrush,
     shimmer_grad: ID2D1LinearGradientBrush,
-    round_stroke: ID2D1StrokeStyle,
     fmt_body: IDWriteTextFormat,
     fmt_body_bold: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_small_bold: IDWriteTextFormat,
     fmt_tiny: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
-    fmt_icon: IDWriteTextFormat,
-    fmt_icon_sm: IDWriteTextFormat,
     fmt_wrap: IDWriteTextFormat,
+    fmt_mono_bold: IDWriteTextFormat,
+    fmt_mono_sm: IDWriteTextFormat,
+    fmt_mono_xs: IDWriteTextFormat,
+    fmt_mono_title: IDWriteTextFormat,
+    last_shell_key: Option<ShellCacheKey>,
+    cached_shell: Option<CachedShell>,
+    shell: RefCell<ParticleRim>,
+    approval: RefCell<ParticleRim>,
+    cards: [RefCell<ParticleRim>; 2],
+    wide: RefCell<Vec<u16>>,
+    bar: RefCell<String>,
+    status: RefCell<CachedText>,
+    counter: RefCell<CachedText>,
+    effort: RefCell<CachedText>,
+    approval_labels: RefCell<Option<(ApprovalCard, String, String, String)>>,
+    hub_text: HubLabels,
+    settings: RefCell<Option<(HubSnapshot, String, SettingsLayout)>>,
 }
 
 fn color(rgb: Rgb, alpha: f64) -> D2D1_COLOR_F {
@@ -95,7 +193,10 @@ fn rect_f(x: f64, y: f64, w: f64, h: f64) -> D2D_RECT_F {
 }
 
 fn rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> D2D1_ROUNDED_RECT {
-    let r = (rad as f32).min((w as f32) * 0.5).min((h as f32) * 0.5).max(0.0);
+    let r = (rad as f32)
+        .min((w as f32) * 0.5)
+        .min((h as f32) * 0.5)
+        .max(0.0);
     D2D1_ROUNDED_RECT {
         rect: rect_f(x, y, w, h),
         radiusX: r,
@@ -188,20 +289,20 @@ fn create_rt(
             .CreateDCRenderTarget(&props)
             .map_err(|e| format!("CreateDCRenderTarget failed: {e}"))?;
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        // Critical for layered windows: grayscale AA avoids ClearType RGB color fringes.
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         let brush = rt
             .CreateSolidColorBrush(&color(WHITE, 1.0), None)
             .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
 
+        // Subtle nebula top sheen + deep void bottom shade inside obsidian capsule
         let shell_stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: color(WHITE, TOP_GLOW_ALPHA),
+                color: color(ACCENT_NEBULA_SOFT, TOP_GLOW_ALPHA),
             },
             D2D1_GRADIENT_STOP {
-                position: 0.24,
-                color: color(WHITE, 0.0),
+                position: 0.28,
+                color: color(ACCENT_NEBULA_DEEP, 0.03),
             },
             D2D1_GRADIENT_STOP {
                 position: 0.72,
@@ -226,23 +327,23 @@ fn create_rt(
         let shimmer_stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: color(ACCENT_SHIMMER, 0.0),
+                color: color(ACCENT_NEBULA, 0.0),
             },
             D2D1_GRADIENT_STOP {
                 position: 0.30,
-                color: color(ACCENT_SHIMMER, 0.48),
+                color: color(ACCENT_NEBULA, 0.55),
             },
             D2D1_GRADIENT_STOP {
-                position: 0.50,
+                position: 0.52,
                 color: color(ACCENT_SHIMMER, 1.0),
             },
             D2D1_GRADIENT_STOP {
-                position: 0.72,
-                color: color(ACCENT_THINK, 0.48),
+                position: 0.76,
+                color: color(ACCENT_EMBER, 0.35),
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
-                color: color(ACCENT_THINK, 0.0),
+                color: color(ACCENT_NEBULA, 0.0),
             },
         ];
         let shimmer_coll = rt
@@ -256,6 +357,19 @@ fn create_rt(
     }
 }
 
+use super::palette_for_mode;
+
+fn palette_code(p: ShellPalette) -> u8 {
+    match p {
+        ShellPalette::Nebula => 0,
+        ShellPalette::Emerald => 1,
+        ShellPalette::Listening => 2,
+        ShellPalette::Approval => 3,
+        ShellPalette::Offline => 4,
+        ShellPalette::Panel => 5,
+    }
+}
+
 impl D2dSurface {
     pub fn new() -> Result<Self, String> {
         unsafe {
@@ -265,55 +379,77 @@ impl D2dSurface {
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
             let (rt, brush, shell_grad, shimmer_grad) = create_rt(&factory)?;
 
-            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                ..Default::default()
-            };
-            let round_stroke = factory
-                .CreateStrokeStyle(&stroke_props, None)
-                .map_err(|e| format!("CreateStrokeStyle failed: {e}"))?;
-
-            let text_family = if has_font_family(&dwrite, FONT_LATIN) {
+            let text_family = if has_font_family(&dwrite, FONT_CJK) {
+                FONT_CJK
+            } else {
                 FONT_LATIN
-            } else {
-                "Microsoft YaHei UI"
             };
-            let icon_family = if has_font_family(&dwrite, FONT_ICONS) {
-                FONT_ICONS
+            let mono_family = if has_font_family(&dwrite, FONT_MONO) {
+                FONT_MONO
+            } else if has_font_family(&dwrite, FONT_MONO_FALLBACK) {
+                FONT_MONO_FALLBACK
             } else {
-                FONT_ICONS_FALLBACK
+                "Courier New"
             };
 
-            let fmt_body = make_format(&dwrite, text_family, 13.0, DWRITE_FONT_WEIGHT_REGULAR, false)?;
+            let fmt_body =
+                make_format(&dwrite, text_family, 14.5, DWRITE_FONT_WEIGHT_MEDIUM, false)?;
             let fmt_body_bold =
-                make_format(&dwrite, text_family, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
-            let fmt_small = make_format(&dwrite, text_family, 11.5, DWRITE_FONT_WEIGHT_REGULAR, false)?;
+                make_format(&dwrite, text_family, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let fmt_small =
+                make_format(&dwrite, text_family, 13.0, DWRITE_FONT_WEIGHT_MEDIUM, false)?;
             let fmt_small_bold =
-                make_format(&dwrite, text_family, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
-            let fmt_tiny = make_format(&dwrite, text_family, 10.5, DWRITE_FONT_WEIGHT_MEDIUM, false)?;
-            let fmt_title = make_format(&dwrite, text_family, 14.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
-            let fmt_icon = make_format(&dwrite, icon_family, 13.0, DWRITE_FONT_WEIGHT_REGULAR, false)?;
-            let fmt_icon_sm =
-                make_format(&dwrite, icon_family, 11.0, DWRITE_FONT_WEIGHT_REGULAR, false)?;
-            let fmt_wrap = make_format(&dwrite, text_family, 13.0, DWRITE_FONT_WEIGHT_REGULAR, true)?;
+                make_format(&dwrite, text_family, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let fmt_tiny =
+                make_format(&dwrite, text_family, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, false)?;
+            let fmt_title =
+                make_format(&dwrite, text_family, 16.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
+            let fmt_wrap =
+                make_format(&dwrite, text_family, 15.0, DWRITE_FONT_WEIGHT_MEDIUM, true)?;
+
+            let fmt_mono_bold =
+                make_format(&dwrite, mono_family, 14.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
+            let fmt_mono_sm =
+                make_format(&dwrite, mono_family, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let fmt_mono_xs =
+                make_format(&dwrite, mono_family, 10.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
+            let fmt_mono_title =
+                make_format(&dwrite, mono_family, 15.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
 
             Ok(Self {
+                scale: 1.0,
+                fmt_caption: make_format(&dwrite, text_family, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
+                dwrite,
+                caption: Default::default(),
                 factory,
                 rt,
                 brush,
                 shell_grad,
                 shimmer_grad,
-                round_stroke,
                 fmt_body,
                 fmt_body_bold,
                 fmt_small,
                 fmt_small_bold,
                 fmt_tiny,
                 fmt_title,
-                fmt_icon,
-                fmt_icon_sm,
                 fmt_wrap,
+                fmt_mono_bold,
+                fmt_mono_sm,
+                fmt_mono_xs,
+                fmt_mono_title,
+                last_shell_key: None,
+                cached_shell: None,
+                shell: Default::default(),
+                approval: Default::default(),
+                cards: Default::default(),
+                wide: RefCell::new(Vec::with_capacity(256)),
+                bar: RefCell::new(String::with_capacity(56 * 3)),
+                status: Default::default(),
+                counter: Default::default(),
+                effort: Default::default(),
+                approval_labels: Default::default(),
+                hub_text: Default::default(),
+                settings: Default::default(),
             })
         }
     }
@@ -324,6 +460,9 @@ impl D2dSurface {
         self.brush = brush;
         self.shell_grad = shell_grad;
         self.shimmer_grad = shimmer_grad;
+        self.caption.get_mut().layout = None;
+        self.cached_shell = None;
+        self.last_shell_key = None;
         Ok(())
     }
 
@@ -344,19 +483,36 @@ impl D2dSurface {
         }
     }
 
+    fn snap(&self, value: f64) -> f64 {
+        (value * self.scale).round() / self.scale
+    }
+
+    fn particle(&self, x: f64, y: f64, radius: f64) -> D2D1_ELLIPSE {
+        let r = (radius * self.scale * 2.0).round().max(1.0) / (2.0 * self.scale);
+        D2D1_ELLIPSE {
+            point: Vector2::new((self.snap(x - r) + r) as f32, (self.snap(y - r) + r) as f32),
+            radiusX: r as f32,
+            radiusY: r as f32,
+        }
+    }
+
     fn fill_circle(&self, cx: f64, cy: f64, rad: f64, rgb: Rgb, alpha: f64) {
         if alpha <= 0.002 || rad <= 0.0 {
             return;
         }
         self.set_color(rgb, alpha);
-        let el = D2D1_ELLIPSE {
-            point: Vector2::new(cx as f32, cy as f32),
-            radiusX: rad as f32,
-            radiusY: rad as f32,
-        };
+        let el = self.particle(cx, cy, rad);
         unsafe {
             self.rt.FillEllipse(&el, &self.brush);
         }
+    }
+
+    fn progress_text(&self, chars: impl Iterator<Item = char>) -> Ref<'_, str> {
+        let mut bar = self.bar.borrow_mut();
+        bar.clear();
+        bar.extend(chars);
+        drop(bar);
+        Ref::map(self.bar.borrow(), String::as_str)
     }
 
     fn draw_text(
@@ -372,13 +528,20 @@ impl D2dSurface {
             return;
         }
         self.set_color(rgb, alpha);
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide = self.wide.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
         unsafe {
-            let _ = fmt.SetTextAlignment(align);
+            if fmt.GetTextAlignment() != align {
+                let _ = fmt.SetTextAlignment(align);
+            }
             self.rt.DrawText(
                 &wide,
                 fmt,
-                &rect_f(r.x, r.y, r.w, r.h),
+                &D2D_RECT_F {
+                    left: self.snap(r.x) as f32, top: self.snap(r.y) as f32,
+                    right: self.snap(r.x + r.w) as f32, bottom: self.snap(r.y + r.h) as f32,
+                },
                 &self.brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
@@ -386,164 +549,506 @@ impl D2dSurface {
         }
     }
 
-    fn draw_icon(&self, glyph: &str, small: bool, r: RectF, rgb: Rgb, alpha: f64) {
-        let fmt = if small { &self.fmt_icon_sm } else { &self.fmt_icon };
-        self.draw_text(glyph, fmt, r, rgb, alpha, DWRITE_TEXT_ALIGNMENT_CENTER);
+    // Shape stable and changing speech together. A colored UTF-16 range preserves kerning,
+    // spaces and fallback advances. Only recognition changes invalidate the cached layout.
+    fn paint_caption(&self, text: &str, ctx: &RenderContext<'_>, r: RectF) {
+        let text = text.trim();
+        let stable = ctx.caption_stable.len();
+        let mut cache = self.caption.borrow_mut();
+        if cache.layout.is_none() || cache.text != text || cache.stable != stable {
+            let mut units = self.wide.borrow_mut();
+            units.clear();
+            units.extend(text.encode_utf16());
+            let build = || unsafe {
+                let layout = self.dwrite.CreateTextLayout(&units, &self.fmt_caption, 1_000_000.0, 32.0).ok()?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut metrics).ok()?;
+                if !ctx.caption_live.is_empty() && text.strip_prefix(ctx.caption_stable) == Some(ctx.caption_live) {
+                    let live = self.rt.CreateSolidColorBrush(&color(ACCENT_SHIMMER, 1.0), None).ok()?;
+                    let start = ctx.caption_stable.encode_utf16().count() as u32;
+                    layout.SetDrawingEffect(&live, DWRITE_TEXT_RANGE {
+                        startPosition: start, length: units.len() as u32 - start,
+                    }).ok()?;
+                }
+                Some((layout, metrics.width as f64))
+            };
+            cache.layout = build();
+            text.clone_into(&mut cache.text);
+            cache.stable = stable;
+        }
+        let Some((layout, width)) = &cache.layout else {
+            self.draw_text(text, &self.fmt_title, r, TEXT_PRIMARY, 1.0, DWRITE_TEXT_ALIGNMENT_LEADING);
+            return;
+        };
+        let mut offset = 0.0;
+        let mut left = r.x;
+        if *width > r.w {
+            self.draw_text("…", &self.fmt_body, RectF { w: 18.0, ..r }, TEXT_SECONDARY, 1.0, DWRITE_TEXT_ALIGNMENT_LEADING);
+            left += 18.0;
+            offset = width - r.w + 18.0;
+            let mut hit = Default::default();
+            unsafe {
+                if layout.HitTestPoint(offset as f32, 16.0, &mut BOOL(0), &mut BOOL(0), &mut hit).is_ok() {
+                    offset = (hit.left + hit.width) as f64;
+                }
+            }
+        }
+        self.set_color(TEXT_PRIMARY, ctx.master_alpha);
+        unsafe {
+            self.rt.PushAxisAlignedClip(&rect_f(self.snap(left), r.y, (r.x + r.w - left).max(1.0), r.h),
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+            self.rt.DrawTextLayout(Vector2::new(self.snap(left - offset) as f32,
+                self.snap(r.y + r.h * 0.5 - 16.0) as f32), layout, &self.brush,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.rt.PopAxisAlignedClip();
+        }
     }
 
-    /// Draws the 7-layer soft ambient shadow, obsidian glass body `#0E0F12`, bottom darkening gradient,
-    /// and subtle top specular glow (no colored outer stroke).
-    fn paint_shell(&self, cap: RectF, online: bool, master: f64) {
+    /// Renders a static obsidian + particle shell onto an arbitrary Direct2D target
+    /// (used for both offscreen bitmap caching and real-time spring-morph frames).
+    fn render_shell_into(
+        &self,
+        rt: &ID2D1RenderTarget,
+        cap: RectF,
+        online: bool,
+        palette: ShellPalette,
+        master: f64,
+    ) {
         let rad = capsule_radius(cap.h);
+        let brush = &self.brush;
+        unsafe {
+            // 1. 7-layer soft ambient shadow
+            for (dy, spread, a) in SHADOW_LAYERS {
+                let sr = RectF {
+                    x: cap.x - spread,
+                    y: cap.y + dy - spread * 0.35,
+                    w: cap.w + spread * 2.0,
+                    h: cap.h + spread * 1.4,
+                };
+                brush.SetColor(&color(BLACK, a * master));
+                rt.FillRoundedRectangle(
+                    &rrect(sr.x, sr.y, sr.w, sr.h, rad + spread * 0.65),
+                    brush,
+                );
+            }
 
-        // 1. 7-layer soft ambient shadow
-        for (dy, spread, a) in SHADOW_LAYERS {
-            let sr = RectF {
-                x: cap.x - spread,
-                y: cap.y + dy - spread * 0.35,
-                w: cap.w + spread * 2.0,
-                h: cap.h + spread * 1.4,
-            };
-            self.fill_rr(sr, rad + spread * 0.65, BLACK, a * master);
+            // 2. High-opacity reading surface, even offline.
+            let base_a = if online {
+                BG_ALPHA_ONLINE
+            } else {
+                BG_ALPHA_OFFLINE
+            } * master;
+            let bg = if palette == ShellPalette::Panel { reading::BG_OBSIDIAN } else { BG_OBSIDIAN };
+            brush.SetColor(&color(bg, base_a));
+            rt.FillRoundedRectangle(&rrect(cap.x, cap.y, cap.w, cap.h, rad), brush);
+
+            // 3. Subtle nebula vertical depth sheen inside the capsule
+            // Compatible targets share the parent's resource domain and the exact same sheen.
+            let grad = &self.shell_grad;
+            grad.SetStartPoint(Vector2::new(cap.x as f32, cap.y as f32));
+            grad.SetEndPoint(Vector2::new(cap.x as f32, (cap.y + cap.h) as f32));
+            grad.SetOpacity(master.clamp(0.0, 1.0) as f32);
+            rt.FillRoundedRectangle(&rrect(cap.x, cap.y, cap.w, cap.h, rad), grad);
+
+            // 4. Devault `style=particle` SDF micro-particle perimeter + outer splash/drift stardust
+            let (core_rgb, soft_rgb, hi_rgb) = palette.colors();
+            let seed = ((cap.w.round() as u32).wrapping_mul(31))
+                ^ ((cap.h.round() as u32).wrapping_mul(131))
+                ^ ((palette_code(palette) as u32) << 12);
+            let mut rim = self.shell.borrow_mut();
+            for pt in rim.points(cap.w, cap.h, rad, seed, true) {
+                let rgb = if pt.tone < 0.58 {
+                    lerp_rgb(core_rgb, soft_rgb, pt.tone / 0.58)
+                } else {
+                    lerp_rgb(soft_rgb, hi_rgb, (pt.tone - 0.58) / 0.42)
+                };
+                brush.SetColor(&color(rgb, pt.alpha * master));
+                let el = self.particle(cap.x + pt.x, cap.y + pt.y, pt.radius);
+                rt.FillEllipse(&el, brush);
+            }
+        }
+    }
+
+    /// Rebuilds the cached static shell bitmap once a capsule settles at a steady size.
+    /// Must be called after `BindDC`/`SetDpi` and strictly BEFORE `BeginDraw`.
+    fn ensure_shell_cache(
+        &mut self,
+        cap: RectF,
+        scale: f64,
+        online: bool,
+        palette: ShellPalette,
+    ) {
+        let key = ShellCacheKey::new(cap, scale, online, palette);
+        if self.cached_shell.as_ref().is_some_and(|c| c.key == key) {
+            self.last_shell_key = Some(key);
+            return;
+        }
+        // Only allocate an offscreen bitmap once the exact quantized size repeats (spring settled
+        // or steady-state animation), avoiding churn during 120fps size-morph transitions.
+        let stable = self.last_shell_key == Some(key);
+        self.last_shell_key = Some(key);
+        if !stable {
+            return;
         }
 
-        // 2. Obsidian glass body (#0E0F12 at 94% online / 88% offline)
-        let base_a = if online { BG_ALPHA_ONLINE } else { BG_ALPHA_OFFLINE } * master;
-        self.fill_rr(cap, rad, BG_OBSIDIAN, base_a);
+        let w_px = ((cap.w + CACHE_PAD_L + CACHE_PAD_R) * scale).ceil() as u32;
+        let h_px = ((cap.h + CACHE_PAD_T + CACHE_PAD_B) * scale).ceil() as u32;
+        let w_dp = w_px as f64 / scale;
+        let h_dp = h_px as f64 / scale;
+        let desired_size = D2D_SIZE_F {
+            width: w_dp as f32,
+            height: h_dp as f32,
+        };
+        let desired_px = D2D_SIZE_U {
+            width: w_px,
+            height: h_px,
+        };
+        let fmt = D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
 
-        // 3. Subtle bottom darkening gradient + top ambient glow inside the capsule (cached brush)
         unsafe {
-            self.shell_grad.SetStartPoint(Vector2::new(cap.x as f32, cap.y as f32));
-            self.shell_grad.SetEndPoint(Vector2::new(cap.x as f32, (cap.y + cap.h) as f32));
-            self.shell_grad.SetOpacity(master.clamp(0.0, 1.0) as f32);
-            self.rt
-                .FillRoundedRectangle(&rrect(cap.x, cap.y, cap.w, cap.h, rad), &self.shell_grad);
+            let Ok(offscreen) = self.rt.CreateCompatibleRenderTarget(
+                Some(&desired_size),
+                Some(&desired_px),
+                Some(&fmt),
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            ) else {
+                return;
+            };
+            offscreen.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            offscreen.BeginDraw();
+            offscreen.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            let local_cap = RectF {
+                x: self.snap(CACHE_PAD_L),
+                y: self.snap(CACHE_PAD_T),
+                w: cap.w,
+                h: cap.h,
+            };
+            self.render_shell_into(&offscreen, local_cap, online, palette, 1.0);
+            if offscreen.EndDraw(None, None).is_ok() {
+                if let Ok(bitmap) = offscreen.GetBitmap() {
+                    self.cached_shell = Some(CachedShell {
+                        key,
+                        bitmap,
+                        w_dp,
+                        h_dp,
+                    });
+                }
+            }
+        }
+    }
 
-            // Ultra-subtle neutral rim highlight (pure white 7% — never a colored outline)
-            self.set_color(WHITE, HAIRLINE_ALPHA * master);
-            self.rt.DrawRoundedRectangle(
-                &rrect(cap.x + 0.5, cap.y + 0.5, cap.w - 1.0, cap.h - 1.0, (rad - 0.5).max(1.0)),
-                &self.brush,
-                0.85,
-                None,
+    fn paint_shell(
+        &self,
+        cap: RectF,
+        scale: f64,
+        online: bool,
+        palette: ShellPalette,
+        master: f64,
+        phase: f64,
+        reduced_motion: bool,
+    ) {
+        let key = ShellCacheKey::new(cap, scale, online, palette);
+        if let Some(cached) = self.cached_shell.as_ref().filter(|c| c.key == key) {
+                let dst = rect_f(
+                    self.snap(cap.x) - self.snap(CACHE_PAD_L),
+                    self.snap(cap.y) - self.snap(CACHE_PAD_T),
+                    cached.w_dp,
+                    cached.h_dp,
+                );
+                unsafe {
+                    self.rt.DrawBitmap(
+                        &cached.bitmap,
+                        Some(&dst),
+                        master.clamp(0.0, 1.0) as f32,
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        None,
+                    );
+                }
+        } else {
+            self.render_shell_into(&self.rt, cap, online, palette, master);
+        }
+
+        if cap.h >= 70.0 && cap.w >= 180.0 {
+            let alert = palette == ShellPalette::Approval;
+            let ink = if alert { ACCENT_EMBER_GLOW } else { reading::RULE };
+            let rail = if alert { "+== // == // == // ==+" } else { "+────·────+" };
+            for y in [cap.y - 6.0, cap.y + cap.h - 8.0] {
+                self.draw_text(rail, &self.fmt_mono_xs, RectF { x: cap.x, y, w: cap.w, h: 14.0 },
+                    ink, 0.95 * master, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+        // Dynamic pulse accent along approval perimeter
+        if palette == ShellPalette::Approval && !reduced_motion {
+            let glow = 0.25 + 0.45 * pulse(phase * 1.4);
+            let mut rim = self.approval.borrow_mut();
+            let pts = rim.points(cap.w, cap.h, capsule_radius(cap.h), 991, false);
+            for pt in pts.iter().step_by(3) {
+                self.fill_circle(
+                    cap.x + pt.x,
+                    cap.y + pt.y,
+                    pt.radius * 1.15,
+                    ACCENT_EMBER_GLOW,
+                    pt.alpha * glow * master,
+                );
+            }
+        }
+    }
+
+    /// Renders a dark violet-black inset Control Center card bordered by compact micro-particles
+    /// instead of flat solid strokes.
+    fn paint_ascii_card(&self, r: RectF, rad: f64, accent: Rgb, seed: u32, master: f64) {
+        let r_eff = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+        self.fill_rr(r, r_eff, reading::BG_OBSIDIAN_CARD, 0.96 * master);
+        // Subtle top dot-matrix texture inside card header band, inset past rounded corners
+        let inset = r_eff.max(14.0);
+        let span = (r.w - inset * 2.0).max(0.0);
+        let dot_cols = (span / 10.0).floor().max(0.0) as usize;
+        for c in 0..dot_cols.min(38) {
+            if c % 2 == 0 {
+                self.fill_circle(
+                    r.x + inset + c as f64 * 10.0,
+                    r.y + 5.0,
+                    0.72,
+                    accent,
+                    0.12 * master,
+                );
+            }
+        }
+        // Compact perimeter particle cloud (no outer drift so sibling cards stay clean)
+        let mut rim = self.cards[usize::from(seed == 202)].borrow_mut();
+        let pts = rim.points(r.w, r.h, r_eff, seed, false);
+        for (idx, pt) in pts.iter().enumerate() {
+            if idx % 2 != 0 && pt.tone < 0.55 {
+                continue;
+            }
+            let rgb = lerp_rgb(ACCENT_NEBULA_DEEP, accent, pt.tone.clamp(0.2, 1.0));
+            self.fill_circle(
+                r.x + pt.x,
+                r.y + pt.y,
+                pt.radius * 0.85,
+                rgb,
+                pt.alpha * 0.38 * master,
             );
         }
     }
 
-    /// Draws a restrained indigo-violet liquid shimmer band sweeping gently inside the obsidian
-    /// capsule during `Thinking` mode (low peak opacity 0.090, calm ~3.8s cadence, cached brush).
+    /// Draws an ASCII micro-dotted interactive chip/button with corner-arc anchor sparkles
+    /// strictly aligned to the rounded geometry (zero corner bleed, zero heap allocations).
+    fn paint_ascii_chip(
+        &self,
+        r: RectF,
+        rad: f64,
+        fill_rgb: Rgb,
+        fill_alpha: f64,
+        rim_rgb: Rgb,
+        rim_alpha: f64,
+        master: f64,
+    ) {
+        let r_eff = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+        self.fill_rr(r, r_eff, fill_rgb, fill_alpha * master);
+        if rim_alpha > 0.02 {
+            let inset = (r_eff * 0.85).max(4.0).min(r.w * 0.45);
+            let span = (r.w - inset * 2.0).max(0.0);
+            if span >= 4.0 {
+                let step = 7.0;
+                let nx = (span / step).floor().max(1.0) as usize;
+                for i in 0..=nx {
+                    let px = r.x + inset + i as f64 * (span / nx.max(1) as f64);
+                    let edge_boost = if i == 0 || i == nx { 1.20 } else { 0.65 };
+                    self.fill_circle(px, r.y + 0.8, 0.70, rim_rgb, rim_alpha * edge_boost * master);
+                    self.fill_circle(
+                        px,
+                        r.y + r.h - 0.8,
+                        0.70,
+                        rim_rgb,
+                        rim_alpha * edge_boost * master,
+                    );
+                }
+            }
+            // Place 4 crisp micro-sparkles directly on the 45-degree rounded corner arcs.
+            if r_eff >= 4.0 {
+                let arc_off = r_eff * (1.0 - std::f64::consts::FRAC_1_SQRT_2) + 0.6;
+                for (cx, cy) in [
+                    (r.x + arc_off, r.y + arc_off),
+                    (r.x + r.w - arc_off, r.y + arc_off),
+                    (r.x + arc_off, r.y + r.h - arc_off),
+                    (r.x + r.w - arc_off, r.y + r.h - arc_off),
+                ] {
+                    self.fill_circle(cx, cy, 0.78, rim_rgb, rim_alpha * 1.10 * master);
+                }
+            }
+        }
+    }
+
+    // Registration marks adapted to rounded corners so glyphs hug the curve cleanly without colliding with content.
+    fn frame_marks(&self, r: RectF, rad: f64, ink: Rgb, alpha: f64) {
+        if r.w < 72.0 || r.h < 36.0 { return; }
+        let rounded = rad >= 10.0;
+        let marks = if rounded {
+            [(false, false, "╭"), (true, false, "╮"), (false, true, "╰"), (true, true, "╯")]
+        } else {
+            [(false, false, "┌─"), (true, false, "─┐"), (false, true, "└─"), (true, true, "─┘")]
+        };
+        let inset_x = if rounded { 4.0 } else { -1.0 };
+        let inset_y = if rounded { 2.5 } else { -10.0 };
+        let box_w = if rounded { 10.0 } else { 20.0 };
+        let box_h = if rounded { 12.0 } else { 20.0 };
+        for (right, bottom, mark) in marks {
+            self.draw_text(
+                mark,
+                if rounded { &self.fmt_mono_xs } else { &self.fmt_mono_bold },
+                RectF {
+                    x: if right { r.x + r.w - inset_x - box_w } else { r.x + inset_x },
+                    y: if bottom { r.y + r.h - inset_y - box_h } else { r.y + inset_y },
+                    w: box_w,
+                    h: box_h,
+                },
+                ink,
+                alpha * if rounded { 0.72 } else { 1.0 },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        }
+    }
+
+    fn signal(&self, x: f64, cy: f64, width: f64, label: &str, color: Rgb, a: f64) {
+        let r = RectF { x, y: cy - 10.5, w: width, h: 21.0 };
+        self.fill_rr(r, r.h * 0.5, color, a);
+        self.draw_text(label, &self.fmt_mono_sm, r, BG_OBSIDIAN, a, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    fn scan(&self, x: f64, cy: f64, label: &str, ctx: &RenderContext<'_>) {
+        self.draw_text(label, &self.fmt_mono_sm, RectF { x, y: cy - 16.0, w: 70.0, h: 18.0 },
+            ACCENT_SHIMMER, ctx.master_alpha, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let t = if ctx.reduced_motion { 5 } else { (ctx.phase * 15.0) as usize % 14 };
+        let chars = (0..10).map(|i| match (t + 14 - i) % 14 {
+            0 => '█', 1 => '▓', 2 => '▒', 3 => '░', _ => '·',
+        });
+        let bar = self.progress_text(chars);
+        self.draw_text(&bar, &self.fmt_mono_xs, RectF { x, y: cy + 1.0, w: 70.0, h: 12.0 },
+            TEXT_SECONDARY, ctx.master_alpha, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    /// Restrained shimmer sweeping inside the capsule during Thinking.
     fn paint_thinking_shimmer(&self, cap: RectF, phase: f64, master: f64) {
-        const CYCLE_SECS: f64 = 3.8;
-        const SWEEP_SECS: f64 = 2.4;
+        const CYCLE_SECS: f64 = 3.6;
+        const SWEEP_SECS: f64 = 2.2;
         let t = phase.rem_euclid(CYCLE_SECS);
         if t > SWEEP_SECS || cap.w <= 8.0 || cap.h <= 4.0 {
             return;
         }
         let u = (t / SWEEP_SECS).clamp(0.0, 1.0);
-        // Smoothstep ease-in-out for a calm, organic sweep without harsh edges.
         let eased = u * u * (3.0 - 2.0 * u);
-        // Gentle fade at the very start/end of the sweep.
         let env = (u * std::f64::consts::PI).sin().powf(0.45);
-        let peak = 0.090 * env * master;
+        let peak = 0.11 * env * master;
         if peak <= 0.002 {
             return;
         }
-
         let band_w = (cap.w * 0.44).clamp(110.0, 190.0);
         let cx = (cap.x - band_w * 0.55) + eased * (cap.w + band_w * 1.10);
         let rad = capsule_radius(cap.h);
-
         unsafe {
             self.shimmer_grad
                 .SetStartPoint(Vector2::new((cx - band_w * 0.5) as f32, cap.y as f32));
-            self.shimmer_grad
-                .SetEndPoint(Vector2::new((cx + band_w * 0.5) as f32, (cap.y + cap.h * 0.42) as f32));
+            self.shimmer_grad.SetEndPoint(Vector2::new(
+                (cx + band_w * 0.5) as f32,
+                (cap.y + cap.h * 0.42) as f32,
+            ));
             self.shimmer_grad.SetOpacity(peak.clamp(0.0, 1.0) as f32);
             self.rt
                 .FillRoundedRectangle(&rrect(cap.x, cap.y, cap.w, cap.h, rad), &self.shimmer_grad);
         }
     }
 
-    /// Draws the smooth rotating thinking arc (`#5AA2FF`) using a Direct2D PathGeometry arc.
-    fn paint_spinner_arc(&self, cx: f64, cy: f64, radius: f64, phase: f64, master: f64) {
-        // Subtle full track ring
-        self.set_color(ACCENT_THINK, 0.20 * master);
-        let el = D2D1_ELLIPSE {
-            point: Vector2::new(cx as f32, cy as f32),
-            radiusX: radius as f32,
-            radiusY: radius as f32,
-        };
-        unsafe {
-            self.rt.DrawEllipse(&el, &self.brush, 2.0, None);
-            let Ok(geo) = self.factory.CreatePathGeometry() else {
-                return;
+    /// Draws the rotating nebula-violet ASCII character vortex on the left of Thinking/Working pills.
+    fn paint_ascii_vortex(&self, cx: f64, cy: f64, radius: f64, phase: f64, reduced: bool, master: f64) {
+        let particles = generate_thinking_vortex(cx, cy, radius, phase, reduced);
+        let mut buf = [0u8; 4];
+        for pt in particles {
+            let rgb = if pt.highlight {
+                TEXT_PRIMARY
+            } else {
+                ACCENT_SHIMMER
             };
-            let Ok(sink) = geo.Open() else { return };
-            let start_ang = phase * 3.8;
-            let sweep_ang = std::f64::consts::PI * 1.15;
-            let sx = cx + radius * start_ang.cos();
-            let sy = cy + radius * start_ang.sin();
-            let ex = cx + radius * (start_ang + sweep_ang).cos();
-            let ey = cy + radius * (start_ang + sweep_ang).sin();
-            sink.BeginFigure(Vector2::new(sx as f32, sy as f32), D2D1_FIGURE_BEGIN_HOLLOW);
-            let arc = D2D1_ARC_SEGMENT {
-                point: Vector2::new(ex as f32, ey as f32),
-                size: D2D_SIZE_F {
-                    width: radius as f32,
-                    height: radius as f32,
+            self.fill_circle(pt.x, pt.y, pt.radius * 0.9, ACCENT_NEBULA, pt.alpha * 0.35 * master);
+            let s = pt.ch.encode_utf8(&mut buf);
+            self.draw_text(
+                s,
+                &self.fmt_mono_xs,
+                RectF {
+                    x: pt.x - 6.0,
+                    y: pt.y - 7.0,
+                    w: 12.0,
+                    h: 14.0,
                 },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: if sweep_ang > std::f64::consts::PI {
-                    D2D1_ARC_SIZE_LARGE
-                } else {
-                    D2D1_ARC_SIZE_SMALL
-                },
-            };
-            sink.AddArc(&arc);
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            if sink.Close().is_ok() {
-                self.set_color(ACCENT_THINK, 0.96 * master);
-                self.rt
-                    .DrawGeometry(&geo, &self.brush, 2.2, &self.round_stroke);
-            }
+                rgb,
+                pt.alpha * master,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
         }
     }
 
+    /// Draws a micro-particle orbital emblem for Idle / AlwaysListening / Working indicators.
+    fn paint_particle_orb(&self, cx: f64, cy: f64, core: Rgb, halo: Rgb, master: f64) {
+        self.fill_circle(cx, cy, 5.8, halo, 0.14 * master);
+        self.fill_circle(cx, cy, 2.8, core, 0.96 * master);
+        for i in 0..6 {
+            let ang = i as f64 * (std::f64::consts::TAU / 6.0);
+            self.fill_circle(
+                cx + 5.0 * ang.cos(),
+                cy + 5.0 * ang.sin(),
+                0.85,
+                halo,
+                0.70 * master,
+            );
+        }
+    }
+
+    /// Draws the fiery coral-red `[■]` ASCII emergency stop block (strictly matching `stop_button_rects`).
     fn paint_stop_button(&self, cap: RectF, ctx: &RenderContext<'_>) {
         let (vis, _) = stop_button_rects(cap.w, cap.h);
-        let bx = cap.x + vis.x;
-        let by = cap.y + vis.y;
-        let cx = bx + vis.w * 0.5;
-        let cy = by + vis.h * 0.5;
+        let r = RectF {
+            x: cap.x + vis.x,
+            y: cap.y + vis.y,
+            w: vis.w,
+            h: vis.h,
+        };
         let is_hover = ctx.hovered == UpgradedHit::Stop;
         let is_press = ctx.pressed == UpgradedHit::Stop;
-        let a = if is_press {
-            0.98
+        let bg_a = if is_press {
+            0.44
         } else if is_hover {
-            0.95
+            0.32
         } else {
-            0.86
-        } * ctx.master_alpha;
-        self.fill_circle(cx, cy, vis.w * 0.5, ACCENT_DANGER, a);
-        let sq = 8.5;
-        self.fill_rr(
-            RectF {
-                x: cx - sq * 0.5,
-                y: cy - sq * 0.5,
-                w: sq,
-                h: sq,
+            0.22
+        };
+        self.paint_ascii_chip(r, 10.0, ACCENT_DANGER, bg_a, ACCENT_DANGER, 0.78, ctx.master_alpha);
+        self.draw_text(
+            "[■]",
+            &self.fmt_mono_sm,
+            r,
+            if is_hover || is_press {
+                TEXT_PRIMARY
+            } else {
+                ACCENT_DANGER
             },
-            2.2,
-            WHITE,
-            0.96 * ctx.master_alpha,
+            0.98 * ctx.master_alpha,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
         );
     }
 
     fn paint_compact_buttons(&self, cap: RectF, ctx: &RenderContext<'_>) {
         let rects = button_rects(cap.w, cap.h, false);
         let master = ctx.master_alpha;
-        // Mic button
+
+        // Mic button (`[●]` active / `[◎]` always / `[○]` idle)
         {
             let r = RectF {
                 x: cap.x + rects.mic.x,
@@ -555,29 +1060,39 @@ impl D2dSurface {
             let is_press = ctx.pressed == UpgradedHit::Mic;
             let listening = ctx.hub_snap.listening;
             let always = ctx.hub_snap.always;
-            let (bg, fg) = if listening {
+            let (bg_col, bg_a, fg, glyph) = if listening {
                 (
-                    Some((ACCENT_LISTEN, if is_press { 0.42 } else if is_hover { 0.32 } else { 0.22 })),
-                    ACCENT_LISTEN,
+                    ACCENT_EMBER,
+                    if is_press { 0.36 } else if is_hover { 0.28 } else { 0.20 },
+                    ACCENT_EMBER_GLOW,
+                    "●",
                 )
             } else if always {
                 (
-                    Some((ACCENT_LISTEN, if is_press { 0.28 } else if is_hover { 0.20 } else { 0.12 })),
                     ACCENT_LISTEN,
+                    if is_press { 0.30 } else if is_hover { 0.22 } else { 0.14 },
+                    ACCENT_LISTEN,
+                    "◎",
                 )
             } else if is_press {
-                (Some((WHITE, 0.20)), WHITE)
+                (ACCENT_NEBULA, 0.26, TEXT_PRIMARY, "○")
             } else if is_hover {
-                (Some((WHITE, 0.12)), WHITE)
+                (ACCENT_NEBULA, 0.16, TEXT_PRIMARY, "○")
             } else {
-                (None, TEXT_SECONDARY)
+                (BG_OBSIDIAN_RAISED, 0.55, TEXT_SECONDARY, "○")
             };
-            if let Some((col, a)) = bg {
-                self.fill_circle(r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, col, a * master);
-            }
-            self.draw_icon(ICON_MIC, false, r, fg, 0.95 * master);
+            self.paint_ascii_chip(r, 10.0, bg_col, bg_a, fg, 0.42, master);
+            self.draw_text(
+                glyph,
+                &self.fmt_mono_bold,
+                r,
+                fg,
+                0.96 * master,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
         }
-        // Menu / Hub button
+
+        // Menu / Hub button (`::`)
         {
             let r = RectF {
                 x: cap.x + rects.menu.x,
@@ -587,79 +1102,132 @@ impl D2dSurface {
             };
             let is_hover = ctx.hovered == UpgradedHit::Menu;
             let is_press = ctx.pressed == UpgradedHit::Menu;
-            if is_press {
-                self.fill_circle(r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, WHITE, 0.20 * master);
+            let bg_a = if is_press {
+                0.26
             } else if is_hover {
-                self.fill_circle(r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, WHITE, 0.12 * master);
-            }
-            self.draw_icon(
-                ICON_MORE,
-                false,
+                0.18
+            } else {
+                0.45
+            };
+            let bg_col = if is_hover || is_press {
+                ACCENT_NEBULA
+            } else {
+                BG_OBSIDIAN_RAISED
+            };
+            self.paint_ascii_chip(
                 r,
-                if is_hover || is_press { WHITE } else { TEXT_SECONDARY },
-                0.92 * master,
+                10.0,
+                bg_col,
+                bg_a,
+                if is_hover || is_press {
+                    ACCENT_NEBULA_SOFT
+                } else {
+                    TEXT_MUTED
+                },
+                0.42,
+                master,
+            );
+            self.draw_text(
+                "::",
+                &self.fmt_mono_bold,
+                r,
+                if is_hover || is_press {
+                    TEXT_PRIMARY
+                } else {
+                    ACCENT_NEBULA_SOFT
+                },
+                0.95 * master,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
             );
         }
     }
 
-    fn paint_pill_badge(&self, x: f64, y: f64, w: f64, h: f64, text: &str, tint_rgb: Rgb, bg_alpha: f64, master: f64) {
+    fn paint_ascii_badge(
+        &self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        text: &str,
+        tint_rgb: Rgb,
+        bg_alpha: f64,
+        master: f64,
+    ) {
         let r = RectF { x, y, w, h };
-        self.fill_rr(r, h * 0.5, tint_rgb, bg_alpha * master);
+        self.paint_ascii_chip(r, h * 0.5, tint_rgb, bg_alpha, tint_rgb, 0.52, master);
         self.draw_text(
             text,
-            &self.fmt_tiny,
+            &self.fmt_mono_sm,
             r,
             tint_rgb,
-            0.96 * master,
+            0.98 * master,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
     }
 
     fn paint_mode(&self, cap: RectF, ctx: &RenderContext<'_>) {
         let master = ctx.master_alpha;
-        let p = if ctx.reduced_motion { 0.5 } else { pulse(ctx.phase) };
-        let text_a = master * ctx.text_fade_in.clamp(0.15, 1.0);
-        // Anchor compact-bar icons & text to HEADER_HEIGHT while shrinking down from a tall card
-        // so the header row stays aligned with the top-right buttons instead of splitting vertically.
+        let p = if ctx.reduced_motion {
+            0.5
+        } else {
+            pulse(ctx.phase)
+        };
+        let text_a = master * ctx.text_fade_in.clamp(0.42, 1.0);
         let bar_h = if cap.h > 48.0 { HEADER_HEIGHT } else { cap.h };
         let bar_cy = cap.y + bar_h * 0.5;
 
         match ctx.mode {
             IslandMode::Dormant { connected, always } => {
+                // Micro-ASCII stardust ribbon (`· . : = * = : . ·`) inside the 72x8 bar
+                let ribbon = dormant_stardust(ctx.phase, *connected, *always, ctx.reduced_motion);
+                let col = if !connected {
+                    DOT_OFFLINE
+                } else if *always {
+                    ACCENT_LISTEN
+                } else {
+                    ACCENT_NEBULA_SOFT
+                };
+                self.draw_text(
+                    &ribbon,
+                    &self.fmt_mono_xs,
+                    RectF {
+                        x: cap.x + 2.0,
+                        y: cap.y - 1.5,
+                        w: (cap.w - 4.0).max(4.0),
+                        h: cap.h + 3.0,
+                    },
+                    col,
+                    0.92 * master,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+                // Core sparkle anchor
                 let cx = cap.x + cap.w * 0.5;
                 let cy = cap.y + cap.h * 0.5;
-                // Keep halo radius <= 3.3dp so it never clips flat against the 8dp dormant bar height,
-                // and use calm steady luminance (no frozen-phase flicker when idle).
-                if *connected && *always {
-                    self.fill_circle(cx, cy, 3.3, ACCENT_LISTEN, 0.22 * master);
-                    self.fill_circle(cx, cy, 2.2, ACCENT_LISTEN, 0.94 * master);
-                } else if *connected {
-                    self.fill_circle(cx, cy, 2.3, TEXT_SECONDARY, 0.86 * master);
-                } else {
-                    self.fill_circle(cx, cy, 2.2, DOT_OFFLINE, 0.85 * master);
+                if *connected {
+                    self.fill_circle(cx, cy, 2.4, col, 0.25 * master);
+                    self.fill_circle(cx, cy, 1.4, TEXT_PRIMARY, 0.85 * master);
                 }
             }
             IslandMode::Idle { connected } => {
                 if *connected {
-                    self.fill_circle(cap.x + 15.0, bar_cy, 5.8, TEXT_SECONDARY, 0.12 * master);
-                    self.fill_circle(cap.x + 15.0, bar_cy, 3.5, TEXT_SECONDARY, 0.90 * master);
+                    self.paint_particle_orb(cap.x + 15.0, bar_cy, ACCENT_SHIMMER, crate::island::tokens::ACCENT_THINK, (0.70 + 0.30 * p) * master);
                 } else {
-                    self.fill_circle(cap.x + 15.0, bar_cy, 3.5, DOT_OFFLINE, 0.90 * master);
+                    self.fill_circle(cap.x + 15.0, bar_cy, 3.0, DOT_OFFLINE, 0.88 * master);
                 }
                 self.paint_compact_buttons(cap, ctx);
-                let avail = (text_right_edge(cap.w, cap.h, false) - 26.0).max(20.0);
+                let avail = (text_right_edge(cap.w, cap.h, false) - 27.0).max(20.0);
                 let label = if ctx.hover_hint {
-                    lang::tr("Click for hub", &[])
+                    label!(lang::tr("Click for hub", &[]))
                 } else if *connected {
-                    format!("Kalino · {}", lang::tr("Ready", &[]))
+                    "[SKYVOX]"
                 } else {
-                    format!("Kalino · {}", lang::tr("Offline", &[]))
+                    label!(format!("{BRAND_NAME} · {}", lang::tr("Offline", &[])))
                 };
                 self.draw_text(
                     &label,
-                    &self.fmt_body,
+                    if *connected && !ctx.hover_hint { &self.fmt_mono_bold } else { &self.fmt_small_bold },
                     RectF {
-                        x: cap.x + 26.0,
+                        x: cap.x + 27.0,
                         y: cap.y,
                         w: avail,
                         h: bar_h,
@@ -671,23 +1239,28 @@ impl D2dSurface {
             }
             IslandMode::AlwaysListening { connected } => {
                 if *connected {
-                    self.fill_circle(cap.x + 15.0, bar_cy, 6.6, ACCENT_LISTEN, 0.18 * master);
-                    self.fill_circle(cap.x + 15.0, bar_cy, 3.6, ACCENT_LISTEN, 0.96 * master);
+                    self.paint_particle_orb(cap.x + 15.0, bar_cy, ACCENT_LISTEN, ACCENT_SHIMMER, master);
+                    if !ctx.hover_hint && lang::code() == "zh" && cap.w >= 205.0 {
+                        let wave = if p > 0.6 { "⠂⠖⠿⠦⠂" } else { "⠂⠆⠶⠆⠂" };
+                        self.draw_text(wave, &self.fmt_mono_sm, RectF {
+                            x: cap.x + 91.0, y: cap.y, w: 52.0, h: bar_h,
+                        }, ACCENT_SHIMMER, (0.72 + 0.28 * p) * master, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
                 } else {
-                    self.fill_circle(cap.x + 15.0, bar_cy, 3.5, DOT_OFFLINE, 0.90 * master);
+                    self.fill_circle(cap.x + 15.0, bar_cy, 3.0, DOT_OFFLINE, 0.88 * master);
                 }
                 self.paint_compact_buttons(cap, ctx);
                 let avail = (text_right_edge(cap.w, cap.h, false) - 27.0).max(20.0);
                 let label = if ctx.hover_hint {
-                    lang::tr("Click for hub", &[])
+                    label!(lang::tr("Click for hub", &[]))
                 } else if *connected {
-                    lang::tr("Always listening", &[])
+                    label!(lang::tr("Always listening", &[]))
                 } else {
-                    format!("Kalino · {}", lang::tr("Offline", &[]))
+                    label!(format!("{BRAND_NAME} · {}", lang::tr("Offline", &[])))
                 };
                 self.draw_text(
                     &label,
-                    &self.fmt_body,
+                    &self.fmt_small_bold,
                     RectF {
                         x: cap.x + 27.0,
                         y: cap.y,
@@ -705,42 +1278,76 @@ impl D2dSurface {
                 elapsed_secs,
                 ..
             } => {
-                let bar_col = if *connected { ACCENT_THINK } else { ACCENT_APPROVE };
-                // Rolling 9-bar real loudness waveform
-                let bar_w = 2.6;
-                let bar_gap = 2.4;
+                // Multi-column fiery ember -> nebula ASCII particle jet driven by live wave_bars
+                let max_rows = 4usize;
+                let col_w = 7.0;
+                let row_h = 8.0;
                 let start_x = cap.x + 14.0;
-                for (i, lvl) in ctx.wave_bars.iter().enumerate() {
-                    let bh = (lvl * 20.0).max(3.5);
-                    let bx = start_x + i as f64 * (bar_w + bar_gap);
-                    self.fill_rr(
-                        RectF {
-                            x: bx,
-                            y: bar_cy - bh * 0.5,
-                            w: bar_w,
-                            h: bh,
-                        },
-                        bar_w * 0.5,
-                        bar_col,
-                        0.94 * master,
-                    );
-                }
+                let base_y = bar_cy + (max_rows as f64 * row_h) * 0.5 - row_h;
+                let mut buf = [0u8; 4];
+
+                // Warm ember glow bed beneath active jet
+                self.fill_rr(
+                    RectF {
+                        x: start_x - 2.0,
+                        y: base_y + 1.5,
+                        w: ctx.wave_bars.len() as f64 * col_w + 4.0,
+                        h: 5.0,
+                    },
+                    2.5,
+                    if *connected { ACCENT_EMBER } else { ACCENT_EMBER_GLOW },
+                    0.18 * master,
+                );
+
+                visit_wave_jet(&ctx.wave_bars, if ctx.reduced_motion { 0.0 } else { ctx.phase }, max_rows, |cell| {
+                    let rgb = wave_cell_color(&cell, *connected);
+                    let cx = start_x + cell.col as f64 * col_w;
+                    let cy = base_y - cell.row as f64 * row_h;
+                    if cell.is_dust {
+                        self.fill_circle(
+                            cx + col_w * 0.5,
+                            cy + row_h * 0.5,
+                            1.05,
+                            rgb,
+                            cell.alpha * master,
+                        );
+                    } else {
+                        let s = cell.ch.encode_utf8(&mut buf);
+                        self.draw_text(
+                            s,
+                            &self.fmt_mono_xs,
+                            RectF {
+                                x: cx - 2.5,
+                                y: cy - 3.0,
+                                w: col_w + 5.0,
+                                h: row_h + 6.0,
+                            },
+                            rgb,
+                            cell.alpha * master,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                    }
+                });
+
                 self.paint_compact_buttons(cap, ctx);
-                let text_x = cap.x + 64.0;
+                let tag_x = start_x + ctx.wave_bars.len() as f64 * col_w + 8.0;
+                self.signal(tag_x, bar_cy, 58.0, "[LIVE]", ACCENT_EMBER_GLOW, master);
+                let text_x = tag_x + 68.0;
                 let right_edge = cap.x + text_right_edge(cap.w, cap.h, false);
                 let avail = (right_edge - text_x).max(24.0);
 
                 if text.is_empty() {
                     let secs = *elapsed_secs as u64;
-                    let timer_str = format!("{}:{:02}", secs / 60, secs % 60);
-                    let listening_str = lang::tr("Listening…", &[]);
+                    let mut counter = self.counter.borrow_mut();
+                    let timer_str = counter.get("time", secs as usize, || format!("{}:{:02}", secs / 60, secs % 60));
+                    let listening_str = label!(lang::tr("Listening…", &[]));
                     self.draw_text(
                         &listening_str,
-                        &self.fmt_body,
+                        &self.fmt_body_bold,
                         RectF {
                             x: text_x,
                             y: cap.y,
-                            w: (avail - 42.0).max(20.0),
+                            w: (avail - 44.0).max(20.0),
                             h: bar_h,
                         },
                         TEXT_PRIMARY,
@@ -749,109 +1356,95 @@ impl D2dSurface {
                     );
                     self.draw_text(
                         &timer_str,
-                        &self.fmt_small,
+                        &self.fmt_mono_sm,
                         RectF {
-                            x: right_edge - 40.0,
+                            x: right_edge - 42.0,
                             y: cap.y,
-                            w: 40.0,
+                            w: 42.0,
                             h: bar_h,
                         },
-                        TEXT_SECONDARY,
-                        0.85 * master,
+                        ACCENT_EMBER_GLOW,
+                        0.90 * master,
                         DWRITE_TEXT_ALIGNMENT_TRAILING,
                     );
                 } else {
-                    // Layered caption: stable confirmed prefix (primary ink) + live changing tail (secondary ink)
-                    let max_units = (avail / 6.8).floor().max(6.0) as usize;
-                    let total_units = crate::bubble::text_units(text);
-                    if total_units <= max_units && !ctx.caption_stable.is_empty() && !ctx.caption_live.is_empty() {
-                        let stable_ratio = (crate::bubble::text_units(ctx.caption_stable) as f64
-                            / total_units.max(1) as f64)
-                            .clamp(0.15, 0.85);
-                        let stable_w = (avail * stable_ratio).min(crate::bubble::text_units(ctx.caption_stable) as f64 * 7.2 + 4.0);
-                        self.draw_text(
-                            ctx.caption_stable,
-                            &self.fmt_body,
-                            RectF {
-                                x: text_x,
-                                y: cap.y,
-                                w: stable_w,
-                                h: bar_h,
-                            },
-                            TEXT_PRIMARY,
-                            master,
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                        );
-                        self.draw_text(
-                            ctx.caption_live,
-                            &self.fmt_body,
-                            RectF {
-                                x: text_x + stable_w,
-                                y: cap.y,
-                                w: (avail - stable_w).max(12.0),
-                                h: bar_h,
-                            },
-                            TEXT_SECONDARY,
-                            0.88 * master,
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                        );
-                    } else {
-                        let shown = truncate_head(text, max_units);
-                        self.draw_text(
-                            &shown,
-                            &self.fmt_body,
-                            RectF {
-                                x: text_x,
-                                y: cap.y,
-                                w: avail,
-                                h: bar_h,
-                            },
-                            TEXT_PRIMARY,
-                            master,
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                        );
-                    }
+                    self.paint_caption(text, ctx, RectF { x: text_x, y: cap.y, w: avail, h: bar_h });
                 }
             }
             IslandMode::Thinking { text, meta } => {
                 if !ctx.reduced_motion {
                     self.paint_thinking_shimmer(cap, ctx.phase, master);
                 }
-                self.paint_spinner_arc(cap.x + 20.0, bar_cy, 8.0, if ctx.reduced_motion { 0.4 } else { ctx.phase }, master);
+                self.paint_ascii_vortex(
+                    cap.x + 24.0,
+                    bar_cy,
+                    14.0,
+                    ctx.phase,
+                    ctx.reduced_motion,
+                    master,
+                );
                 self.paint_stop_button(cap, ctx);
 
                 let (stop_vis, _) = stop_button_rects(cap.w, cap.h);
                 let mut right_cursor = cap.x + stop_vis.x - 8.0;
 
-                // Right-side badges: step + ⚡ Fast + effort level
                 if meta.step > 0 {
-                    let step_label = lang::tr("Step {n}", &[("n", &meta.step.to_string())]);
-                    let bw = 48.0;
+                    let mut counter = self.counter.borrow_mut();
+                    let step_label = counter.get("step", meta.step, || format!("#{}", meta.step));
+                    let bw = 36.0;
                     right_cursor -= bw;
-                    self.paint_pill_badge(right_cursor, bar_cy - 10.0, bw, 20.0, &step_label, TEXT_SECONDARY, 0.11, master);
+                    self.paint_ascii_badge(
+                        right_cursor,
+                        bar_cy - 10.0,
+                        bw,
+                        20.0,
+                        &step_label,
+                        TEXT_SECONDARY,
+                        0.12,
+                        master,
+                    );
                     right_cursor -= 5.0;
                 }
                 if meta.fast {
-                    let bw = 58.0;
+                    let bw = 60.0;
                     right_cursor -= bw;
-                    self.paint_pill_badge(right_cursor, bar_cy - 10.0, bw, 20.0, "⚡ Fast", ACCENT_APPROVE, 0.16, master);
+                    self.paint_ascii_badge(
+                        right_cursor,
+                        bar_cy - 10.0,
+                        bw,
+                        20.0,
+                        "⚡ FAST",
+                        ACCENT_EMBER_GLOW,
+                        0.20,
+                        master,
+                    );
                     right_cursor -= 5.0;
                 }
                 if !meta.effort.is_empty() {
-                    let lvl = ReasoningLevel::parse(&meta.effort).short_label();
-                    let bw = 46.0;
+                    let mut effort = self.effort.borrow_mut();
+                    let lvl = effort.get(&meta.effort, 0, || ReasoningLevel::parse(&meta.effort).short_label());
+                    let bw = 48.0;
                     right_cursor -= bw;
-                    self.paint_pill_badge(right_cursor, bar_cy - 10.0, bw, 20.0, &lvl, ACCENT_THINK, 0.16, master);
+                    self.paint_ascii_badge(
+                        right_cursor,
+                        bar_cy - 10.0,
+                        bw,
+                        20.0,
+                        &lvl,
+                        ACCENT_NEBULA_SOFT,
+                        0.18,
+                        master,
+                    );
                     right_cursor -= 6.0;
                 }
 
-                let text_x = cap.x + 36.0;
+                self.scan(cap.x + 43.0, bar_cy, "[ THINK ]", ctx);
+                let text_x = cap.x + 121.0;
                 let avail = (right_cursor - text_x).max(24.0);
-                let label = if text.is_empty() {
+                let mut status = self.status.borrow_mut();
+                let label = status.get(text, 0, || if text.is_empty() {
                     lang::tr("Thinking", &[])
-                } else {
-                    text.clone()
-                };
+                } else { rebrand(text) });
                 self.draw_text(
                     &label,
                     &self.fmt_body_bold,
@@ -867,9 +1460,24 @@ impl D2dSurface {
                 );
             }
             IslandMode::Working { text, acting, step } => {
-                let col = if *acting { ACCENT_THINK } else { ACCENT_APPROVE };
-                self.fill_circle(cap.x + 18.0, bar_cy, 7.0 + 2.0 * p, col, (0.16 + 0.14 * p) * master);
-                self.fill_circle(cap.x + 18.0, bar_cy, 4.0, col, 0.96 * master);
+                if *acting {
+                    self.paint_ascii_vortex(
+                        cap.x + 24.0,
+                        bar_cy,
+                        14.0,
+                        ctx.phase * 1.25,
+                        ctx.reduced_motion,
+                        master,
+                    );
+                } else {
+                    self.paint_particle_orb(
+                        cap.x + 18.0,
+                        bar_cy,
+                        ACCENT_EMBER_GLOW,
+                        ACCENT_EMBER,
+                        (0.75 + 0.25 * p) * master,
+                    );
+                }
 
                 let mut right_cursor = if *acting {
                     self.paint_stop_button(cap, ctx);
@@ -881,24 +1489,42 @@ impl D2dSurface {
                 };
 
                 if *acting && *step > 0 {
-                    let step_label = lang::tr("Step {n}", &[("n", &step.to_string())]);
-                    let bw = 48.0;
+                    let mut counter = self.counter.borrow_mut();
+                    let step_label = counter.get("step", *step, || format!("#{}", step));
+                    let bw = 36.0;
                     right_cursor -= bw;
-                    self.paint_pill_badge(right_cursor, bar_cy - 10.0, bw, 20.0, &step_label, TEXT_SECONDARY, 0.11, master);
+                    self.paint_ascii_badge(
+                        right_cursor,
+                        bar_cy - 10.0,
+                        bw,
+                        20.0,
+                        &step_label,
+                        ACCENT_NEBULA_SOFT,
+                        0.14,
+                        master,
+                    );
                     right_cursor -= 6.0;
                 }
 
-                let text_x = cap.x + 33.0;
-                let avail = (right_cursor - text_x).max(24.0);
-                let label = if text.is_empty() {
-                    lang::tr("Working…", &[])
+                let text_x = if *acting {
+                    self.scan(cap.x + 43.0, bar_cy, "[ EXEC ]", ctx);
+                    cap.x + 121.0
+                } else if text == label!(lang::tr("Done", &[])) || text == "Done" {
+                    self.signal(cap.x + 32.0, bar_cy, 52.0, "[ OK ]", ACCENT_LISTEN, master);
+                    cap.x + 94.0
                 } else {
-                    text.clone()
+                    cap.x + 36.0
                 };
+                let avail = (right_cursor - text_x).max(24.0);
                 let max_u = (avail / 6.8).floor().max(4.0) as usize;
+                let mut status = self.status.borrow_mut();
+                let label = status.get(text, usize::MAX - max_u, || {
+                    let full = if text.is_empty() { lang::tr("Working…", &[]) } else { rebrand(text) };
+                    truncate_tail(&full, max_u)
+                });
                 self.draw_text(
-                    &truncate_tail(&label, max_u),
-                    &self.fmt_body,
+                    label,
+                    &self.fmt_body_bold,
                     RectF {
                         x: text_x,
                         y: cap.y,
@@ -961,28 +1587,41 @@ impl D2dSurface {
         let pad = 16.0;
         let inner_w = cap.w - pad * 2.0;
 
-        // Top amber badge + kind label
-        self.fill_circle(cap.x + pad + 5.0, cap.y + 22.0, 4.5, ACCENT_APPROVE, 0.96 * master);
+        self.signal(cap.x + pad + 17.0, cap.y + 22.0, 91.0, "[ ! GUARD ]", ACCENT_EMBER_GLOW, master);
+        self.paint_particle_orb(
+            cap.x + pad + 5.0,
+            cap.y + 22.0,
+            ACCENT_EMBER,
+            ACCENT_EMBER_GLOW,
+            master,
+        );
+        let mut cached = self.approval_labels.borrow_mut();
+        if cached.as_ref().is_some_and(|(old, ..)| !old.same_request(card)) {
+            *cached = None;
+        }
+        let (_, badge, detail, verb) = cached.get_or_insert_with(|| (
+            card.clone(), format!(":: {}", card.kind.badge_label()), card.detail_line(),
+            format!("[ {} ]", card.kind.confirm_verb()),
+        ));
         self.draw_text(
-            &card.kind.badge_label(),
-            &self.fmt_small_bold,
+            &badge,
+            &self.fmt_body_bold,
             RectF {
-                x: cap.x + pad + 16.0,
-                y: cap.y + 12.0,
-                w: inner_w - 16.0,
-                h: 20.0,
+                x: cap.x + pad + 118.0,
+                y: cap.y + 10.0,
+                w: inner_w - 118.0,
+                h: 24.0,
             },
-            ACCENT_APPROVE,
-            0.96 * master,
+            ACCENT_EMBER_GLOW,
+            0.98 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        // Why (main explanation)
-        let detail = card.detail_line();
+        // Why (crisp high-contrast Chinese/English explanation)
         let why_text = if card.why.is_empty() {
-            lang::tr("Confirm this action before continuing", &[])
+            label!(lang::tr("Confirm this action before continuing", &[]))
         } else {
-            card.why.clone()
+            &card.why
         };
         self.draw_text(
             &why_text,
@@ -994,11 +1633,11 @@ impl D2dSurface {
                 h: (cap.h - 38.0 - if detail.is_empty() { 56.0 } else { 86.0 }).max(1.0),
             },
             TEXT_PRIMARY,
-            0.96 * master,
+            0.98 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        // Optional target + preview inset chip
+        // Target + preview inset ASCII chip
         if !detail.is_empty() {
             let chip = RectF {
                 x: cap.x + pad,
@@ -1006,18 +1645,26 @@ impl D2dSurface {
                 w: inner_w,
                 h: 24.0,
             };
-            self.fill_rr(chip, 8.0, WHITE, CARD_BG_ALPHA * master);
+            self.paint_ascii_chip(
+                chip,
+                10.0,
+                BG_OBSIDIAN_CARD,
+                0.92,
+                ACCENT_EMBER,
+                0.38,
+                master,
+            );
             self.draw_text(
                 &detail,
-                &self.fmt_small,
+                &self.fmt_mono_sm,
                 RectF {
-                    x: chip.x + 8.0,
+                    x: chip.x + 10.0,
                     y: chip.y,
-                    w: chip.w - 16.0,
+                    w: chip.w - 20.0,
                     h: chip.h,
                 },
                 TEXT_SECONDARY,
-                0.90 * master,
+                0.94 * master,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
         }
@@ -1034,23 +1681,31 @@ impl D2dSurface {
             h: layout.deny.h,
         };
         let deny_bg = if ctx.pressed == UpgradedHit::ApproveDeny {
-            CARD_SELECTED_ALPHA
+            BG_OBSIDIAN_RAISED
         } else if ctx.hovered == UpgradedHit::ApproveDeny {
-            CARD_HOVER_ALPHA
+            BG_OBSIDIAN_RAISED
         } else {
-            CARD_BG_ALPHA
+            BG_OBSIDIAN_CARD
         };
-        self.fill_rr(deny_r, 10.0, WHITE, deny_bg * master * arm_alpha);
+        self.paint_ascii_chip(
+            deny_r,
+            12.0,
+            deny_bg,
+            0.92 * arm_alpha,
+            TEXT_MUTED,
+            0.46 * arm_alpha,
+            master,
+        );
         self.draw_text(
-            &lang::tr("Deny", &[]),
+            label!(format!("[ {} ]", lang::tr("Deny", &[]))),
             &self.fmt_body_bold,
             deny_r,
             TEXT_PRIMARY,
-            0.90 * master * arm_alpha,
+            0.92 * master * arm_alpha,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
 
-        // Confirm button (single-click or 600ms hold-to-fill)
+        // Confirm button (single-click or 600ms ASCII density-block `░▒▓█` charging fill)
         let confirm_r = RectF {
             x: cap.x + layout.confirm.x,
             y: cap.y + layout.confirm.y,
@@ -1058,33 +1713,60 @@ impl D2dSurface {
             h: layout.confirm.h,
         };
         let destructive = card.requires_hold();
-        let accent = if destructive { ACCENT_DANGER } else { ACCENT_APPROVE };
-        let base_a = if ctx.hovered == UpgradedHit::ApproveConfirm {
-            if destructive { 0.24 } else { 0.92 }
-        } else if destructive {
-            0.18
+        let accent = if destructive {
+            ACCENT_EMBER
         } else {
-            0.84
+            ACCENT_EMBER_GLOW
         };
-        self.fill_rr(confirm_r, 10.0, accent, base_a * master * arm_alpha);
+        let base_a = if ctx.hovered == UpgradedHit::ApproveConfirm {
+            if destructive { 0.28 } else { 1.0 }
+        } else if destructive {
+            0.16
+        } else {
+            0.95
+        };
+        self.paint_ascii_chip(
+            confirm_r,
+            12.0,
+            accent,
+            base_a * arm_alpha,
+            ACCENT_EMBER_GLOW,
+            0.72 * arm_alpha,
+            master,
+        );
 
-        // 600ms hold progress bar fill inside destructive confirm button
+        // 600ms hold ASCII density-block `░▒▓█` charging overlay
         if destructive && hold_progress > 0.005 {
-            let fill_w = (confirm_r.w * hold_progress.clamp(0.0, 1.0)).max(6.0);
+            let p = hold_progress.clamp(0.0, 1.0);
+            let fill_w = (confirm_r.w * p).max(12.0);
             self.fill_rr(
                 RectF {
-                    x: confirm_r.x + 4.0,
-                    y: confirm_r.y + confirm_r.h - 5.0,
-                    w: (fill_w - 8.0).max(2.0),
-                    h: 3.0,
+                    x: confirm_r.x + 1.0,
+                    y: confirm_r.y + 1.0,
+                    w: (fill_w - 2.0).max(2.0),
+                    h: (confirm_r.h - 2.0).max(2.0),
                 },
-                10.0,
-                accent,
-                0.88 * master,
+                11.0,
+                ACCENT_DANGER,
+                0.21 * master,
+            );
+            let cells = ((confirm_r.w - 30.0) / 6.2).floor().clamp(8.0, 40.0) as usize;
+            let blocks = self.progress_text(hold_glyphs(p, cells));
+            self.draw_text(
+                &blocks,
+                &self.fmt_mono_xs,
+                RectF {
+                    x: confirm_r.x + 14.0,
+                    y: confirm_r.y + confirm_r.h - 12.5,
+                    w: (confirm_r.w - 28.0).max(8.0),
+                    h: 10.0,
+                },
+                ACCENT_EMBER_GLOW,
+                0.96 * master,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
             );
         }
 
-        let verb = card.kind.confirm_verb();
         let fg = if !destructive {
             BG_OBSIDIAN
         } else {
@@ -1093,9 +1775,16 @@ impl D2dSurface {
         self.draw_text(
             &verb,
             &self.fmt_body_bold,
-            confirm_r,
+            RectF {
+                y: if destructive && hold_progress > 0.005 {
+                    confirm_r.y - 4.0
+                } else {
+                    confirm_r.y
+                },
+                ..confirm_r
+            },
             fg,
-            0.96 * master * arm_alpha,
+            0.98 * master * arm_alpha,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
     }
@@ -1119,32 +1808,62 @@ impl D2dSurface {
         let pad = 14.0;
         let header_cy = cap.y + HEADER_HEIGHT * 0.5;
 
-        // Status indicator + header title
-        self.fill_circle(
+        // Top nebula dot-matrix shimmer header accent (inset past 30dp outer corners)
+        let dot_inset = 26.0;
+        let dots = ((cap.w - dot_inset * 2.0) / 12.0).floor().max(1.0) as usize;
+        for i in 0..dots.min(34) {
+            self.fill_circle(
+                cap.x + dot_inset + i as f64 * 12.0,
+                cap.y + 3.5,
+                0.7,
+                ACCENT_NEBULA_SOFT,
+                0.24 * master,
+            );
+        }
+
+        // Status indicator + `:: SKYVOX` header title
+        self.paint_particle_orb(
             cap.x + pad + 4.0,
             header_cy,
-            3.6,
-            if show_stop { ACCENT_THINK } else { ACCENT_LISTEN },
-            0.95 * master,
+            if show_stop {
+                ACCENT_NEBULA_SOFT
+            } else {
+                ACCENT_LISTEN
+            },
+            ACCENT_NEBULA,
+            master,
         );
-        let title = if status.is_empty() { "Kalino" } else { status };
+        let done = !show_stop && (status == "Done" || status == label!(lang::tr("Done", &[])));
+        if done {
+            self.signal(cap.x + pad + 15.0, header_cy, 54.0, "[ OK ]", ACCENT_LISTEN, master);
+            let p = if ctx.reduced_motion { 0.5 } else { pulse(ctx.phase * 1.8) };
+            self.fill_circle(cap.x + pad + 4.0, header_cy, 5.5 + 4.0 * p, ACCENT_LISTEN, (1.0 - p) * 0.35 * master);
+        }
+        let shift = if done { 62.0 } else { 0.0 };
+        let mut cached = self.status.borrow_mut();
+        let title = cached.get(status, 1, || if status.is_empty() {
+            format!(":: {BRAND_UPPER}")
+        } else {
+            format!(":: {}", rebrand(status))
+        });
         self.draw_text(
-            title,
-            &self.fmt_small_bold,
+            &title,
+            &self.fmt_body_bold,
             RectF {
-                x: cap.x + pad + 14.0,
+                x: cap.x + pad + 15.0 + shift,
                 y: cap.y,
-                w: (cap.w - pad * 2.0 - if show_stop { 130.0 } else { 90.0 }).max(40.0),
+                w: (cap.w - pad * 2.0 - shift - if show_stop { 130.0 } else { 90.0 }).max(40.0),
                 h: HEADER_HEIGHT,
             },
-            TEXT_SECONDARY,
-            0.92 * master,
+            ACCENT_NEBULA_SOFT,
+            0.95 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        let layout = ReplyLayout::compute(cap.w, cap.h, preview_lines.len(), all_lines.len(), expanded);
+        let layout =
+            ReplyLayout::compute(cap.w, cap.h, preview_lines.len(), all_lines.len(), expanded);
 
-        // One-click Copy full text button
+        // One-click Copy button (`[⧉]` / `[✓]`)
         let copy_r = RectF {
             x: cap.x + layout.copy_rect(show_stop).x,
             y: cap.y + layout.copy.y,
@@ -1152,67 +1871,69 @@ impl D2dSurface {
             h: layout.copy.h,
         };
         let copy_hover = ctx.hovered == UpgradedHit::ReplyCopy;
-        self.fill_rr(
+        let copy_fg = if copied {
+            ACCENT_LISTEN
+        } else if copy_hover {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        self.paint_ascii_chip(
             copy_r,
-            7.0,
-            if copied { ACCENT_LISTEN } else { WHITE },
-            (if copied {
-                0.20
+            10.0,
+            if copied {
+                ACCENT_LISTEN
             } else if copy_hover {
-                CARD_HOVER_ALPHA
+                ACCENT_NEBULA
             } else {
-                CARD_BG_ALPHA
-            }) * master,
-        );
-        let copy_fg = if copied { ACCENT_LISTEN } else { TEXT_PRIMARY };
-        self.draw_icon(
-            if copied { ICON_CHECK } else { ICON_COPY },
-            true,
-            RectF {
-                x: copy_r.x + 5.0,
-                y: copy_r.y,
-                w: 14.0,
-                h: copy_r.h,
+                BG_OBSIDIAN_CARD
             },
-            copy_fg,
-            0.95 * master,
+            if copied {
+                0.22
+            } else if copy_hover {
+                0.20
+            } else {
+                0.85
+            },
+            if copied {
+                ACCENT_LISTEN
+            } else {
+                ACCENT_NEBULA_SOFT
+            },
+            0.46,
+            master,
         );
+        let copy_label = if copied {
+            label!(format!("✓ {}", lang::tr("Copied", &[])))
+        } else {
+            label!(format!("⧉ {}", lang::tr("Copy", &[])))
+        };
         self.draw_text(
-            &if copied {
-                lang::tr("Copied", &[])
-            } else {
-                lang::tr("Copy", &[])
-            },
+            &copy_label,
             &self.fmt_tiny,
-            RectF {
-                x: copy_r.x + 19.0,
-                y: copy_r.y,
-                w: copy_r.w - 22.0,
-                h: copy_r.h,
-            },
+            copy_r,
             copy_fg,
-            0.95 * master,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            0.96 * master,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
         );
 
         if show_stop {
             self.paint_stop_button(cap, ctx);
         }
 
-        // Hairline divider
-        self.fill_rr(
-            RectF {
-                x: cap.x + pad,
-                y: cap.y + HEADER_HEIGHT,
-                w: (cap.w - pad * 2.0).max(1.0),
-                h: 1.0,
-            },
-            0.0,
-            WHITE,
-            HAIRLINE_ALPHA * master,
-        );
+        // Dotted nebula hairline divider
+        let div_cols = ((cap.w - pad * 2.0) / 6.0).floor().max(1.0) as usize;
+        for i in 0..div_cols {
+            self.fill_circle(
+                cap.x + pad + i as f64 * 6.0,
+                cap.y + HEADER_HEIGHT,
+                0.6,
+                ACCENT_NEBULA,
+                0.28 * master,
+            );
+        }
 
-        // Body lines (clipped viewport for smooth expanded scrolling)
+        // Body lines (crisp ice-silver text, clipped viewport)
         let vp = RectF {
             x: cap.x + layout.body_viewport.x,
             y: cap.y + layout.body_viewport.y,
@@ -1246,11 +1967,10 @@ impl D2dSurface {
                     h: 20.0,
                 },
                 TEXT_PRIMARY,
-                0.96 * master,
+                0.98 * master,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
         }
-        // Subtle scrollbar when expanded and scrollable
         if expanded && layout.max_scroll > 1.0 {
             let total_h = (lines.len() as f64 * 20.0).max(vp.h);
             let thumb_h = (vp.h * (vp.h / total_h)).max(24.0);
@@ -1264,15 +1984,15 @@ impl D2dSurface {
                     h: thumb_h,
                 },
                 1.5,
-                WHITE,
-                0.28 * master,
+                ACCENT_NEBULA_SOFT,
+                0.55 * master,
             );
         }
         unsafe {
             self.rt.PopAxisAlignedClip();
         }
 
-        // Expand / Collapse toggle button
+        // Expand / Collapse button (`[⤢]` / `[⤡]`)
         if let Some(exp) = layout.expand {
             let er = RectF {
                 x: cap.x + exp.x,
@@ -1281,109 +2001,423 @@ impl D2dSurface {
                 h: exp.h,
             };
             let is_hover = ctx.hovered == UpgradedHit::ReplyToggleExpand;
-            self.fill_rr(
+            self.paint_ascii_chip(
                 er,
-                7.0,
-                WHITE,
-                (if is_hover { CARD_HOVER_ALPHA } else { CARD_BG_ALPHA }) * master,
+                10.0,
+                if is_hover {
+                    ACCENT_NEBULA
+                } else {
+                    BG_OBSIDIAN_CARD
+                },
+                if is_hover { 0.24 } else { 0.85 },
+                ACCENT_NEBULA_SOFT,
+                0.48,
+                master,
             );
             let txt = if expanded {
-                lang::tr("Show less", &[])
+                label!(format!("⤡ {}", lang::tr("Show less", &[])))
             } else {
-                lang::tr("Expand full", &[])
+                label!(format!("⤢ {}", lang::tr("Expand full", &[])))
             };
             self.draw_text(
                 &txt,
                 &self.fmt_tiny,
                 er,
-                ACCENT_THINK,
-                0.95 * master,
+                ACCENT_NEBULA_SOFT,
+                0.96 * master,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             );
         }
 
-        // Final 1-second bottom hairline countdown progress bar
+        // Final 1-second bottom ASCII progress bar (`━━━━····`), inset past 30dp bottom corners
         if let Some(prog) = final_progress {
-            let bar_w = ((cap.w - pad * 2.0) * prog.clamp(0.0, 1.0)).max(0.0);
-            if bar_w > 1.0 {
-                self.fill_rr(
-                    RectF {
-                        x: cap.x + pad,
-                        y: cap.y + cap.h - 3.0,
-                        w: bar_w,
-                        h: 2.0,
-                    },
-                    1.0,
-                    ACCENT_LISTEN,
-                    0.75 * master,
-                );
-            }
+            let edge = 24.0;
+            let start = if layout.expand.is_some() { 104.0 } else { 0.0 };
+            let cells = ((cap.w - edge * 2.0 - start) / 6.0).floor().clamp(10.0, 56.0) as usize;
+            let bar = self.progress_text(progress_glyphs(prog, cells));
+            self.draw_text(
+                &bar,
+                &self.fmt_mono_xs,
+                RectF {
+                    x: cap.x + edge + start,
+                    y: cap.y + cap.h - 11.0,
+                    w: (cap.w - edge * 2.0 - start).max(12.0),
+                    h: 10.0,
+                },
+                ACCENT_LISTEN,
+                0.85 * master,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+        }
+    }
+
+    fn section(&self, r: RectF, text: &str, a: f64) {
+        let label = RectF { w: (r.w - 118.0).max(1.0), ..r };
+        self.draw_text(text, &self.fmt_small_bold, label, reading::ACCENT_SHIMMER, a, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if r.w >= 310.0 {
+            self.draw_text("· ───┬───┬─── +", &self.fmt_mono_sm, r, reading::RULE, a, DWRITE_TEXT_ALIGNMENT_TRAILING);
         }
     }
 
     fn paint_settings(&self, cap: RectF, ctx: &RenderContext<'_>, a: f64) {
+        use reading::{BG_OBSIDIAN, BG_OBSIDIAN_CARD, BG_OBSIDIAN_RAISED, TEXT_PRIMARY, TEXT_SECONDARY,
+            TEXT_MUTED, ACCENT_DANGER, ACCENT_LISTEN, ACCENT_SHIMMER};
         let snap = ctx.hub_snap;
-        let layout = SettingsLayout::compute(cap.w, cap.h, snap);
-        let absolute = |r: RectF| RectF { x: cap.x + r.x, y: cap.y + r.y, ..r };
+        let mut cache = self.settings.borrow_mut();
+        if cache.as_ref().is_some_and(|(old, ..)| old != snap) {
+            *cache = None;
+        }
+        let (_, heading_text, layout) = cache.get_or_insert_with(|| {
+            let mut rows = SettingsLayout::compute(cap.w, cap.h, snap);
+            for row in &mut rows.rows {
+                if row.hit.is_none() && !row.is_note && !row.title.is_empty() {
+                    row.title = if snap.nav.page == HubPage::More {
+                        format!("// {}", row.title)
+                    } else {
+                        format!(":: {}", row.title)
+                    };
+                }
+            }
+            (snap.clone(), format!("// {}", rebrand(&snap.title())), rows)
+        });
+        layout.resize(cap.w, cap.h, snap.nav.scroll);
+        let absolute = |r: RectF| RectF {
+            x: cap.x + r.x,
+            y: cap.y + r.y,
+            ..r
+        };
         let hovered = |hit| ctx.hovered == UpgradedHit::Hub(hit);
         let back = absolute(layout.back);
         let close = absolute(layout.close);
-        for (hit, r) in [(HubHit::Back, back), (HubHit::Close, close)] {
-            self.fill_rr(r, 12.0, WHITE, if hovered(hit) { 0.15*a } else { 0.065*a });
-        }
-        self.draw_text(&format!("←  {}", lang::tr("Back", &[])), &self.fmt_small_bold, back,
-            TEXT_SECONDARY, a, DWRITE_TEXT_ALIGNMENT_CENTER);
-        self.draw_icon(ICON_CLOSE, true, close, TEXT_PRIMARY, a);
-        let heading = RectF { x: back.x + back.w + 12.0, w: (cap.w - 164.0).max(1.0), ..back };
-        self.draw_text(&snap.title(), &self.fmt_title, heading, TEXT_PRIMARY, a, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        self.paint_ascii_chip(
+            back,
+            10.0,
+            if hovered(HubHit::Back) {
+                ACCENT_NEBULA
+            } else {
+                BG_OBSIDIAN_CARD
+            },
+            if hovered(HubHit::Back) { 0.24 } else { 0.88 },
+            ACCENT_NEBULA_SOFT,
+            0.48,
+            a,
+        );
+        self.draw_text(
+            label!(format!("[← {}]", lang::tr("Back", &[]))),
+            &self.fmt_small_bold,
+            back,
+            if hovered(HubHit::Back) {
+                TEXT_PRIMARY
+            } else {
+                ACCENT_NEBULA_SOFT
+            },
+            a,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+
+        self.paint_ascii_chip(
+            close,
+            10.0,
+            if hovered(HubHit::Close) {
+                ACCENT_DANGER
+            } else {
+                BG_OBSIDIAN_CARD
+            },
+            if hovered(HubHit::Close) { 0.24 } else { 0.88 },
+            if hovered(HubHit::Close) {
+                ACCENT_DANGER
+            } else {
+                TEXT_MUTED
+            },
+            0.45,
+            a,
+        );
+        self.draw_text(
+            "[×]",
+            &self.fmt_mono_sm,
+            close,
+            if hovered(HubHit::Close) {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+            a,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+
+        let heading = RectF {
+            x: back.x + back.w + 12.0,
+            w: (cap.w - 164.0).max(1.0),
+            ..back
+        };
+        self.draw_text(
+            heading_text,
+            &self.fmt_title,
+            heading,
+            TEXT_PRIMARY,
+            a,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
         let vp = absolute(layout.viewport);
-        unsafe { self.rt.PushAxisAlignedClip(&rect_f(vp.x, vp.y, vp.w, vp.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&rect_f(vp.x, vp.y, vp.w, vp.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        if let Some(segs) = layout.asr_segs {
+            let slot = absolute(RectF {
+                x: segs[0].1.x,
+                y: segs[0].1.y,
+                w: segs[0].1.w * 4.0,
+                h: segs[0].1.h,
+            });
+            if slot.y < vp.y + vp.h && slot.y + slot.h > vp.y {
+                self.paint_ascii_chip(
+                    slot,
+                    12.0,
+                    BG_OBSIDIAN,
+                    0.92,
+                    ACCENT_NEBULA_DEEP,
+                    0.46,
+                    a,
+                );
+                for (idx, (backend, r_local)) in segs.into_iter().enumerate() {
+                    let r = RectF {
+                        x: cap.x + r_local.x + 2.0,
+                        y: cap.y + r_local.y + 2.0,
+                        w: r_local.w - 4.0,
+                        h: r_local.h - 4.0,
+                    };
+                    let selected = snap.asr_backend == backend;
+                    let hot = hovered(HubHit::AsrBackend(backend));
+                    if selected {
+                        self.paint_ascii_chip(
+                            r,
+                            10.0,
+                            ACCENT_SHIMMER,
+                            CARD_SELECTED_ALPHA,
+                            ACCENT_SHIMMER,
+                            0.52,
+                            a,
+                        );
+                    } else if hot {
+                        self.fill_rr(r, 10.0, ACCENT_NEBULA, CARD_HOVER_ALPHA * a);
+                    }
+                    let mut cache = self.hub_text.asr[idx].borrow_mut();
+                    let lbl = cache.get("", selected as usize, || segment_label(backend.label(), selected));
+                    self.draw_text(
+                        lbl,
+                        if selected { &self.fmt_tiny } else { &self.fmt_tiny },
+                        r,
+                        if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        0.98 * a,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                }
+            }
+        }
         for row in &layout.rows {
             let r = absolute(row.rect);
-            if r.y >= vp.y + vp.h || r.y + r.h <= vp.y { continue; }
+            if r.y >= vp.y + vp.h || r.y + r.h <= vp.y {
+                continue;
+            }
             if row.title.is_empty() {
-                self.fill_rr(RectF { y: r.y + 2.0, h: 1.0, ..r }, 0.5, WHITE, a*0.09);
+                // Dotted ASCII separator
+                let cols = (r.w / 7.0).floor().max(1.0) as usize;
+                for c in 0..cols {
+                    self.fill_circle(r.x + c as f64 * 7.0, r.y + 3.0, 0.65, ACCENT_NEBULA, 0.24 * a);
+                }
                 continue;
             }
             let active = row.hit.is_some();
             let hot = row.hit.is_some_and(hovered);
-            let color = if row.warning { ACCENT_DANGER } else if row.checked { ACCENT_LISTEN } else { ACCENT_THINK };
+            let accent = if row.warning {
+                ACCENT_DANGER
+            } else if row.checked {
+                ACCENT_LISTEN
+            } else {
+                ACCENT_NEBULA_SOFT
+            };
+
             if active {
                 let pressed = row.hit.is_some_and(|hit| ctx.pressed == UpgradedHit::Hub(hit));
-                self.fill_rr(r, 9.0, if row.checked || pressed { color } else { WHITE },
-                    a * if pressed { 0.23 } else if hot { 0.15 } else { 0.075 });
+                self.paint_ascii_chip(
+                    r,
+                    if row.is_note { 10.0 } else { 12.0 },
+                    if pressed {
+                        accent
+                    } else if hot {
+                        BG_OBSIDIAN_RAISED
+                    } else if row.is_note {
+                        BG_OBSIDIAN
+                    } else {
+                        BG_OBSIDIAN_CARD
+                    },
+                    if pressed {
+                        0.28
+                    } else if hot {
+                        0.95
+                    } else if row.is_note {
+                        0.52
+                    } else {
+                        0.86
+                    },
+                    if row.checked || hot || row.warning {
+                        accent
+                    } else {
+                        ACCENT_NEBULA_DEEP
+                    },
+                    if row.checked || hot || row.warning { 0.58 } else if row.is_note { 0.32 } else { 0.45 },
+                    a,
+                );
             }
+
             let toggle = matches!(row.hit, Some(HubHit::ToggleIsland | HubHit::TogglePanel));
-            let space = if toggle { 52.0 } else if matches!(row.hit, Some(HubHit::Hotkey(_))) { r.w * 0.62 }
-                else if row.hit == Some(HubHit::Models) { r.w * 0.49 }
-                else if row.detail.is_empty() { 0.0 } else { 24.0 };
-            let left = if row.checked && !toggle {
-                self.draw_icon(ICON_CHECK, true, RectF { x: r.x + 8.0, w: 18.0, ..r }, ACCENT_LISTEN, a);
-                31.0
-            } else { 12.0 };
-            let label = RectF { x: r.x + left, w: (r.w - left - space - 14.0).max(1.0), ..r };
-            self.draw_text(&row.title, if active { &self.fmt_body } else { &self.fmt_small_bold },
-                label, if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, a, DWRITE_TEXT_ALIGNMENT_LEADING);
+            let space = if toggle {
+                72.0
+            } else if row.hit == Some(HubHit::ConfigureCustomStt) {
+                84.0
+            } else if matches!(row.hit, Some(HubHit::Hotkey(_))) {
+                r.w * 0.62
+            } else if row.hit == Some(HubHit::Models) {
+                r.w * 0.49
+            } else if row.detail.is_empty() {
+                0.0
+            } else {
+                28.0
+            };
+
+            let left = if snap.nav.page == HubPage::Models && active {
+                self.draw_text(if row.checked { "[■]" } else if hot { "[>]" } else { "::" },
+                    &self.fmt_mono_bold, RectF { x: r.x + 6.0, w: 30.0, ..r },
+                    if row.checked { ACCENT_LISTEN } else if hot { ACCENT_SHIMMER } else { TEXT_MUTED },
+                    a, DWRITE_TEXT_ALIGNMENT_CENTER);
+                40.0
+            } else if row.checked && !toggle {
+                self.draw_text(
+                    "[✓]",
+                    &self.fmt_mono_sm,
+                    RectF {
+                        x: r.x + 6.0,
+                        w: 28.0,
+                        ..r
+                    },
+                    ACCENT_LISTEN,
+                    a,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+                36.0
+            } else {
+                12.0
+            };
+
+            let label = RectF {
+                x: r.x + left,
+                w: (r.w - left - space - 14.0).max(1.0),
+                ..r
+            };
+            if active && row.is_note {
+                self.draw_text(
+                    &row.title,
+                    &self.fmt_tiny,
+                    label,
+                    if hot { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    a,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+            } else if active {
+                self.draw_text(
+                    &row.title,
+                    &self.fmt_small,
+                    label,
+                    TEXT_PRIMARY,
+                    a,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+            } else if snap.nav.page == HubPage::More {
+                self.section(label, &row.title, a);
+            } else {
+                self.draw_text(
+                    &row.title,
+                    &self.fmt_small,
+                    label,
+                    TEXT_SECONDARY,
+                    a,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+            }
+
             if toggle {
-                let track = RectF { x: r.x + r.w - 46.0, y: r.y + r.h*0.5 - 9.0, w: 34.0, h: 18.0 };
-                self.fill_rr(track, 9.0, if row.checked { ACCENT_LISTEN } else { WHITE },
-                    a * if row.checked { 0.85 } else { 0.2 });
-                self.fill_circle(track.x + if row.checked { 25.0 } else { 9.0 }, track.y + 9.0, 6.5, WHITE, a);
+                let badge_r = RectF {
+                    x: r.x + r.w - 70.0,
+                    y: r.y + (r.h - 20.0) * 0.5,
+                    w: 60.0,
+                    h: 20.0,
+                };
+                let on = row.checked;
+                self.paint_ascii_chip(
+                    badge_r,
+                    10.0,
+                    if on { ACCENT_LISTEN } else { BG_OBSIDIAN },
+                    if on { 0.12 } else { 0.85 },
+                    if on { ACCENT_LISTEN } else { TEXT_MUTED },
+                    0.55,
+                    a,
+                );
+                self.draw_text(
+                    toggle_badge(on),
+                    &self.fmt_mono_sm,
+                    badge_r,
+                    if on { ACCENT_LISTEN } else { TEXT_SECONDARY },
+                    a,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
             } else if !row.detail.is_empty() {
-                let detail = RectF { x: r.x + r.w - space - 12.0, w: space, ..r };
-                self.draw_text(&row.detail, &self.fmt_small_bold, detail,
-                    if row.warning || hot { color } else { TEXT_SECONDARY }, a, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                let detail = RectF {
+                    x: r.x + r.w - space - 12.0,
+                    w: space,
+                    ..r
+                };
+                self.draw_text(
+                    &row.detail,
+                    if row.hit == Some(HubHit::ConfigureCustomStt) { &self.fmt_tiny } else { &self.fmt_mono_sm },
+                    detail,
+                    if row.hit == Some(HubHit::ConfigureCustomStt) {
+                        if hot { TEXT_PRIMARY } else { ACCENT_SHIMMER }
+                    } else if row.warning || hot {
+                        accent
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                    a,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                );
             }
         }
-        unsafe { self.rt.PopAxisAlignedClip(); }
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
         if layout.max_scroll > 0.0 {
             let h = (vp.h * vp.h / (vp.h + layout.max_scroll)).max(18.0);
             let y = vp.y + (vp.h - h) * layout.offset / layout.max_scroll;
-            self.fill_rr(RectF { x: vp.x + vp.w + 5.0, y, w: 3.0, h }, 1.5, WHITE, a * 0.35);
+            self.fill_rr(
+                RectF {
+                    x: vp.x + vp.w + 5.0,
+                    y,
+                    w: 3.0,
+                    h,
+                },
+                1.5,
+                ACCENT_NEBULA_SOFT,
+                a * 0.55,
+            );
         }
     }
 
     fn paint_hub(&self, cap: RectF, ctx: &RenderContext<'_>) {
+        use reading::{BG_OBSIDIAN, BG_OBSIDIAN_CARD, BG_OBSIDIAN_RAISED, TEXT_PRIMARY, TEXT_SECONDARY,
+            TEXT_MUTED, ACCENT_DANGER, ACCENT_LISTEN, ACCENT_EMBER_GLOW, ACCENT_SHIMMER};
         let master = ctx.master_alpha * (0.45 + 0.55 * ctx.text_fade_in);
         let snap = ctx.hub_snap;
         if snap.nav.page != HubPage::Main {
@@ -1393,71 +2427,125 @@ impl D2dSurface {
         let layout = HubLayout::compute(cap.w);
         let pad = 16.0;
 
-        // Header
-        self.fill_circle(
+        // --- Header: `:: SKYVOX` + live online particle dot + `[ ⋯ 更多 ]` + `[×]` ---
+        self.paint_particle_orb(
             cap.x + pad + 5.0,
             cap.y + 22.0,
-            4.2,
-            if snap.connected { ACCENT_LISTEN } else { DOT_OFFLINE },
-            0.95 * master,
+            if snap.connected {
+                ACCENT_LISTEN
+            } else {
+                DOT_OFFLINE
+            },
+            ACCENT_NEBULA,
+            master,
         );
         self.draw_text(
-            &lang::tr("Kalino Control Center", &[]),
-            &self.fmt_title,
+            label!(format!("[ {BRAND_UPPER} ]")),
+            &self.fmt_mono_title,
             RectF {
                 x: cap.x + pad + 16.0,
                 y: cap.y + 8.0,
-                w: 220.0,
+                w: 96.0,
                 h: 28.0,
             },
             TEXT_PRIMARY,
-            0.96 * master,
+            0.98 * master,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        let sub_title = if snap.connected {
+            "// ONLINE"
+        } else {
+            "// OFFLINE"
+        };
+        self.draw_text(
+            sub_title,
+            &self.fmt_mono_sm,
+            RectF {
+                x: cap.x + pad + 112.0,
+                y: cap.y + 9.0,
+                w: 110.0,
+                h: 26.0,
+            },
+            if snap.connected {
+                ACCENT_LISTEN
+            } else {
+                TEXT_MUTED
+            },
+            0.90 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        // In-island settings
+        // In-island settings button (`[ 更多 › ]`)
         let more_r = RectF {
             x: cap.x + layout.more_btn.x,
             y: cap.y + layout.more_btn.y,
             w: layout.more_btn.w,
             h: layout.more_btn.h,
         };
-        self.fill_rr(
+        let more_hover = ctx.hovered == UpgradedHit::Hub(HubHit::MoreMenu);
+        self.paint_ascii_chip(
             more_r,
-            8.0,
-            WHITE,
-            (if ctx.hovered == UpgradedHit::Hub(HubHit::MoreMenu) {
-                CARD_HOVER_ALPHA
+            10.0,
+            if more_hover {
+                ACCENT_NEBULA
             } else {
-                CARD_BG_ALPHA
-            }) * master,
+                BG_OBSIDIAN_CARD
+            },
+            if more_hover { 0.24 } else { 0.88 },
+            ACCENT_NEBULA_SOFT,
+            if more_hover { 0.65 } else { 0.40 },
+            master,
         );
         self.draw_text(
-            &lang::tr("More…", &[]),
-            &self.fmt_small,
+            label!(format!("{} ›", lang::tr("More…", &[]).trim_end_matches('…').trim_end_matches("..."))),
+            &self.fmt_small_bold,
             more_r,
-            TEXT_SECONDARY,
+            if more_hover {
+                TEXT_PRIMARY
+            } else {
+                ACCENT_NEBULA_SOFT
+            },
             0.95 * master,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
 
-        // Close button
+        // Close button (`[×]`)
         let close_r = RectF {
             x: cap.x + layout.close_btn.x,
             y: cap.y + layout.close_btn.y,
             w: layout.close_btn.w,
             h: layout.close_btn.h,
         };
-        if ctx.hovered == UpgradedHit::Hub(HubHit::Close) {
-            self.fill_circle(
-                close_r.x + close_r.w * 0.5,
-                close_r.y + close_r.h * 0.5,
-                close_r.w * 0.5,
-                WHITE,
-                CARD_HOVER_ALPHA * master,
-            );
-        }
-        self.draw_icon(ICON_CLOSE, true, close_r, TEXT_SECONDARY, 0.92 * master);
+        let close_hover = ctx.hovered == UpgradedHit::Hub(HubHit::Close);
+        self.paint_ascii_chip(
+            close_r,
+            10.0,
+            if close_hover {
+                ACCENT_DANGER
+            } else {
+                BG_OBSIDIAN_CARD
+            },
+            if close_hover { 0.24 } else { 0.88 },
+            if close_hover {
+                ACCENT_DANGER
+            } else {
+                TEXT_MUTED
+            },
+            0.45,
+            master,
+        );
+        self.draw_text(
+            "[×]",
+            &self.fmt_mono_sm,
+            close_r,
+            if close_hover {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+            0.95 * master,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
 
         // --- Section 1: Brain Card ---
         let bc = RectF {
@@ -1466,31 +2554,30 @@ impl D2dSurface {
             w: layout.brain_card.w,
             h: layout.brain_card.h,
         };
-        self.fill_rr(bc, 14.0, WHITE, CARD_BG_ALPHA * master);
-        self.draw_text(
-            &lang::tr("Brain", &[]),
-            &self.fmt_tiny,
+        self.paint_ascii_card(bc, 18.0, ACCENT_NEBULA, 101, master);
+        self.frame_marks(bc, 18.0, reading::RULE, master);
+        let brain_hdr = label!(format!("// {}", lang::tr("Brain", &[])));
+        self.section(
             RectF {
-                x: bc.x + 12.0,
-                y: bc.y + 8.0,
-                w: 120.0,
-                h: 16.0,
+                x: bc.x + 16.0,
+                y: bc.y + 5.0,
+                w: bc.w - 32.0,
+                h: 21.0,
             },
-            TEXT_MUTED,
-            0.95 * master,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            brain_hdr,
+            master,
         );
         self.draw_text(
-            &snap.display_model(),
+            self.hub_text.model.borrow_mut().get(&snap.model_name, snap.connected as usize, || snap.display_model()),
             &self.fmt_body_bold,
             RectF {
-                x: bc.x + 12.0,
-                y: bc.y + 25.0,
-                w: bc.w - 24.0,
+                x: bc.x + 16.0,
+                y: bc.y + 26.0,
+                w: bc.w - 32.0,
                 h: 20.0,
             },
             TEXT_PRIMARY,
-            0.96 * master,
+            0.98 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
         if !snap.account_note.is_empty() {
@@ -1498,26 +2585,38 @@ impl D2dSurface {
                 &snap.account_note,
                 &self.fmt_tiny,
                 RectF {
-                    x: bc.x + 12.0,
-                    y: bc.y + 46.0,
-                    w: bc.w - 24.0,
+                    x: bc.x + 16.0,
+                    y: bc.y + 47.0,
+                    w: bc.w - 32.0,
                     h: 16.0,
                 },
                 TEXT_SECONDARY,
-                0.85 * master,
+                0.88 * master,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
         }
 
-        // Reasoning segmented pill background
+        // Reasoning segmented selector (`[ 中 ]` highlighted in nebula violet)
         let seg_bg = RectF {
             x: cap.x + layout.reasoning_segs[0].1.x,
             y: cap.y + layout.reasoning_segs[0].1.y,
             w: layout.reasoning_segs[0].1.w * 4.0,
             h: layout.reasoning_segs[0].1.h,
         };
-        self.fill_rr(seg_bg, 10.0, BLACK, 0.28 * master);
-        let tuning_alpha = if snap.connected && snap.supports_brain_tuning { 1.0 } else { 0.4 };
+        self.paint_ascii_chip(
+            seg_bg,
+            12.0,
+            BG_OBSIDIAN,
+            0.90,
+            ACCENT_NEBULA_DEEP,
+            0.45,
+            master,
+        );
+        let tuning_alpha = if snap.connected && snap.supports_brain_tuning {
+            1.0
+        } else {
+            0.68
+        };
         for (lvl, r_local) in layout.reasoning_segs {
             let r = RectF {
                 x: cap.x + r_local.x + 2.0,
@@ -1528,21 +2627,39 @@ impl D2dSurface {
             let selected = snap.reasoning == lvl;
             let hovered = ctx.hovered == UpgradedHit::Hub(HubHit::Reasoning(lvl));
             if selected {
-                self.fill_rr(r, 8.0, ACCENT_THINK, 0.28 * master);
+                self.paint_ascii_chip(
+                    r,
+                    10.0,
+                    ACCENT_SHIMMER,
+                    CARD_SELECTED_ALPHA,
+                    ACCENT_SHIMMER,
+                    0.45,
+                    master * tuning_alpha,
+                );
             } else if hovered {
-                self.fill_rr(r, 8.0, WHITE, CARD_HOVER_ALPHA * master);
+                self.fill_rr(r, 10.0, ACCENT_NEBULA, CARD_HOVER_ALPHA * master);
             }
+            let mut cache = self.hub_text.reasoning[lvl as usize].borrow_mut();
+            let lbl = cache.get("", selected as usize, || segment_label(&lvl.short_label(), selected));
             self.draw_text(
-                &lvl.short_label(),
-                if selected { &self.fmt_small_bold } else { &self.fmt_small },
+                &lbl,
+                if selected {
+                    &self.fmt_small_bold
+                } else {
+                    &self.fmt_small
+                },
                 r,
-                if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                0.96 * master * tuning_alpha,
+                if selected {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                },
+                0.98 * master * tuning_alpha,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             );
         }
 
-        // ⚡ Fast toggle pill
+        // ⚡ Fast toggle pill (fiery ember orange glow when enabled)
         let fast_r = RectF {
             x: cap.x + layout.fast_btn.x,
             y: cap.y + layout.fast_btn.y,
@@ -1550,24 +2667,39 @@ impl D2dSurface {
             h: layout.fast_btn.h,
         };
         let fast_hover = ctx.hovered == UpgradedHit::Hub(HubHit::FastToggle);
-        self.fill_rr(
+        self.paint_ascii_chip(
             fast_r,
-            10.0,
-            if snap.fast { ACCENT_APPROVE } else { WHITE },
-            (if snap.fast {
-                0.24
+            12.0,
+            if snap.fast {
+                ACCENT_EMBER_GLOW
             } else if fast_hover {
-                CARD_HOVER_ALPHA
+                BG_OBSIDIAN_RAISED
             } else {
-                CARD_BG_ALPHA
-            }) * master,
+                BG_OBSIDIAN
+            },
+            if snap.fast { 0.12 } else { 0.90 },
+            if snap.fast {
+                ACCENT_EMBER_GLOW
+            } else {
+                ACCENT_NEBULA_DEEP
+            },
+            if snap.fast { 0.45 } else { 0.30 },
+            master * tuning_alpha,
         );
         self.draw_text(
-            "⚡ Fast",
-            if snap.fast { &self.fmt_small_bold } else { &self.fmt_small },
+            if snap.fast { "[» FAST]" } else { "» FAST" },
+            if snap.fast {
+                &self.fmt_mono_sm
+            } else {
+                &self.fmt_small
+            },
             fast_r,
-            if snap.fast { ACCENT_APPROVE } else { TEXT_SECONDARY },
-            0.96 * master * tuning_alpha,
+            if snap.fast {
+                ACCENT_EMBER_GLOW
+            } else {
+                TEXT_SECONDARY
+            },
+            0.98 * master * tuning_alpha,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
 
@@ -1578,9 +2710,10 @@ impl D2dSurface {
             w: layout.control_card.w,
             h: layout.control_card.h,
         };
-        self.fill_rr(cc, 14.0, WHITE, CARD_BG_ALPHA * master);
+        self.paint_ascii_card(cc, 18.0, ACCENT_NEBULA_SOFT, 202, master);
+        self.frame_marks(cc, 18.0, reading::RULE, master);
 
-        // Always-listening toggle row
+        // Always-listening toggle row (`[● ON ]` / `[○ OFF]`)
         let al_r = RectF {
             x: cap.x + layout.always_toggle.x,
             y: cap.y + layout.always_toggle.y,
@@ -1588,62 +2721,104 @@ impl D2dSurface {
             h: layout.always_toggle.h,
         };
         if ctx.hovered == UpgradedHit::Hub(HubHit::AlwaysToggle) {
-            self.fill_rr(al_r, 8.0, WHITE, 0.06 * master);
+            self.fill_rr(al_r, 12.0, ACCENT_NEBULA, 0.14 * master);
         }
         self.draw_text(
-            &hotkey_label(HotkeyAction::AlwaysListen),
+            label!(hotkey_label(HotkeyAction::AlwaysListen)),
             &self.fmt_body,
             RectF {
                 x: al_r.x + 4.0,
                 y: al_r.y,
-                w: al_r.w - 60.0,
+                w: (al_r.w - 68.0).max(20.0),
                 h: al_r.h,
             },
             TEXT_PRIMARY,
-            0.96 * master,
+            0.98 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
-        // Switch pill
-        let sw_w = 38.0;
-        let sw_h = 20.0;
         let sw_r = RectF {
-            x: al_r.x + al_r.w - sw_w - 4.0,
-            y: al_r.y + (al_r.h - sw_h) * 0.5,
-            w: sw_w,
-            h: sw_h,
+            x: al_r.x + al_r.w - 62.0,
+            y: al_r.y + (al_r.h - 22.0) * 0.5,
+            w: 60.0,
+            h: 22.0,
         };
-        self.fill_rr(
+        self.paint_ascii_chip(
             sw_r,
-            sw_h * 0.5,
-            if snap.always { ACCENT_LISTEN } else { WHITE },
-            (if snap.always { 0.85 } else { 0.18 }) * master,
+            11.0,
+            if snap.always {
+                ACCENT_LISTEN
+            } else {
+                BG_OBSIDIAN
+            },
+            if snap.always { 0.12 } else { 0.88 },
+            if snap.always {
+                ACCENT_LISTEN
+            } else {
+                TEXT_MUTED
+            },
+            0.62,
+            master,
         );
-        let knob_x = if snap.always {
-            sw_r.x + sw_r.w - sw_h * 0.5
-        } else {
-            sw_r.x + sw_h * 0.5
-        };
-        self.fill_circle(knob_x, sw_r.y + sw_h * 0.5, 7.2, WHITE, 0.98 * master);
-        let key = RectF { x: cap.x + layout.always_key.x, y: cap.y + layout.always_key.y, ..layout.always_key };
-        let hover = ctx.hovered == UpgradedHit::Hub(HubHit::Hotkey(HotkeyAction::AlwaysListen));
-        self.fill_rr(key, 10.0, WHITE, master * if hover { CARD_HOVER_ALPHA } else { 0.06 });
-        self.draw_text(&snap.hotkeys.always_listen, &self.fmt_small_bold, key,
-            if snap.available[HotkeyAction::AlwaysListen as usize] { TEXT_PRIMARY } else { ACCENT_DANGER },
-            master, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-        // Mouse guard label + 3-segment capsule
         self.draw_text(
-            &lang::tr("Mouse guard", &[]),
-            &self.fmt_tiny,
+            toggle_badge(snap.always),
+            &self.fmt_mono_sm,
+            sw_r,
+            if snap.always {
+                ACCENT_LISTEN
+            } else {
+                TEXT_SECONDARY
+            },
+            0.98 * master,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+
+        // Always-listen hotkey recorder box (`[ Ctrl+Alt+L ]`)
+        let key = RectF {
+            x: cap.x + layout.always_key.x,
+            y: cap.y + layout.always_key.y,
+            ..layout.always_key
+        };
+        let key_hover = ctx.hovered == UpgradedHit::Hub(HubHit::Hotkey(HotkeyAction::AlwaysListen));
+        let key_ok = snap.available[HotkeyAction::AlwaysListen as usize];
+        self.paint_ascii_chip(
+            key,
+            12.0,
+            if key_hover {
+                BG_OBSIDIAN_RAISED
+            } else {
+                BG_OBSIDIAN
+            },
+            0.92,
+            if !key_ok {
+                ACCENT_DANGER
+            } else if key_hover {
+                ACCENT_NEBULA_SOFT
+            } else {
+                ACCENT_NEBULA_DEEP
+            },
+            0.60,
+            master,
+        );
+        self.draw_text(
+            self.key_badge(HotkeyAction::AlwaysListen, &snap.hotkeys.always_listen).as_ref(),
+            &self.fmt_mono_sm,
+            key,
+            if key_ok { TEXT_PRIMARY } else { ACCENT_DANGER },
+            0.96 * master,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+
+        // Mouse guard ASCII section header + 3-segment bracket selector
+        let guard_hdr = label!(format!("// {}", lang::tr("Mouse guard", &[])));
+        self.section(
             RectF {
                 x: cc.x + 12.0,
-                y: cap.y + layout.guard_segs[0].1.y - 19.0,
-                w: 180.0,
-                h: 16.0,
+                y: cap.y + layout.guard_segs[0].1.y - 24.0,
+                w: cc.w - 24.0,
+                h: 21.0,
             },
-            TEXT_MUTED,
-            0.95 * master,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            guard_hdr,
+            master,
         );
         let g_bg = RectF {
             x: cap.x + layout.guard_segs[0].1.x,
@@ -1651,7 +2826,15 @@ impl D2dSurface {
             w: layout.guard_segs[0].1.w * 3.0,
             h: layout.guard_segs[0].1.h,
         };
-        self.fill_rr(g_bg, 9.0, BLACK, 0.28 * master);
+        self.paint_ascii_chip(
+            g_bg,
+            12.0,
+            BG_OBSIDIAN,
+            0.90,
+            ACCENT_NEBULA_DEEP,
+            0.45,
+            master,
+        );
         for (mode, r_local) in layout.guard_segs {
             let r = RectF {
                 x: cap.x + r_local.x + 2.0,
@@ -1662,39 +2845,69 @@ impl D2dSurface {
             let selected = snap.mouse_guard == mode;
             let hovered = ctx.hovered == UpgradedHit::Hub(HubHit::MouseGuard(mode));
             if selected {
-                self.fill_rr(r, 7.0, WHITE, CARD_SELECTED_ALPHA * master);
+                self.paint_ascii_chip(
+                    r,
+                    10.0,
+                    ACCENT_SHIMMER,
+                    CARD_SELECTED_ALPHA,
+                    ACCENT_SHIMMER,
+                    0.45,
+                    master,
+                );
             } else if hovered {
-                self.fill_rr(r, 7.0, WHITE, CARD_HOVER_ALPHA * master);
+                self.fill_rr(r, 10.0, ACCENT_NEBULA, CARD_HOVER_ALPHA * master);
             }
-            let lbl = match mode {
+            let mut cache = self.hub_text.guards[mode as usize].borrow_mut();
+            let lbl = cache.get("", selected as usize, || {
+                let raw_lbl = match mode {
                 MouseGuard::Relaxed => lang::tr("Relaxed", &[]),
                 MouseGuard::ClickOnly => lang::tr("Click only", &[]),
                 MouseGuard::Strict => lang::tr("Strict", &[]),
             };
+                segment_label(&raw_lbl, selected)
+            });
             self.draw_text(
                 &lbl,
-                if selected { &self.fmt_small_bold } else { &self.fmt_small },
+                if selected {
+                    &self.fmt_small_bold
+                } else {
+                    &self.fmt_small
+                },
                 r,
-                if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                0.96 * master,
+                if selected {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                },
+                0.98 * master,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             );
         }
 
         let hint = layout.guard_hint;
-        self.draw_text(&guard_description(snap.mouse_guard), &self.fmt_small,
-            RectF { x: cap.x + hint.x, y: cap.y + hint.y, ..hint },
-            (0x9a, 0xa0, 0xad), master, DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.draw_text(
+            self.hub_text.hint.borrow_mut().get("", snap.mouse_guard as usize, || guard_description(snap.mouse_guard)),
+            &self.fmt_small,
+            RectF {
+                x: cap.x + hint.x,
+                y: cap.y + hint.y,
+                ..hint
+            },
+            TEXT_SECONDARY,
+            0.90 * master,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
         // Global hotkeys 2x2 grid (click to record)
         self.draw_text(
-            &talk_hint(),
-            &self.fmt_small,
+            label!(format!(":: {}", talk_hint())),
+            &self.fmt_tiny,
             RectF {
                 x: cap.x + layout.hotkey_hint.x,
                 y: cap.y + layout.hotkey_hint.y,
                 ..layout.hotkey_hint
             },
-            TEXT_MUTED,
+            TEXT_SECONDARY,
             0.95 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
@@ -1706,13 +2919,28 @@ impl D2dSurface {
                 h: r_local.h,
             };
             let hovered = ctx.hovered == UpgradedHit::Hub(HubHit::Hotkey(act));
-            self.fill_rr(
+            let ok = snap.available[act as usize];
+            self.paint_ascii_chip(
                 r,
-                9.0,
-                WHITE,
-                (if hovered { CARD_HOVER_ALPHA } else { 0.06 }) * master,
+                12.0,
+                if hovered {
+                    BG_OBSIDIAN_RAISED
+                } else {
+                    BG_OBSIDIAN
+                },
+                0.92,
+                if !ok {
+                    ACCENT_DANGER
+                } else if hovered {
+                    ACCENT_NEBULA_SOFT
+                } else {
+                    ACCENT_NEBULA_DEEP
+                },
+                if hovered || !ok { 0.65 } else { 0.42 },
+                master,
             );
-            let name = hotkey_label(act);
+            static NAMES: std::sync::OnceLock<[String; 5]> = std::sync::OnceLock::new();
+            let name = &NAMES.get_or_init(|| HotkeyAction::ALL.map(hotkey_label))[act as usize];
             self.draw_text(
                 &name,
                 &self.fmt_small,
@@ -1723,159 +2951,195 @@ impl D2dSurface {
                     h: r.h,
                 },
                 TEXT_SECONDARY,
-                0.94 * master,
+                0.95 * master,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             );
             self.draw_text(
-                snap.hotkeys.get(act),
-                &self.fmt_tiny,
+                &self.key_badge(act, snap.hotkeys.get(act)),
+                &self.fmt_mono_sm,
                 RectF {
-                    x: r.x + 70.0,
+                    x: r.x + 63.0,
                     y: r.y,
-                    w: (r.w - 78.0).max(20.0),
+                    w: (r.w - 67.0).max(20.0),
                     h: r.h,
                 },
-                if snap.available[act as usize] { TEXT_PRIMARY } else { ACCENT_DANGER },
-                0.96 * master,
+                if ok { TEXT_PRIMARY } else { ACCENT_DANGER },
+                0.98 * master,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
             );
         }
 
         // --- Footer Quick Actions ---
-        // Quick text input
+        // Quick text input (`>_ 快捷输入`)
         let qr = RectF {
             x: cap.x + layout.quick_btn.x,
             y: cap.y + layout.quick_btn.y,
             w: layout.quick_btn.w,
             h: layout.quick_btn.h,
         };
-        self.fill_rr(
+        let qr_hover = ctx.hovered == UpgradedHit::Hub(HubHit::QuickInput);
+        self.paint_ascii_chip(
             qr,
-            10.0,
-            ACCENT_THINK,
-            (if ctx.hovered == UpgradedHit::Hub(HubHit::QuickInput) {
-                0.24
-            } else {
-                0.15
-            }) * master,
-        );
-        self.draw_icon(
-            ICON_KEYBOARD,
-            true,
-            RectF {
-                x: qr.x + 10.0,
-                y: qr.y,
-                w: 16.0,
-                h: qr.h,
-            },
-            ACCENT_THINK,
-            0.96 * master,
+            12.0,
+            ACCENT_NEBULA,
+            if qr_hover { 0.28 } else { 0.18 },
+            ACCENT_NEBULA_SOFT,
+            if qr_hover { 0.78 } else { 0.52 },
+            master,
         );
         self.draw_text(
-            &lang::tr("Quick text input", &[]),
+            ">_",
+            &self.fmt_mono_bold,
+            RectF {
+                x: qr.x + 8.0,
+                y: qr.y,
+                w: 20.0,
+                h: qr.h,
+            },
+            ACCENT_NEBULA_SOFT,
+            0.98 * master,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        self.draw_text(
+            label!(lang::tr("Quick text input", &[])),
             &self.fmt_small_bold,
             RectF {
-                x: qr.x + 28.0,
+                x: qr.x + 30.0,
                 y: qr.y,
-                w: qr.w - 34.0,
+                w: (qr.w - 36.0).max(20.0),
                 h: qr.h,
             },
             TEXT_PRIMARY,
-            0.96 * master,
+            0.98 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        // Toggle history panel
+        // Toggle history panel (`:: 对话记录`)
         let pr = RectF {
             x: cap.x + layout.panel_btn.x,
             y: cap.y + layout.panel_btn.y,
             w: layout.panel_btn.w,
             h: layout.panel_btn.h,
         };
-        self.fill_rr(
+        let pr_hover = ctx.hovered == UpgradedHit::Hub(HubHit::TogglePanel);
+        self.paint_ascii_chip(
             pr,
-            10.0,
-            WHITE,
-            (if ctx.hovered == UpgradedHit::Hub(HubHit::TogglePanel) {
-                CARD_HOVER_ALPHA
+            12.0,
+            if pr_hover {
+                BG_OBSIDIAN_RAISED
             } else {
-                CARD_BG_ALPHA
-            }) * master,
+                BG_OBSIDIAN_CARD
+            },
+            0.92,
+            if pr_hover {
+                ACCENT_NEBULA_SOFT
+            } else {
+                ACCENT_NEBULA_DEEP
+            },
+            0.55,
+            master,
         );
-        self.draw_icon(
-            ICON_CHAT,
-            true,
+        self.draw_text(
+            "::",
+            &self.fmt_mono_bold,
             RectF {
-                x: pr.x + 10.0,
+                x: pr.x + 8.0,
                 y: pr.y,
-                w: 16.0,
+                w: 18.0,
                 h: pr.h,
             },
             TEXT_SECONDARY,
             0.95 * master,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
         );
         self.draw_text(
             &if snap.panel_shown {
-                lang::tr("Hide the conversation", &[])
+                label!(lang::tr("Hide the conversation", &[]))
             } else {
-                lang::tr("Show the conversation", &[])
+                label!(lang::tr("Show the conversation", &[]))
             },
             &self.fmt_small,
             RectF {
                 x: pr.x + 28.0,
                 y: pr.y,
-                w: pr.w - 34.0,
+                w: (pr.w - 34.0).max(20.0),
                 h: pr.h,
             },
             TEXT_PRIMARY,
-            0.94 * master,
+            0.95 * master,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        // Quit button
+        // Quit button (`[× 退出]`)
         let qtr = RectF {
             x: cap.x + layout.quit_btn.x,
             y: cap.y + layout.quit_btn.y,
             w: layout.quit_btn.w,
             h: layout.quit_btn.h,
         };
-        self.fill_rr(
+        let qtr_hover = ctx.hovered == UpgradedHit::Hub(HubHit::Quit);
+        self.paint_ascii_chip(
             qtr,
-            10.0,
+            12.0,
             ACCENT_DANGER,
-            (if ctx.hovered == UpgradedHit::Hub(HubHit::Quit) {
-                0.26
-            } else {
-                0.15
-            }) * master,
+            if qtr_hover { 0.28 } else { 0.16 },
+            ACCENT_DANGER,
+            if qtr_hover { 0.80 } else { 0.50 },
+            master,
         );
         self.draw_text(
-            &lang::tr("Quit", &[]),
+            label!(format!("× {}", lang::tr("Quit", &[]))),
             &self.fmt_small_bold,
             qtr,
-            ACCENT_DANGER,
-            0.96 * master,
+            if qtr_hover {
+                TEXT_PRIMARY
+            } else {
+                ACCENT_DANGER
+            },
+            0.98 * master,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
-
     }
 }
 
 impl D2dSurface {
-    fn draw(&self, dib: &Dib, ctx: &RenderContext<'_>) -> windows::core::Result<()> {
+    fn key_badge(&self, action: HotkeyAction, text: &str) -> Ref<'_, str> {
+        let slot = &self.hub_text.keys[action as usize];
+        slot.borrow_mut().get(text, 0, || hotkey_badge(text));
+        Ref::map(slot.borrow(), |c| c.output.as_str())
+    }
+
+    fn draw(&mut self, dib: &Dib, ctx: &RenderContext<'_>) -> windows::core::Result<()> {
         let sub = ctx.dirty.unwrap_or(RECT {
             left: 0,
             top: 0,
             right: dib.w,
             bottom: dib.h,
         });
+        self.scale = ctx.scale;
         let dpi = (96.0 * ctx.scale) as f32;
+        let online = match ctx.mode {
+            IslandMode::Idle { connected }
+            | IslandMode::AlwaysListening { connected }
+            | IslandMode::Dormant { connected, .. }
+            | IslandMode::Listening { connected, .. } => *connected,
+            _ => true,
+        };
+        let cap = ctx.stage.capsule_local;
+        let palette = palette_for_mode(ctx.mode);
+
         unsafe {
             self.rt.BindDC(dib.dc, &sub)?;
             self.rt.SetDpi(dpi, dpi);
+        }
+        // Build or reuse cached static particle shell bitmap BEFORE BeginDraw.
+        self.ensure_shell_cache(cap, ctx.scale, online, palette);
+
+        unsafe {
             self.rt.BeginDraw();
             self.rt.SetTransform(&Matrix3x2::translation(
-                -(sub.left as f64 / ctx.scale) as f32, -(sub.top as f64 / ctx.scale) as f32,
+                -(sub.left as f64 / ctx.scale) as f32,
+                -(sub.top as f64 / ctx.scale) as f32,
             ));
             self.rt.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
@@ -1884,16 +3148,19 @@ impl D2dSurface {
                 a: 0.0,
             }));
 
-            let online = match ctx.mode {
-                IslandMode::Idle { connected }
-                | IslandMode::AlwaysListening { connected }
-                | IslandMode::Dormant { connected, .. }
-                | IslandMode::Listening { connected, .. } => *connected,
-                _ => true,
-            };
-            let cap = ctx.stage.capsule_local;
-            self.paint_shell(cap, online, ctx.master_alpha);
-            self.rt.PushAxisAlignedClip(&rect_f(cap.x, cap.y, cap.w, cap.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.paint_shell(
+                cap,
+                ctx.scale,
+                online,
+                palette,
+                ctx.master_alpha,
+                ctx.phase,
+                ctx.reduced_motion,
+            );
+            self.rt.PushAxisAlignedClip(
+                &rect_f(cap.x, cap.y, cap.w, cap.h),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
             self.paint_mode(cap, ctx);
             self.rt.PopAxisAlignedClip();
             self.rt.EndDraw(None, None)?;

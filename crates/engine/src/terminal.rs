@@ -604,8 +604,6 @@ impl Terminal {
         if s.closed {
             return None;
         }
-        #[cfg(test)]
-        tests::between();
         match change() {
             Some(back) => {
                 s.back = Some(back);
@@ -641,6 +639,27 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Terminal;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    #[test]
+    fn closing_restores_once_and_rejects_late_changes() {
+        let terminal = Terminal::stdio();
+        let count = Arc::new(AtomicUsize::new(0));
+        let restored = count.clone();
+        assert_eq!(terminal.changed_until_the_end(|| {
+            assert!(terminal.state.try_lock().is_err());
+            Some(Box::new(move || { restored.fetch_add(1, Ordering::SeqCst); }))
+        }), Some(true));
+        terminal.close();
+        assert_eq!(terminal.changed_until_the_end(|| panic!("already closed")), None);
+        drop(terminal);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -800,7 +819,7 @@ impl View for Conversation {
 
     fn said(&self, text: &str) {
         let mut t = self.talk();
-        self.stays(&mut t, &tr("Kalino: {line}", &[("line", text)]), "", "");
+        self.stays(&mut t, &tr("SkyVox: {line}", &[("line", text)]), "", "");
     }
 
     fn note(&self, text: &str) {

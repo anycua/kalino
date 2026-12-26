@@ -4,7 +4,7 @@ use kalino_agent::island::tokens::HUB_WIDTH;
 use kalino_agent::island::{hit_test_mode, IslandMode, UpgradedHit};
 use kalino_agent::model_menu::{Act, Entry};
 use kalino_agent::motion::MouseGuard;
-use kalino_agent::settings::Settings;
+use kalino_agent::settings::{custom_stt_summary, mask_api_key, AsrBackend, Settings};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -342,4 +342,110 @@ fn stuck_modifiers_self_heal_via_physical_state_and_win_alt_hotkeys_request_menu
         edges2.route(VK_OEM_COMMA, true, false, bindings),
         Route::Action(HotkeyAction::Listen, true)
     );
+}
+
+#[test]
+fn asr_backend_settings_roundtrip_legacy_compat_and_hit_testing() {
+    // Legacy settings.json without asr_backend or custom_stt_* fields defaults safely to XAsrStream
+    let legacy = Settings::of(&json!({"always_listen": true}));
+    assert_eq!(legacy.asr_backend, AsrBackend::XAsrStream);
+    assert_eq!(legacy.asr_backend.cli_mode(), "xasr-stream");
+    assert!(legacy.custom_stt_url.is_empty());
+    assert!(legacy.custom_stt_model.is_empty());
+    assert!(legacy.custom_stt_key.is_empty());
+
+    // All 4 ASR backends roundtrip cleanly through JSON
+    for (backend, expected) in [
+        (AsrBackend::XAsrStream, "xasr-stream"),
+        (AsrBackend::XAsrOffline, "xasr-offline"),
+        (AsrBackend::Qwen3Torch, "qwen3-torch"),
+        (AsrBackend::CustomApi, "custom-api"),
+    ] {
+        let mut s = legacy.clone();
+        s.asr_backend = backend;
+        let encoded = s.json();
+        assert_eq!(encoded["asr_backend"], expected);
+        assert_eq!(Settings::of(&encoded).asr_backend, backend);
+    }
+
+    // Custom STT API fields serialize, roundtrip, and mask secrets for UI display
+    let mut custom = legacy.clone();
+    custom.asr_backend = AsrBackend::CustomApi;
+    custom.custom_stt_url = "https://api.openai.com/v1".into();
+    custom.custom_stt_model = "whisper-1".into();
+    custom.custom_stt_key = "sk-super-secret-token-123456".into();
+    let encoded = custom.json();
+    let decoded = Settings::of(&encoded);
+    assert_eq!(decoded, custom);
+    let masked = mask_api_key(&decoded.custom_stt_key);
+    assert!(!masked.contains("super-secret"), "API key must never leak in UI: {masked}");
+    assert!(masked.starts_with("sk-"), "masked key should keep short prefix: {masked}");
+    let summary = custom_stt_summary(
+        &decoded.custom_stt_url,
+        &decoded.custom_stt_model,
+        &decoded.custom_stt_key,
+    );
+    assert!(summary.contains("api.openai.com/v1"));
+    assert!(summary.contains("whisper-1"));
+    assert!(!summary.contains("super-secret"));
+
+    // Control Center More page renders 4-segment ASR picker + ConfigureCustomStt hit row
+    let w = HUB_WIDTH;
+    let h = HubLayout::compute(w).height;
+    let mut snap = HubSnapshot::default();
+    snap.asr_backend = AsrBackend::CustomApi;
+    snap.custom_stt_url = decoded.custom_stt_url;
+    snap.custom_stt_model = decoded.custom_stt_model;
+    snap.custom_stt_key = decoded.custom_stt_key;
+    snap.navigate(HubHit::MoreMenu);
+    let layout = SettingsLayout::compute(w, h, &snap);
+    let segs = layout.asr_segs.expect("More page must expose 4 ASR backend segments");
+    assert_eq!(segs.len(), 4);
+    for (backend, r) in segs {
+        let hit = hit_test_mode(r.x + r.w * 0.5, r.y + r.h * 0.5, w, h, &IslandMode::Hub, &snap);
+        assert_eq!(hit, UpgradedHit::Hub(HubHit::AsrBackend(backend)));
+        assert_eq!(
+            action_for_hit(HubHit::AsrBackend(backend), &snap),
+            HubAction::SetAsrBackend(backend)
+        );
+    }
+    let cfg_row = layout
+        .rows
+        .iter()
+        .find(|row| row.hit == Some(HubHit::ConfigureCustomStt))
+        .expect("More page must include ConfigureCustomStt row");
+    assert!(!cfg_row.title.contains("super-secret"));
+    let cfg_hit = hit_test_mode(
+        cfg_row.rect.x + cfg_row.rect.w * 0.5,
+        cfg_row.rect.y + cfg_row.rect.h * 0.5,
+        w,
+        h,
+        &IslandMode::Hub,
+        &snap,
+    );
+    assert_eq!(cfg_hit, UpgradedHit::Hub(HubHit::ConfigureCustomStt));
+    assert_eq!(
+        action_for_hit(HubHit::ConfigureCustomStt, &snap),
+        HubAction::ConfigureCustomStt
+    );
+}
+
+#[test]
+fn place_migrates_legacy_settings_non_destructively() {
+    let base = std::env::temp_dir().join(format!("skyvox-migrate-test-{}", std::process::id()));
+    let legacy = base.join("Kalino");
+    let target = base.join("SkyVox");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&legacy).unwrap();
+    let legacy_file = legacy.join("settings.json");
+    std::fs::write(&legacy_file, br#"{"always_listen":false,"mouse_guard":"strict"}"#).unwrap();
+
+    assert!(kalino_agent::place::migrate_legacy_settings(&target, &legacy));
+    assert!(legacy_file.is_file(), "legacy settings.json must never be deleted");
+    let migrated = Settings::load(&target.join("settings.json"));
+    assert_eq!(migrated.always, Some(false));
+    assert_eq!(migrated.mouse_guard, MouseGuard::Strict);
+    // Second run is a no-op and never overwrites newer target settings
+    assert!(!kalino_agent::place::migrate_legacy_settings(&target, &legacy));
+    let _ = std::fs::remove_dir_all(&base);
 }

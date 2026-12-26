@@ -28,10 +28,13 @@ use std::time::{Duration, Instant};
 /// The oldest macOS the Mac agent runs on (client/mac/Package.swift).
 pub const MAC_SINCE: u32 = 15;
 /// In a child's environment: the process it lives as long as.
-pub const PARENT: &str = "KALINO_PARENT";
-/// What the agent is started with in a typed session (kalino --no-mic): it asks the user for no microphone then, where
+pub const PARENT: &str = "SKYVOX_PARENT";
+/// Legacy parent PID variable kept alongside SKYVOX_PARENT for seamless handshakes.
+pub const LEGACY_PARENT: &str = "KALINO_PARENT";
+/// What the agent is started with in a typed session (skyvox --no-mic): it asks the user for no microphone then, where
 /// it asks for the permissions it lacks as it starts (a Mac's: its Needed).
-pub const TYPED_ONLY: (&str, &str) = ("KALINO_NO_MIC", "1");
+pub const TYPED_ONLY: (&str, &str) = ("SKYVOX_NO_MIC", "1");
+pub const LEGACY_TYPED_ONLY: (&str, &str) = ("KALINO_NO_MIC", "1");
 /// How long the agent may take to answer /health once started.
 pub const UP_WITHIN: Duration = Duration::from_secs(30);
 /// Times it is started, each on another free port, when it ends before it answers.
@@ -42,14 +45,14 @@ const ASK_WITHIN: Duration = Duration::from_secs(2);
 const LOG_TAIL: usize = 1500;
 
 // What the user is told, in English: each is put into the user's language where it is said (lang::tr).
-pub const TOO_OLD: &str = "Kalino needs macOS {since} or later; this Mac has {version}";
-pub const WAYLAND: &str = "This is a Wayland session, and Kalino works only in an X11 one for now. Log out, and on the \
+pub const TOO_OLD: &str = "SkyVox needs macOS {since} or later; this Mac has {version}";
+pub const WAYLAND: &str = "This is a Wayland session, and SkyVox works only in an X11 one for now. Log out, and on the \
                            login screen pick a session with Xorg or X11 in its name. The newest GNOME has none to pick.";
 pub const NO_DISPLAY: &str = "No graphical desktop (no DISPLAY): run this in a terminal opened in the desktop session";
-pub const NOT_DRIVEN: &str = "Kalino drives a Mac, Windows or a Linux (X11) desktop; this is {platform}";
-pub const NO_AGENT: &str = "This install has no {program}: install kalino again, or build it from {source} (its \
+pub const NOT_DRIVEN: &str = "SkyVox drives a Mac, Windows or a Linux (X11) desktop; this is {platform}";
+pub const NO_AGENT: &str = "This install has no {program}: install skyvox again, or build it from {source} (its \
                             README.md says how)";
-pub const DID_NOT_START: &str = "Kalino's agent did not start:";
+pub const DID_NOT_START: &str = "SkyVox's agent did not start:";
 
 // ---------------------------------------------------------------------------------------------- the systems
 
@@ -225,9 +228,9 @@ fn row(platform: &'static str, program: &'static str, library: &'static str, spo
         .unwrap_or_else(|| places::home().join("AppData").join("Local"));
     let agents = spots_.iter().filter_map(|s| match *s {
         Spot::Beside(name) => Some(folder.join(name)),
-        Spot::Shared(name) => folder.parent().map(|up| install::shared(up).join(name)),
+        Spot::Shared(name) => folder.parent().map(|up| install::shared_skyvox(up).join(name)),
         Spot::Checkout(path) => checkout.as_ref().map(|c| c.join(path)),
-        Spot::UvTool(name) => install::uv_tool().map(|tool| install::shared(&tool).join(name)),
+        Spot::UvTool(name) => install::uv_tool().map(|tool| install::shared_skyvox(&tool).join(name)),
         Spot::LocalApps(path) => Some(apps.join(path)),
     }).collect();
     System { platform, program, library, agents, source, needs, apart: Apart::Session, ends_children: false, menu: "",
@@ -246,7 +249,9 @@ pub fn systems() -> &'static [(&'static str, System)] {
             allow: "System Settings > Privacy & Security",
             browser: &["open"],
             ..row("macOS", "{}", "lib{}.dylib",
-                  &[Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
+                  &[Spot::Beside("skyvox-agent"), Spot::Shared("skyvox-agent"),
+                    Spot::Checkout("client/mac/.build/release/skyvox-agent"),
+                    Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
                     Spot::Checkout("client/mac/.build/release/kalino-agent")],
                   "client/mac/", a_mac_new_enough)
         }),
@@ -256,30 +261,37 @@ pub fn systems() -> &'static [(&'static str, System)] {
             apart: Apart::Group(0x0000_0200 | 0x0800_0000),
             menu: "the tray",
             // Windows 11 keeps a new icon behind the ^ until the user takes it out
-            pick: "right-click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there), \
+            pick: "right-click the SkyVox icon at the bottom right of the taskbar (behind the ^ if it is not there), \
                    then Connect a model",
-            hush: "Click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there) to stop \
+            hush: "Click the SkyVox icon at the bottom right of the taskbar (behind the ^ if it is not there) to stop \
                    listening, twice to listen again.",
-            wake: "Click the Kalino icon at the bottom right of the taskbar (behind the ^ if it is not there), then \
+            wake: "Click the SkyVox icon at the bottom right of the taskbar (behind the ^ if it is not there), then \
                    speak; click it again to stop listening.",
             // without a shell between, which would take the & of a page's address for its own
             browser: &["rundll32", "url.dll,FileProtocolHandler"],
             ..row("Windows", "{}.exe", "{}.dll",
-                  &[Spot::Beside("kalino-agent.exe"), Spot::Shared("kalino-agent.exe"),
+                  &[Spot::Beside("skyvox-agent.exe"), Spot::Shared("skyvox-agent.exe"),
+                    Spot::Checkout("client/win/target/release/skyvox-agent.exe"),
+                    Spot::Checkout("client/win/target/x86_64-pc-windows-gnu/release/skyvox-agent.exe"),
+                    Spot::UvTool("skyvox-agent.exe"),
+                    Spot::LocalApps("SkyVox/skyvox-agent.exe"),
+                    Spot::Beside("kalino-agent.exe"), Spot::Shared("kalino-agent.exe"),
                     Spot::Checkout("client/win/target/release/kalino-agent.exe"),
                     Spot::Checkout("client/win/target/x86_64-pc-windows-gnu/release/kalino-agent.exe"),
                     Spot::UvTool("kalino-agent.exe"),
-                    Spot::LocalApps("Kalino/kalino-agent.exe")],         // where client/win/README.md has one built put
+                    Spot::LocalApps("Kalino/kalino-agent.exe")],
                   "client/win/", nothing_needed)
         }),
         ("linux", System {
             ends_children: true,
-            pick: "run kalino login in another terminal",
+            pick: "run skyvox login in another terminal",
             recorder: "Nothing here can record the microphone: install pulseaudio-utils (it has parec), then run \
-                       kalino again.",
+                       skyvox again.",
             browser: &["xdg-open"],
             ..row("Linux", "{}", "lib{}.so",
-                  &[Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
+                  &[Spot::Beside("skyvox-agent"), Spot::Shared("skyvox-agent"),
+                    Spot::Checkout("client/linux/target/release/skyvox-agent"),
+                    Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
                     Spot::Checkout("client/linux/target/release/kalino-agent")],
                   "client/linux/", an_x11_session)
         }),
@@ -424,8 +436,9 @@ pub fn beside(system: &System, cmd: &[OsString], log: &Path, vars: &[(String, St
         fs::create_dir_all(folder)?;
     }
     let out = OpenOptions::new().create(true).append(true).open(log)?;
+    let pid = std::process::id().to_string();
     let mut c = Command::new(program);
-    c.args(args).envs(vars.iter().map(|(k, v)| (k, v))).env(PARENT, std::process::id().to_string())
+    c.args(args).envs(vars.iter().map(|(k, v)| (k, v))).env(PARENT, &pid).env(LEGACY_PARENT, &pid)
         .stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
     apart(&mut c, system.apart, system.ends_children);
     c.spawn()
@@ -460,7 +473,7 @@ fn apart(c: &mut Command, how: Apart, _ends: bool) {
 /// The process a child beside started is to live as long as, by PARENT in its environment: none unless it names one
 /// (pid 1 is no parent to wait for).
 pub fn parent_named(vars: &HashMap<String, String>) -> Option<u32> {
-    let given = vars.get(PARENT).map_or("", |v| v.trim());
+    let given = vars.get(PARENT).or_else(|| vars.get(LEGACY_PARENT)).map_or("", |v| v.trim());
     if given.is_empty() || !given.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

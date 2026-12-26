@@ -35,7 +35,7 @@ pub fn lay(canvas: &mut [u8], cw: i32, ch: i32, l: &Shape, x: i32, y: i32, radiu
                 continue;
             }
             let c = l.cover[(j * l.w + i) as usize] as f64 / 255.0;
-            let back = 0.72 * edge;
+            let back = crate::island::tokens::BG_ALPHA_ONLINE * edge;
             let a = c * edge + back * (1.0 - c);
             let v = (255.0 * c * edge).round() as u8;
             let o = ((py * cw + px) * 4) as usize;

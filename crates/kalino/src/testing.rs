@@ -11,10 +11,11 @@ use std::sync::OnceLock;
 pub fn home() -> &'static PathBuf {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     HOME.get_or_init(|| {
-        let home = std::env::temp_dir().join(format!("kalino-tests-{}", std::process::id())).join("u");
+        let home = std::env::temp_dir().join(format!("skyvox-tests-{}", std::process::id())).join("u");
         std::fs::create_dir_all(home.join(".config")).expect("a home for the tests");
         std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
         std::env::set_var("XDG_DATA_HOME", home.join(".local").join("share"));
+        std::env::set_var("SKYVOX_LANG", "en");
         std::env::set_var("KALINO_LANG", "en");
         for v in ["ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL",
                   "ANTHROPIC_BASE_URL"] {

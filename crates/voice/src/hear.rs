@@ -7,9 +7,10 @@ use crate::endpoint::Judge;
 use crate::gateway::{self, Ears, Recognizer, Take};
 use crate::listen::{Listener, LocalJudge};
 use crate::models::{model, Model};
-use std::sync::Arc;
 use crate::onnx::ExecutionBackend;
+use crate::zipformer::{ZipformerAsr, ZipformerFiles, ZipformerSpoken};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8))
@@ -21,6 +22,36 @@ pub struct LocalAsr {
     pub decoder_backend: ExecutionBackend,
     pub model_dir: Option<PathBuf>,
     pub metrics: bool,
+}
+
+/// Locally loaded ASR engine: either Qwen3-ASR (default) or streaming Zipformer2.
+#[derive(Clone)]
+pub enum LocalModel {
+    Qwen3(Arc<Qwen3Asr>),
+    Zipformer(Arc<ZipformerAsr>),
+}
+
+impl LocalModel {
+    pub fn engine_name(&self) -> &'static str {
+        match self {
+            Self::Qwen3(_) => "qwen3-asr",
+            Self::Zipformer(_) => "zipformer2",
+        }
+    }
+
+    pub fn warmup(&self) {
+        match self {
+            Self::Qwen3(m) => m.warmup_gpu(),
+            Self::Zipformer(m) => m.warmup(),
+        }
+    }
+
+    pub fn start(&self, context: &str, language: &str) -> Result<Arc<dyn Take>, String> {
+        match self {
+            Self::Qwen3(m) => Ok(Arc::new(Spoken::new(m.clone(), context, language)?) as Arc<dyn Take>),
+            Self::Zipformer(m) => Ok(Arc::new(ZipformerSpoken::new(m.clone(), context, language)?) as Arc<dyn Take>),
+        }
+    }
 }
 
 impl LocalAsr {
@@ -42,6 +73,17 @@ impl LocalAsr {
         };
         model.metrics |= self.metrics;
         Ok(model)
+    }
+
+    /// Load either a streaming Zipformer2 model (when `model_dir` contains Zipformer files) or Qwen3-ASR.
+    pub fn load_model(&self, threads: usize) -> Result<LocalModel, String> {
+        if let Some(dir) = &self.model_dir {
+            if ZipformerFiles::is_zipformer_dir(dir) {
+                let model = ZipformerAsr::load_from_dir(dir, threads, self.metrics)?;
+                return Ok(LocalModel::Zipformer(Arc::new(model)));
+            }
+        }
+        Ok(LocalModel::Qwen3(Arc::new(self.load(threads)?)))
     }
 }
 
@@ -75,17 +117,22 @@ pub fn serve_with(host: &str, port: u16, threads: usize, turns_only: bool, confi
         println!("The turns of a microphone, without speech recognition, on ws://{host}:{port}/ws");
         None
     } else {
-        let model = Arc::new(config.load(threads)?);
+        let model = config.load_model(threads)?;
         let warmup = model.clone();
-        std::thread::spawn(move || warmup.warmup_gpu());
-        if config == &LocalAsr::default() {
-            println!("{}", serving(host, port, threads));
-        } else {
-            println!("Speech recognition (Qwen3-ASR) on ws://{host}:{port}/ws");
+        std::thread::spawn(move || warmup.warmup());
+        match &model {
+            LocalModel::Zipformer(_) => {
+                println!("ASR engine=zipformer2 threads={threads} on ws://{host}:{port}/ws");
+            }
+            LocalModel::Qwen3(_) => {
+                if config == &LocalAsr::default() {
+                    println!("{}", serving(host, port, threads));
+                } else {
+                    println!("Speech recognition (Qwen3-ASR) on ws://{host}:{port}/ws");
+                }
+            }
         }
-        Some(Box::new(move |context, language| {
-            Ok(Arc::new(Spoken::new(model.clone(), context, language)?) as Arc<dyn Take>)
-        }))
+        Some(Box::new(move |context, language| model.start(context, language)))
     };
     let judges = Box::new(move || Box::new(LocalJudge::new(listener.clone())) as Box<dyn Judge>);
     served(host, port, Arc::new(Ears { recognizer, judges }))

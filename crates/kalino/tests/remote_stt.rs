@@ -86,7 +86,7 @@ fn gateway_only_posts_after_over() {
     let tcp = TcpStream::connect(("127.0.0.1", gateway.port)).unwrap();
     tcp.set_read_timeout(Some(WAIT)).unwrap();
     let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{}/ws", gateway.port), tcp).unwrap();
-    ws.send(Message::text(json!({"type":"start","turns":true,"hotwords":["Kalino","西电"]}).to_string())).unwrap();
+    ws.send(Message::text(json!({"type":"start","turns":true,"hotwords":["SkyVox","西电"]}).to_string())).unwrap();
     let read = |ws: &mut tungstenite::WebSocket<TcpStream>| -> Value {
         serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap()
     };
@@ -104,7 +104,7 @@ fn gateway_only_posts_after_over() {
     assert!(body.ends_with(format!("\r\n--{boundary}--\r\n").as_bytes()));
     let wav = body.windows(4).position(|s| s == b"RIFF").unwrap();
     let fields = std::str::from_utf8(&body[..wav]).unwrap();
-    for s in ["name=\"model\"\r\n\r\nlocal", "name=\"language\"\r\n\r\nzh", "name=\"prompt\"", "Kalino, 西电",
+    for s in ["name=\"model\"\r\n\r\nlocal", "name=\"language\"\r\n\r\nzh", "name=\"prompt\"", "SkyVox, 西电",
               "name=\"file\"; filename=\"speech.wav\"", "Content-Type: audio/wav"] {
         assert!(fields.contains(s), "{fields}");
     }
@@ -114,7 +114,9 @@ fn gateway_only_posts_after_over() {
     assert_eq!(&bytes[8..40], b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data");
     assert_eq!(&bytes[40..44], &len.to_le_bytes());
     assert_eq!(bytes[44 + 6 * WINDOW * 2], 2);
-    assert_eq!(read(&mut ws), json!({"type":"final","text":"done"}));
+    let final_msg = read(&mut ws);
+    assert_eq!(final_msg["type"], "final");
+    assert_eq!(final_msg["text"], "done");
     assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1);
     ws.close(None).unwrap();
     server.join().unwrap();

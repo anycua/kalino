@@ -45,12 +45,12 @@ const CAP: Kind = ("cap_of", |given| cap_of(given).map(Value::Float).map_err(|_|
 
 /// The options that go with any command, or with none.
 pub fn everywhere() -> Parser {
-    let mut p = Parser::bare("kalino");
+    let mut p = Parser::bare("skyvox");
     p.allow_abbrev = false;
-    p.version(&format!("kalino {VERSION}"));
+    p.version(&format!("skyvox {VERSION}"));
     let names = lang::languages().join(", ");
     p.arg(&[lang::OPTION]).metavar("LANG")
-        .help(&format!("the language Kalino speaks, from now on ({names}); it understands them all"));
+        .help(&format!("the language SkyVox speaks, from now on ({names}); it understands them all"));
     p
 }
 
@@ -67,24 +67,24 @@ pub fn build_parser() -> Parser {
 
 /// The parser, its help naming `data` as where the records go.
 pub fn build_parser_for(data: &Path) -> Parser {
-    let mut ap = Parser::new("kalino");
+    let mut ap = Parser::new("skyvox");
     for a in everywhere().args {
         ap.args.push(a);
     }
-    ap.description("Kalino: operate the computer by speaking (or typing). With no command it starts; anything else \
-                    than a command is what to do first: kalino \"open the calculator\"");
+    ap.description("SkyVox: operate the computer by speaking (or typing). With no command it starts; anything else \
+                    than a command is what to do first: skyvox \"open the calculator\"");
     ap.commands("cmd");
     let apis = built_in_apis().join(", ");
     let kinds = ACT_KINDS.join(",");
 
-    let so = ap.command("start", "everything in one command, and what plain kalino does: this desktop, its \
+    let so = ap.command("start", "everything in one command, and what plain skyvox does: this desktop, its \
                                   microphone, speech recognition on this computer and a model; speak and it is done, \
                                   Ctrl-C to quit. With no model set up yet, it asks which one");
     so.arg(&["text"]).nargs(Nargs::Any).help("a first thing to do, typed (or leave it out and speak)");
     so.arg(&["--api"]).metavar("API").help(&format!(
-        "this time, use this API ({apis}, or one you defined) with your key: the one kept (kalino login), else its \
+        "this time, use this API ({apis}, or one you defined) with your key: the one kept (skyvox login), else its \
          environment variable (ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY), else asked for here"));
-    so.arg(&["--model"]).help("this time, use this model: chatgpt:<model> (after kalino login chatgpt), claude-*, \
+    so.arg(&["--model"]).help("this time, use this model: chatgpt:<model> (after skyvox login chatgpt), claude-*, \
                                deepseek:<model>, gemini:<model>, openai:<model>, <an API you defined>:<model>, or a \
                                model on --server; with --api, that API's model; the one in use if left out");
     so.arg(&["--server", "--model-url"]).dest("model_url")
@@ -97,16 +97,16 @@ pub fn build_parser_for(data: &Path) -> Parser {
     so.arg(&["--hotwords"]).metavar("WORDS").kind(WORDS).help("comma-separated technical terms, before application names");
     so.arg(&["--fast"]).store_true().help("request ChatGPT priority service for this run");
     so.arg(&["--no-fast"]).store_true().help("use standard ChatGPT service for this run");
-    so.arg(&["--think"]).choices(&["on", "off", "auto"]).help("as kalino live --think");
-    so.arg(&["--early"]).choices(&["lull", "prefill", "model", "probe"]).help("as kalino live --early");
-    so.arg(&["--ahead"]).kind(INT).help("as kalino live --ahead");
-    so.arg(&["--hold"]).kind(FLOAT).help("as kalino live --hold");
-    so.arg(&["--effort"]).choices(&["xhigh", "medium", "low"]).help("as kalino live --effort");
+    so.arg(&["--think"]).choices(&["on", "off", "auto"]).help("as skyvox live --think");
+    so.arg(&["--early"]).choices(&["lull", "prefill", "model", "probe"]).help("as skyvox live --early");
+    so.arg(&["--ahead"]).kind(INT).help("as skyvox live --ahead");
+    so.arg(&["--hold"]).kind(FLOAT).help("as skyvox live --hold");
+    so.arg(&["--effort"]).choices(&["xhigh", "medium", "low"]).help("as skyvox live --effort");
     so.arg(&["--dangerously-skip-approvals"]).metavar("KINDS").kind(SKIPPED)
         .help(&format!("do these without asking first: all, or some of {kinds} (comma-separated)"));
-    so.arg(&["--check-done"]).kind(INT).help("as kalino live --check-done");
-    so.arg(&["--think-cap"]).kind(INT).help("as kalino live --think-cap");
-    for switch in OWN {                           // as kalino live's, named nowhere in the help either
+    so.arg(&["--check-done"]).kind(INT).help("as skyvox live --check-done");
+    so.arg(&["--think-cap"]).kind(INT).help("as skyvox live --think-cap");
+    for switch in OWN {                           // as skyvox live's, named nowhere in the help either
         let arg = so.arg(&[switch]);
         if switch == "--act-most" { arg.kind(INT) } else { arg.store_true() }.help(SUPPRESS);
     }
@@ -119,7 +119,7 @@ pub fn build_parser_for(data: &Path) -> Parser {
     so.arg(&["--out"]).help(&format!("the record's folder, {} by default", data.join("runs").join("<time>").display()));
 
     let gp = ap.command("login", "pick the model and give what it needs: your ChatGPT plan (Plus or Pro, signed in \
-                                  in the browser), an API with your key, or your own server; kalino starts with it");
+                                  in the browser), an API with your key, or your own server; skyvox starts with it");
     gp.arg(&["which"]).nargs(Nargs::Maybe).default(Value::Str(String::new())).metavar("PROVIDER")
         .help(&format!("skip the first question: chatgpt, {apis} or one you defined (its key asked for, or read from \
                         standard input), or server"));
@@ -131,7 +131,7 @@ pub fn build_parser_for(data: &Path) -> Parser {
                forward this port to your own");
     gp.arg(&["--no-browser"]).store_true().help("chatgpt: print the sign-in address without opening a browser");
 
-    let op = ap.command("logout", "log out: the ChatGPT sign-in and the keys kept go, and kalino asks which model \
+    let op = ap.command("logout", "log out: the ChatGPT sign-in and the keys kept go, and skyvox asks which model \
                                    next time");
     op.arg(&["--store"]).default(Value::Str(chatgpt::store().display().to_string()))
         .help("where the sign-in is kept");
@@ -139,7 +139,7 @@ pub fn build_parser_for(data: &Path) -> Parser {
     let lp = ap.command("live", "do one thing on a real screen with a real model: every switch there is");
     live_switches(lp, &kinds, data);
 
-    let hp = ap.command("hear", "serve Qwen3-ASR for kalino live --qvoice");
+    let hp = ap.command("hear", "serve Qwen3-ASR for skyvox live --qvoice");
     hp.arg(&["--device"]).choices(DEVICES).help("frontend and encoder device (default cpu)");
     hp.arg(&["--decoder-device"]).choices(DEVICES).help("decoder device (default cpu)");
     hp.arg(&["--gpu-id"]).help("GPU index (default 0)");
@@ -154,14 +154,14 @@ pub fn build_parser_for(data: &Path) -> Parser {
 const DEVICES: &[&str] = &["cpu", "directml", "cuda"];
 
 fn speech_switches(p: &mut Parser) {
-    p.arg(&["--voice-preset"]).choices(&["qwen3-0.6b","qwen3-1.7b","groq","openai","siliconflow"])
-        .help("local Qwen3 (1.7B downloads 2.4 GB), or cloud STT via GROQ_API_KEY, OPENAI_API_KEY or SILICONFLOW_API_KEY");
+    p.arg(&["--voice-preset"]).choices(&["qwen3-0.6b","qwen3-1.7b","qwen3-torch","groq","openai","siliconflow"])
+        .help("local Qwen3 ONNX (1.7B downloads 2.4 GB), local PyTorch CUDA server (qwen3-torch), or cloud STT via GROQ_API_KEY, OPENAI_API_KEY or SILICONFLOW_API_KEY");
     p.arg(&["--no-cua"]).store_true().help("disable local cua-driver tools");
     p.arg(&["--no-mcp"]).store_true().help("disable local MCP tools");
     p.arg(&["--mcp-config"]).metavar("PATH").help("path to the local MCP server configuration (mcp.json)");
     p.arg(&["--voice-device"]).choices(DEVICES).help("frontend and encoder device (default cpu)");
     p.arg(&["--voice-decoder-device"]).choices(DEVICES).help("decoder device (default cpu)");
-    p.arg(&["--voice-model-dir"]).metavar("PATH").help("local Qwen3-ASR ONNX directory");
+    p.arg(&["--voice-model-dir"]).metavar("PATH").help("local Qwen3-ASR or streaming/offline Zipformer2 (X-ASR) ONNX directory");
     p.arg(&["--stt-url"]).metavar("URL").help("send completed utterances to this OpenAI-compatible transcription service");
     p.arg(&["--stt-model"]).metavar("MODEL").help("transcription model (default whisper-1)");
     p.arg(&["--stt-key-env"]).metavar("ENV").help("environment variable holding the transcription API key");
@@ -191,10 +191,10 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
     lp.arg(&["--no-fast"]).store_true().help("use standard ChatGPT service for this run");
     lp.arg(&["--context"]).help("the context the recognizer is given");
     lp.arg(&["--hotwords"]).metavar("WORDS").kind(WORDS)
-        .help("words the user may say (comma-separated), named to kalino's own recognizer where no --context is given");
+        .help("words the user may say (comma-separated), named to skyvox's own recognizer where no --context is given");
     lp.arg(&["--open-mic"]).store_true().help("open mic: no key; the listener judges when the words are done");
     lp.arg(&["--mic"]).metavar("URL")
-        .help("a real microphone: listen to the /mic of a kalino-agent (--computer's address again) all along, the user \
+        .help("a real microphone: listen to the /mic of a skyvox-agent (--computer's address again) all along, the user \
                speaking whenever, one recognition session an utterance; the token is the agent's. Words while \
                something is under way add to it or correct it; words after are a new request");
     lp.arg(&["--mic-clips"]).nargs(Nargs::Some).metavar("WAV")
@@ -202,7 +202,7 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
                each), heard as a real microphone, to test the whole chain");
     lp.arg(&["--turns"]).choices(&["local", "jev"])
         .help("the open mic's listener: local is Silero VAD (MIT) and Smart Turn v3.2 (BSD-2) on this CPU (in the \
-               --qvoice gateway when it is kalino hear, else in a process of its own), jev is Jev-Tiny on Flide \
+               --qvoice gateway when it is skyvox hear, else in a process of its own), jev is Jev-Tiny on Flide \
                (CC BY-NC-SA 4.0, not for commercial use)");
     lp.arg(&["--jev"]).help("--turns jev: Jev-Tiny's System One service (Flide)");
     lp.arg(&["--jev-key-file"]).help("its API key");
@@ -247,11 +247,11 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
     lp.arg(&["--agent"]).help("the VM's resident agent (client/linux/agent.py); without it Python starts for each step");
     lp.arg(&["--agent-token-file"]).help("the file the agent was started with --token-file");
     lp.arg(&["--computer"]).metavar("URL")
-        .help("operate a computer through its kalino-agent (client/mac/, client/win/, client/linux/), such as \
+        .help("operate a computer through its skyvox-agent (client/mac/, client/win/, client/linux/), such as \
                http://127.0.0.1:18765 through a tunnel; with it --desktop and --agent are not used, and it always \
                waits for the screen to settle");
     lp.arg(&["--computer-token-file"])
-        .help("kalino-agent's token file (written on that computer when it first starts; copy it here)");
+        .help("skyvox-agent's token file (written on that computer when it first starts; copy it here)");
     lp.arg(&["--model-url"]).help("an OpenAI-compatible model endpoint");
     lp.arg(&["--model"]).help("the model: a name on the server (the model field of --key-file if left out), \
                                chatgpt:<model>, claude-*, deepseek:<model>, gemini:<model> or openai:<model>");
@@ -301,10 +301,10 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
                to medium");
     lp.arg(&["--api-key-file"])
         .help("for --model claude-*, deepseek:<model>, gemini:<model> or openai:<model>: that API's key in this JSON's \
-               key field, and a gateway in its url field (optional); the one kept by kalino login if left out, else \
+               key field, and a gateway in its url field (optional); the one kept by skyvox login if left out, else \
                its environment variable's (ANTHROPIC_API_KEY for Claude)");
     lp.arg(&["--chatgpt-store"])
-        .help("for --model chatgpt:<model>: the ChatGPT sign-in kalino login kept here (readable by you alone)");
+        .help("for --model chatgpt:<model>: the ChatGPT sign-in skyvox login kept here (readable by you alone)");
     lp.arg(&["--pick-model"]).store_true()
         .help("with --computer: no model yet; the one picked in its menu plans (--model is not read)");
     lp.arg(&["--spend-cap"]).kind(CAP).metavar("USD")
@@ -504,13 +504,13 @@ pub fn read_for(argv: &[String], data: &Path) -> Read {
         let code = lang::code_of(named);
         let known = lang::languages();
         if !known.contains(&code.as_str()) {
-            say(&tr("Kalino does not speak {given}: one of {names}", &[("given", named), ("names", &known.join(", "))]));
+            say(&tr("SkyVox does not speak {given}: one of {names}", &[("given", named), ("names", &known.join(", "))]));
             return Read::Ended(Exit { code: 2, out: String::new(), err: String::new() });
         }
         let over = lang::remember(&code).unwrap_or_default();
-        say(&tr("From now on Kalino speaks English (for Chinese: kalino --lang zh)", &[]));
+        say(&tr("From now on SkyVox speaks English (for Chinese: skyvox --lang zh)", &[]));
         if !over.is_empty() {
-            say(&tr("But KALINO_LANG={over} is set in this environment and goes first the next time; unset it",
+            say(&tr("But SKYVOX_LANG={over} is set in this environment and goes first the next time; unset it",
                     &[("over", &over)]));
         }
     }
@@ -565,7 +565,7 @@ pub fn login(ns: &Namespace) -> Result<i32, SettingsError> {
     }
     let chosen = if which.is_empty() {
         if !terminal {
-            say(&tr("kalino login asks in a terminal; or name the provider, such as kalino login deepseek (its key on \
+            say(&tr("skyvox login asks in a terminal; or name the provider, such as skyvox login deepseek (its key on \
                      standard input)", &[]));
             return Ok(2);
         }
@@ -575,7 +575,7 @@ pub fn login(ns: &Namespace) -> Result<i32, SettingsError> {
         choose::plan(&which, &model, port, !ns.get("no_browser").is_some_and(Value::flag), terminal)?
     } else if which == "server" {
         if !terminal {
-            say(&tr("kalino login server asks in a terminal; or name the server: kalino --server http://…/v1", &[]));
+            say(&tr("skyvox login server asks in a terminal; or name the server: skyvox --server http://…/v1", &[]));
             None
         } else {
             choose::server()?
@@ -600,21 +600,21 @@ pub fn login(ns: &Namespace) -> Result<i32, SettingsError> {
     keep_in_use(&kind, &cfg, &store, &|line| crate::screen::print(line))?;     // printed as it is, as Python's keep
     let cap = if paid {
         let given = value(&cfg, "cap");
-        tr("; it may spend up to {cap} USD (kalino login {kind} --cap changes it)",
+        tr("; it may spend up to {cap} USD (skyvox login {kind} --cap changes it)",
            &[("cap", if given.is_empty() { "0" } else { &given }), ("kind", &kind)])
     } else {
         String::new()
     };
-    say(&tr("Ready: {name}{cap}. kalino starts with it", &[("name", &name(&kind, &cfg, &store)?), ("cap", &cap)]));
+    say(&tr("Ready: {name}{cap}. skyvox starts with it", &[("name", &name(&kind, &cfg, &store)?), ("cap", &cap)]));
     Ok(0)
 }
 
-/// Log out (providers' log_out): the next kalino asks which model to use. What is not gone, and what stays on this
+/// Log out (providers' log_out): the next skyvox asks which model to use. What is not gone, and what stays on this
 /// machine, is said.
 pub fn logout(store: &Path) -> Result<i32, SettingsError> {
     let out = log_out(&providers_file(), store)?;
     if out.left.is_empty() {
-        say(&tr("Logged out: the ChatGPT sign-in and the keys kept on this machine are gone; kalino asks which model \
+        say(&tr("Logged out: the ChatGPT sign-in and the keys kept on this machine are gone; skyvox asks which model \
                  next time", &[]));
     } else {
         say(&out.left);                 // a file that could not be removed, in the system's words
@@ -642,7 +642,7 @@ pub fn run(cmd: &str, ns: Namespace) -> i32 {
             if code != 0 {
                 Ok(code)
             } else if running() {
-                say(&tr("The Kalino already running switches to it too, from your next request on", &[]));
+                say(&tr("The SkyVox already running switches to it too, from your next request on", &[]));
                 Ok(0)
             } else if crate::screen::input_tty() {          // in a terminal it goes on to start
                 start::start(&Asked { settled: true, ..Asked::default() }, &engine)

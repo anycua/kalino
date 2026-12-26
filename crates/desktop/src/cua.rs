@@ -35,7 +35,7 @@ pub fn request(kind: &str, a: &Value) -> Result<(&'static str, Value), String> {
         return Err("select a window first".into());
     }
     let mut p =
-        json!({"pid":pid,"window_id":window,"session":format!("kalino-{}",std::process::id())});
+        json!({"pid":pid,"window_id":window,"session":format!("skyvox-{}",std::process::id())});
     match kind {
         "cua_inspect" => {
             p["include_screenshot"] = json!(false);

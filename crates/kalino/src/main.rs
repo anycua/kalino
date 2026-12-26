@@ -1,4 +1,4 @@
-//! kalino: operate the computer by speaking (or typing).
+//! skyvox: operate the computer by speaking (or typing).
 
 use kalino::cli::{ended, read, Read};
 

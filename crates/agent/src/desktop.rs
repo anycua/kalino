@@ -63,4 +63,14 @@ pub trait Desktop: Send + Sync {
     fn playing(&self, _take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> {
         unable("what the computer plays cannot be recorded here")
     }
+    /// Whether `microphone_timed` and `playing_timed` attach timestamps from a shared monotonic clock (seconds).
+    fn has_timed_audio(&self) -> bool { false }
+    /// Microphone stream with optional capture timestamp (seconds of sample 0 on the shared clock).
+    fn microphone_timed(&self, take: &mut dyn FnMut(Option<f64>, &[u8]) -> bool) -> Result<(), Error> {
+        self.microphone(&mut |piece| take(None, piece))
+    }
+    /// Loopback render stream with optional timestamp (seconds of sample 0 on the shared clock).
+    fn playing_timed(&self, take: &mut dyn FnMut(Option<f64>, &[u8]) -> bool) -> Result<(), Error> {
+        self.playing(&mut |piece| take(None, piece))
+    }
 }

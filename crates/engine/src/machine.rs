@@ -37,7 +37,7 @@ use kalino_base::protocol::{check_decision, meets, period, switch_step, Accepted
     Record, Say, Settled, Show, Speech, Start, StartTimer, Step, TalkChecked, Timer, Typed, Words, YesChecked,
     ELEMENT_BOUND, LONGEST_LOOP};
 use kalino_base::protocol::{not_known, ran_in_part, ran_in_part_of, step_parts, Since};
-use kalino_judge::safety::{refuse, same_act, same_step, ACT_KINDS};
+use kalino_judge::safety::{refuse, same_act, same_step, DEFAULT_ASKS};
 use kalino_base::protocol::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -149,7 +149,7 @@ pub struct CoreConfig {
 }
 
 mod defaults {
-    use super::{float, Num, ACT_KINDS};
+    use super::{float, Num, DEFAULT_ASKS};
 
     pub fn action_ttl() -> Num {
         float(3.0)
@@ -195,7 +195,7 @@ mod defaults {
         "probe".into()
     }
     pub fn asks() -> Vec<String> {
-        ACT_KINDS.iter().map(|k| k.to_string()).collect()
+        DEFAULT_ASKS.iter().map(|k| k.to_string()).collect()
     }
     pub fn check_timeout() -> Num {
         float(15.0)
@@ -1195,6 +1195,63 @@ impl Core {
                 if s.status == Overlay::STUCK && !self.ask_id.is_empty() { s.ask = Some(card.clone()); }
             }
         }
+        out
+    }
+
+    /// Records a deterministic short command that executed and verified locally without invoking the planner.
+    pub fn complete_fast_cmd(
+        &mut self,
+        t: Num,
+        text: &str,
+        typed: bool,
+        kind: &str,
+        args: Json,
+        label: &str,
+        reason: &str,
+        reply: &str,
+    ) -> Vec<Effect> {
+        if self.cancelled {
+            return vec![];
+        }
+        if self.cfg.session && OVER.contains(&self.status) {
+            self.next_request();
+        }
+        self.words_at = Some(t);
+        self.final_at = if typed { None } else { Some(t) };
+        self.speaking = false;
+        self.partial.clear();
+        self.holding = None;
+        self.stops_heard = 0;
+        self.speech_paused = false;
+        self.talk.clear();
+        self.stopped.clear();
+        self.observing = None;
+        self.checking = None;
+        self.check_failures = 0;
+        self.strikes = 0;
+        self.steps_run.clear();
+        self.want_cycle = false;
+        self.segments.push(Words { text: text.into(), typed });
+
+        let mut out = self.bump(Some(false), false);
+        let step = Step {
+            kind: kind.into(),
+            args,
+            label: label.into(),
+            ..Step::default()
+        };
+        let action = self.stamped(t, &step, self.version, None, "");
+        self.history.push(Record {
+            action,
+            status: "done".into(),
+            reason: reason.into(),
+        });
+        self.status = "replied";
+        out.push(show(Overlay::LISTENING, ""));
+        if !reply.is_empty() {
+            out.push(say(reply));
+        }
+        self.timed(t, &out);
         out
     }
 

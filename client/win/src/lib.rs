@@ -1,4 +1,4 @@
-//! Library exports for `kalino-agent` so pure-logic modules and Windows adapters are shared cleanly
+//! Library exports for SkyVox (`skyvox-agent`) so pure-logic modules and Windows adapters are shared cleanly
 //! between the binary entry point and integration tests in `client/win/tests/`.
 
 pub use kalino_agent_core::*;

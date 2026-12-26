@@ -22,8 +22,8 @@ pub struct SignInCatch {
 }
 
 fn page() -> Vec<u8> {
-    format!("<!doctype html><meta charset=utf-8><title>Kalino</title><p style='font:16px Segoe UI,sans-serif;\
-             margin:3em'>{}</p>", lang::tr("Kalino has the sign-in; you can close this page.", &[])).into_bytes()
+    format!("<!doctype html><meta charset=utf-8><title>SkyVox</title><p style='font:16px Segoe UI,sans-serif;\
+             margin:3em'>{}</p>", lang::tr("SkyVox has the sign-in; you can close this page.", &[])).into_bytes()
 }
 
 fn stop_after(stop: &Arc<AtomicBool>, seconds: f64) {

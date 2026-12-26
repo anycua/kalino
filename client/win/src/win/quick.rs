@@ -1,4 +1,4 @@
-//! Native Win32 `EDIT` quick text input bar (`KalinoQuickInput`):
+//! Native Win32 `EDIT` quick text input bar (`SkyVoxQuickInput`):
 //! - Anchored directly below the Dynamic Island (`Ctrl+Alt+Enter` by default).
 //! - Uses a real Win32 multiline `EDIT` control for flawless Microsoft Pinyin / IME composition.
 //! - `Enter` submits `{"kind": "typed", "text": ...}` via inbox and restores previous foreground focus;
@@ -8,6 +8,12 @@
 use super::island;
 use super::paint::font;
 use super::screen::scale;
+use crate::canvas::Rgb;
+use crate::island::ascii::{generate_shell_particles, lerp_rgb, ShellPalette};
+use crate::island::tokens::{
+    ACCENT_NEBULA_DEEP, reading::{ACCENT_SHIMMER as ACCENT_EMBER, ACCENT_EMBER_GLOW,
+        BG_OBSIDIAN, BG_OBSIDIAN_CARD, TEXT_PRIMARY, TEXT_SECONDARY},
+};
 use crate::lang;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -15,8 +21,8 @@ use std::sync::OnceLock;
 use windows::core::{w, BOOL, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,18 +33,22 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const EDIT_ID: i32 = 101;
 const HINT_ID: i32 = 102;
-const BAR_WIDTH_DP: f64 = 440.0;
+const BAR_WIDTH_DP: f64 = 472.0;
 const BAR_HEIGHT_DP: f64 = 92.0;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-const COLOR_BG: COLORREF = rgb(0x0E, 0x0F, 0x12);
-const COLOR_EDIT_BG: COLORREF = rgb(0x18, 0x1A, 0x20);
-const COLOR_BORDER: COLORREF = rgb(0x34, 0x39, 0x46);
-const COLOR_TEXT: COLORREF = rgb(0xF4, 0xF6, 0xFA);
-const COLOR_HINT: COLORREF = rgb(0x88, 0x92, 0xA4);
+const fn from_rgb(c: Rgb) -> COLORREF {
+    rgb(c.0, c.1, c.2)
+}
+
+const COLOR_BG: COLORREF = from_rgb(BG_OBSIDIAN);
+const COLOR_EDIT_BG: COLORREF = from_rgb(BG_OBSIDIAN_CARD);
+const COLOR_DWM_BORDER: COLORREF = from_rgb(ACCENT_NEBULA_DEEP);
+const COLOR_TEXT: COLORREF = from_rgb(TEXT_PRIMARY);
+const COLOR_HINT: COLORREF = from_rgb(TEXT_SECONDARY);
 
 pub struct Asks {
     pub submit: fn(String),
@@ -133,7 +143,7 @@ pub fn contains_point(px: i32, py: i32) -> bool {
     px >= r.left && px < r.right && py >= r.top && py < r.bottom
 }
 
-/// Creates the hidden `KalinoQuickInput` window on the UI thread.
+/// Creates the hidden `SkyVoxQuickInput` window on the UI thread.
 pub fn create(asks: Asks) {
     let _ = shared().asks.set(asks);
     let s = scale();
@@ -148,7 +158,8 @@ pub fn create(asks: Asks) {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance,
-            lpszClassName: w!("KalinoQuickInput"),
+            lpszClassName: w!("SkyVoxQuickInput"),
+            hIcon: super::ui::app_icon_big().unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
@@ -156,8 +167,8 @@ pub fn create(asks: Asks) {
 
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            w!("KalinoQuickInput"),
-            w!("Kalino"),
+            w!("SkyVoxQuickInput"),
+            w!("SkyVox"),
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
@@ -174,6 +185,7 @@ pub fn create(asks: Asks) {
         };
 
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        super::ui::apply_window_icon(hwnd);
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -188,12 +200,19 @@ pub fn create(asks: Asks) {
             &corner as *const _ as *const _,
             std::mem::size_of_val(&corner) as u32,
         );
+        let border = COLOR_DWM_BORDER.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const _ as *const _,
+            std::mem::size_of_val(&border) as u32,
+        );
 
         let pad = k(12.0, s);
         let hint_h = k(18.0, s);
         let edit_h = h_px - pad * 2 - hint_h - k(4.0, s);
-        let font_edit = font(k(14.5, s).max(12));
-        let font_hint = font(k(12.0, s).max(10));
+        let font_edit = font(k(16.0, s).max(12));
+        let font_hint = font(k(13.0, s).max(10));
 
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -214,7 +233,10 @@ pub fn create(asks: Asks) {
         .unwrap_or_default();
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(font_edit.0 as usize)), Some(LPARAM(1)));
 
-        let hint_text = lang::tr("Enter to send · Shift+Enter for new line · Esc to close", &[]);
+        let hint_text = format!(
+            "[ >_ ]  {}",
+            lang::tr("Enter to send · Shift+Enter for new line · Esc to close", &[])
+        );
         let hint = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("STATIC"),
@@ -465,22 +487,68 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 if let Some(res) = res.borrow().as_ref() {
                     unsafe {
                         let _ = FillRect(hdc, &r, res.brush_bg);
-                        // Subtle dark inset card behind native EDIT
-                        let pen = CreatePen(PS_SOLID, 1, COLOR_BORDER);
-                        let old_pen = SelectObject(hdc, pen.into());
-                        let old_brush = SelectObject(hdc, res.brush_edit.into());
-                        let _ = RoundRect(
-                            hdc,
-                            pad,
-                            pad,
-                            r.right - pad,
-                            r.bottom - pad - hint_h,
-                            k(10.0, s),
-                            k(10.0, s),
-                        );
-                        SelectObject(hdc, old_brush);
-                        SelectObject(hdc, old_pen);
-                        let _ = DeleteObject(pen.into());
+                        let well = RECT {
+                            left: pad,
+                            top: pad,
+                            right: r.right - pad,
+                            bottom: r.bottom - pad - hint_h,
+                        };
+                        let saved = SaveDC(hdc);
+                        let _ = SelectObject(hdc, GetStockObject(NULL_PEN));
+                        let _ = SelectObject(hdc, res.brush_edit.into());
+                        let well_dia = k(24.0, s);
+                        let _ = RoundRect(hdc, well.left, well.top, well.right, well.bottom, well_dia, well_dia);
+                        let _ = RestoreDC(hdc, saved);
+
+                        let dc_brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+                        let dot_px = (1.6 * s).round().max(1.0) as i32;
+                        let paint_particles = |rect: RECT, rad_dp: f64, seed: u32, core: Rgb, soft: Rgb, hi: Rgb| {
+                            let w_dp = ((rect.right - rect.left) as f64 / s).max(8.0);
+                            let h_dp = ((rect.bottom - rect.top) as f64 / s).max(8.0);
+                            for pt in generate_shell_particles(w_dp, h_dp, rad_dp, seed, false) {
+                                let raw = if pt.tone < 0.58 {
+                                    lerp_rgb(core, soft, pt.tone / 0.58)
+                                } else {
+                                    lerp_rgb(soft, hi, (pt.tone - 0.58) / 0.42)
+                                };
+                                let blended = lerp_rgb(BG_OBSIDIAN, raw, pt.alpha.clamp(0.15, 0.95));
+                                SetDCBrushColor(hdc, from_rgb(blended));
+                                let px = rect.left + k(pt.x, s);
+                                let py = rect.top + k(pt.y, s);
+                                let sz = ((pt.radius * 1.6 * s).round() as i32).clamp(1, dot_px + 1);
+                                let pr = RECT { left: px, top: py, right: px + sz, bottom: py + sz };
+                                let _ = FillRect(hdc, &pr, dc_brush);
+                            }
+                        };
+
+                        // Silver registration points on the frame and the rounded edit well.
+                        let (core, soft, hi) = ShellPalette::Nebula.colors();
+                        let outer = RECT {
+                            left: k(2.0, s),
+                            top: k(2.0, s),
+                            right: r.right - k(2.0, s),
+                            bottom: r.bottom - k(2.0, s),
+                        };
+                        paint_particles(outer, 12.0, 411, core, soft, hi);
+
+                        // The native edit retains its IME focus and selection.
+                        paint_particles(well, 12.0, 733, ACCENT_NEBULA_DEEP, core, ACCENT_EMBER_GLOW);
+
+                        // Fiery ember energy anchor sparks on left rim of input well
+                        for i in 0..4 {
+                            let sy = well.top + k(8.0 + i as f64 * 8.0, s);
+                            if sy < well.bottom - k(6.0, s) {
+                                let col = if i == 0 { ACCENT_EMBER } else { ACCENT_EMBER_GLOW };
+                                SetDCBrushColor(hdc, from_rgb(col));
+                                let pr = RECT {
+                                    left: well.left - k(1.0, s),
+                                    top: sy,
+                                    right: well.left + k(1.5, s),
+                                    bottom: sy + dot_px,
+                                };
+                                let _ = FillRect(hdc, &pr, dc_brush);
+                            }
+                        }
                     }
                 }
             });
@@ -523,7 +591,7 @@ fn layout_children(hwnd: HWND) {
             return;
         }
         let s = GetDpiForWindow(hwnd).max(96) as f64 / 96.0;
-        let fonts = [font(k(14.5, s)), font(k(12.0, s))];
+        let fonts = [font(k(16.0, s)), font(k(13.0, s))];
         let old = RES.with(|res| {
             let mut res = res.borrow_mut();
             let res = res.as_mut().unwrap();

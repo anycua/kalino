@@ -28,12 +28,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const CHUNK: f64 = 0.1;      // seconds a microphone buffer holds
-const USAGE: &str = "kalino-hear [--host 127.0.0.1] [--port 8895] [--threads 4] [--turns-only]
+const USAGE: &str = "skyvox-hear [--host 127.0.0.1] [--port 8895] [--threads 4] [--turns-only]
             [--device cpu|directml|cuda] [--decoder-device cpu|directml|cuda]
             [--gpu-id N] [--model-dir PATH] [--metrics]
-kalino-hear fetch [--turns-only]
-kalino-hear bench TAKES.json [--threads 4] [--finals] [--optimization all|extended|basic]
-kalino-hear --version";
+skyvox-hear fetch [--turns-only]
+skyvox-hear bench TAKES.json [--threads 4] [--finals] [--optimization all|extended|basic]
+skyvox-hear --version";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -129,9 +129,12 @@ fn outlive(pid: u32) {
     }
 }
 
-/// Started by the core (it names itself in KALINO_PARENT): gone with it, however it ends.
+/// Started by the core (it names itself in SKYVOX_PARENT, or legacy KALINO_PARENT): gone with it, however it ends.
 fn follow_parent() {
-    let given = std::env::var("KALINO_PARENT").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    let given = std::env::var("SKYVOX_PARENT")
+        .or_else(|_| std::env::var("KALINO_PARENT"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
     if let Some(pid) = given.filter(|&p| p > 1) {
         std::thread::spawn(move || {
             outlive(pid);
@@ -144,7 +147,7 @@ fn main() {
     std::env::set_var(onnx::SILENT.0, onnx::SILENT.1);      // before any thread (onnx::SILENT)
     follow_parent();
     if let Err(e) = run() {
-        eprintln!("kalino-hear: {e}");
+        eprintln!("skyvox-hear: {e}");
         std::process::exit(1);
     }
 }
@@ -170,7 +173,7 @@ fn run() -> Result<(), String> {
             }
             hear::here(given("--turns-only") || config.model_dir.is_some())
         }
-        Some("--version") => onnx::loaded().map(|lib| println!("kalino-hear {}, {lib}", kalino_voice::VERSION)),
+        Some("--version") => onnx::loaded().map(|lib| println!("skyvox-hear {}, {lib}", kalino_voice::VERSION)),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             Ok(())

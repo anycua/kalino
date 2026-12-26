@@ -11,7 +11,7 @@
 //! sample for sample when nothing has been played for a while, and when what is played does not reach it (headphones,
 //! speakers off).
 
-use crate::mel::{samples, SR};
+use crate::mel::SR;
 use crate::turns::SIGN;
 use sonora_aec3::block::Block;
 use sonora_aec3::block_processor::BlockProcessor;
@@ -26,6 +26,32 @@ const SILENT: u16 = 8;                       // a sample played below this is no
 const FAINT: f64 = 1.1e4;                    // power of -50 dB: below it nothing played tells how the room answers
 const LEARN: usize = 4 * SECOND;             // steps of sound played before the filter is relied on
 const LEARNING: f32 = 0.4;                   // the sign until then: half a second of speech makes a turn (turns.rs)
+const FAILED_SIGN: f32 = 0.15;               // ceiling for sign when AEC3 fails to converge (< turns::MOSTLY 0.4)
+
+/// Acoustic coupling state between playback and microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EchoState {
+    /// Initial learning phase before echo or headphone isolation is confirmed.
+    Unknown,
+    /// Loudspeaker echo reaches the microphone and AEC3's linear filter has converged.
+    Active,
+    /// Confirmed no acoustic echo (headphones / muted speakers): playback has energy while mic stays near noise floor.
+    Headphones,
+    /// Playback and microphone both have significant energy, yet linear AEC3 has not achieved sufficient cancellation
+    /// (nonlinear distortion, APO effects, excessive delay or jitter). Never treated as headphones or bypassed.
+    Failed,
+}
+
+/// Lightweight diagnostic snapshot of echo cancellation state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EchoStats {
+    pub state: EchoState,
+    pub transitions: usize,
+    pub played_steps: usize,
+    pub hits: usize,
+    pub still: usize,
+    pub erle_db: f64,
+}
 
 /// Takes what the computer plays out of the microphone, piece by piece as both are recorded.
 pub struct Canceller {
@@ -39,8 +65,8 @@ pub struct Canceller {
     silent: usize,                           // steps since a sound was played
     reach: Reach,
     talk: Talk,
-    mix: [f32; 3],                           // how much of the microphone, of `less` and of the turned-down was judged
-    parted: f32,                             // how much of `less` went to the recognizer, the rest the microphone
+    mix: [f32; 3],                           // how much of raw, `less`, and `turned` goes to `judged`
+    voice_mix: [f32; 3],                     // how much of raw, `less`, and `turned` goes to `voice`
     sign: f32,                               // how sure it is that the user speaks in this step; 1 with nothing played
 }
 
@@ -68,7 +94,25 @@ impl Canceller {
         Canceller {
             aec: BlockProcessor::new(&config, SR, 1, 1), mic: Vec::new(), played: Vec::new(), near: Block::new(1, 1),
             far: Block::new(1, 1), less: Block::new(1, 1), last: [[0.0; STEP]; 2], silent: TAIL,
-            reach: Reach::default(), talk: Talk::default(), mix: [1.0, 0.0, 0.0], parted: 0.0, sign: 1.0,
+            reach: Reach::default(), talk: Talk::default(), mix: [1.0, 0.0, 0.0], voice_mix: [1.0, 0.0, 0.0],
+            sign: 1.0,
+        }
+    }
+
+    /// Current acoustic coupling state.
+    pub fn state(&self) -> EchoState {
+        self.reach.state
+    }
+
+    /// Lightweight diagnostic statistics snapshot.
+    pub fn stats(&self) -> EchoStats {
+        EchoStats {
+            state: self.reach.state,
+            transitions: self.reach.transitions,
+            played_steps: self.reach.steps,
+            hits: self.reach.hits,
+            still: self.reach.still,
+            erle_db: db(self.reach.mic, self.reach.less),
         }
     }
 
@@ -78,9 +122,17 @@ impl Canceller {
         self.mic.extend_from_slice(mic);
         self.played.extend_from_slice(played);
         self.played.resize(self.mic.len(), 0);
-        let (mic, played) = (std::mem::take(&mut self.mic), std::mem::take(&mut self.played));
+        self.process_pending()
+    }
+
+    fn process_pending(&mut self) -> Heard {
+        let (mut mic, mut played) = (std::mem::take(&mut self.mic), std::mem::take(&mut self.played));
         let whole = mic.len() - mic.len() % STEP;
-        let mut out = Heard::default();
+        let mut out = Heard {
+            voice: Vec::with_capacity(whole),
+            judged: Vec::with_capacity(whole),
+            signs: Vec::with_capacity(whole / STEP),
+        };
         let whole_number = |v: f32| v.round().clamp(-32768.0, 32767.0) as i16;
         for (m, p) in mic[..whole].chunks_exact(STEP).zip(played.chunks_exact(STEP)) {
             let [voice, judged] = self.step(m, p);
@@ -88,15 +140,22 @@ impl Canceller {
             out.judged.extend(judged.map(whole_number));
             out.signs.push(self.sign);
         }
-        (self.mic, self.played) = (mic[whole..].to_vec(), played[whole..].to_vec());
+        mic.drain(..whole);
+        played.drain(..whole);
+        (self.mic, self.played) = (mic, played);
         out
     }
 
     /// The same for a kalino-agent's /mic?played=1: 16-bit little-endian stereo, left the microphone and right what was
     /// played. What comes out is mono: for the recognizer, to be judged, and the signs.
     pub fn apart(&mut self, both: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
-        let (mic, played): (Vec<i16>, Vec<i16>) = samples(both).as_chunks::<2>().0.iter().map(|&[m, p]| (m, p)).unzip();
-        let out = self.hear(&mic, &played);
+        self.mic.reserve(both.len() / 4);
+        self.played.reserve(both.len() / 4);
+        for &[a, b, c, d] in both.as_chunks::<4>().0 {
+            self.mic.push(i16::from_le_bytes([a, b]));
+            self.played.push(i16::from_le_bytes([c, d]));
+        }
+        let out = self.process_pending();
         let bytes = |x: Vec<i16>| x.into_iter().flat_map(i16::to_le_bytes).collect();
         (bytes(out.voice), bytes(out.judged), out.signs)
     }
@@ -108,6 +167,7 @@ impl Canceller {
         self.last[0] = std::array::from_fn(|i| mic[i] as f32);
         let mut turned = raw;
         let mut mix = [1.0, 0.0, 0.0];
+        let mut voice_mix = [1.0, 0.0, 0.0];
         self.sign = 1.0;
         if self.silent < TAIL {
             self.near.view_mut(0, 0).copy_from_slice(&self.last[0]);
@@ -119,25 +179,46 @@ impl Canceller {
             self.last[1].copy_from_slice(self.less.view(0, 0));
             let open = self.talk.hear(&turned, &less, &raw, self.reach.relied());
             self.reach.hear(power(self.far.view(0, 0)), power(&raw), power(&less), self.talk.quiet());
-            if self.reach.heard != Some(false) {
-                mix = [0.0, open, 1.0 - open];
-                self.sign = if self.reach.relied() { open } else { LEARNING };
+            match self.reach.state {
+                EchoState::Headphones => {
+                    // Confirmed headphone / isolated playback: pass raw microphone directly.
+                    mix = [1.0, 0.0, 0.0];
+                    voice_mix = [1.0, 0.0, 0.0];
+                    self.sign = 1.0;
+                }
+                EchoState::Active => {
+                    mix = [0.0, open, 1.0 - open];
+                    voice_mix = [0.0, 1.0, 0.0];
+                    self.sign = if self.reach.relied() { open } else { LEARNING };
+                }
+                EchoState::Unknown => {
+                    mix = [0.0, open, 1.0 - open];
+                    voice_mix = [0.0, 1.0, 0.0];
+                    self.sign = LEARNING;
+                }
+                EchoState::Failed => {
+                    // AEC3 failed to converge while playback enters the mic: NEVER bypass raw playback audio.
+                    // Keep AEC3 running, route residual-suppressed `turned` to VAD/recognizer, and cap `sign`
+                    // below turns::MOSTLY so speaker playback cannot false-trigger turns.
+                    mix = [0.0, 0.0, 1.0];
+                    voice_mix = [0.0, 0.0, 1.0];
+                    self.sign = FAILED_SIGN;
+                }
             }
         } else {
             self.last[1] = self.last[0];
             self.talk.idle(&raw);
         }
         let before = std::mem::replace(&mut self.mix, mix);
-        let parted = 1.0 - mix[0];
-        let was = std::mem::replace(&mut self.parted, parted);
+        let v_before = std::mem::replace(&mut self.voice_mix, voice_mix);
         let turning = |from: f32, to: f32, i: usize| from + (to - from) * (i + 1) as f32 / STEP as f32;   // no clicks
         let judged = std::array::from_fn(|i| {
             let part = |k: usize| turning(before[k], mix[k], i);
             part(0) * raw[i] + part(1) * less[i] + part(2) * turned[i]
         });
         let voice = std::array::from_fn(|i| {
-            let part = turning(was, parted, i);
-            (1.0 - part) * raw[i] + part * less[i]
+            let part = |k: usize| turning(v_before[k], voice_mix[k], i);
+            part(0) * raw[i] + part(1) * less[i] + part(2) * turned[i]
         });
         [voice, judged]
     }
@@ -157,12 +238,13 @@ fn ramp(x: f64, low: f64, high: f64) -> f64 {
     ((x - low) / (high - low)).clamp(0.0, 1.0)
 }
 
-/// Whether what is played reaches the microphone. It does once subtracting its echo has left a quarter of the power
-/// or less for HITS steps. It does not when the microphone hears the quiet of the room while something plays, for
-/// a second more than not; nor when LEARN steps of sound have gone by without the filter finding an echo.
-#[derive(Default)]
+/// Whether what is played reaches the microphone, and whether linear cancellation has converged.
+/// - `Headphones`: playback has significant power while microphone stays near the room's quiet floor for `SECOND` steps.
+/// - `Active`: subtracting predicted echo leaves <= 25% of mic power for `HITS` steps.
+/// - `Failed`: `LEARN` steps of playback elapsed with microphone clearly above noise floor, yet `< HITS` converged.
 struct Reach {
-    heard: Option<bool>,
+    state: EchoState,
+    transitions: usize,
     played: f64,                             // powers over some 80 ms: played,
     mic: f64,                                // the microphone,
     less: f64,                               // and the microphone less the echo
@@ -171,8 +253,43 @@ struct Reach {
     still: usize,
 }
 
+impl Default for Reach {
+    fn default() -> Self {
+        Self {
+            state: EchoState::Unknown,
+            transitions: 0,
+            played: 0.0,
+            mic: 0.0,
+            less: 0.0,
+            steps: 0,
+            hits: 0,
+            still: 0,
+        }
+    }
+}
+
 impl Reach {
     const HITS: usize = 100;
+
+    fn set_state(&mut self, next: EchoState, quiet: f64) {
+        if self.state != next {
+            let prev = self.state;
+            self.state = next;
+            self.transitions += 1;
+            eprintln!(
+                "[skyvox-echo] state {:?} -> {:?} (steps={}, hits={}, still={}, erle={:.1}dB, played={:.0}, mic={:.0}, quiet={:.0})",
+                prev,
+                next,
+                self.steps,
+                self.hits,
+                self.still,
+                db(self.mic, self.less),
+                self.played,
+                self.mic,
+                quiet
+            );
+        }
+    }
 
     /// The powers of a step, and the room's quiet.
     fn hear(&mut self, played: f64, mic: f64, less: f64, quiet: f64) {
@@ -183,22 +300,36 @@ impl Reach {
             return;
         }
         self.steps += 1;
-        self.still = if self.mic < 4.0 * quiet { self.still + 1 } else { self.still.saturating_sub(1) };
-        if self.less < 0.25 * self.mic {
-            self.hits += 1;
+        // Cap the room-quiet floor used for headphone detection at FAINT (-50 dBFS) so loud sustained playback
+        // during failed cancellation can never inflate `quiet` and masquerade as headphones.
+        let quiet_cap = quiet.min(FAINT);
+        let mic_is_quiet = self.mic < 4.0 * quiet_cap;
+        self.still = if mic_is_quiet {
+            (self.still + 1).min(SECOND)
+        } else {
+            self.still.saturating_sub(1)
+        };
+        if !mic_is_quiet && self.less < 0.25 * self.mic {
+            self.hits = (self.hits + 1).min(Reach::HITS);
+        } else if self.state != EchoState::Active && self.less > 0.6 * self.mic {
+            self.hits = self.hits.saturating_sub(1);
         }
+
         if self.still >= SECOND {
-            (self.heard, self.hits, self.still) = (Some(false), 0, SECOND);
+            self.hits = 0;
+            self.still = SECOND;
+            self.set_state(EchoState::Headphones, quiet_cap);
         } else if self.hits >= Reach::HITS {
-            self.heard = Some(true);
-        } else if self.steps >= LEARN {
-            self.heard = Some(false);
+            self.set_state(EchoState::Active, quiet_cap);
+        } else if self.state == EchoState::Unknown && self.steps >= LEARN {
+            // Mic is NOT near room quiet floor while playback is active, yet linear AEC3 failed to converge.
+            self.set_state(EchoState::Failed, quiet_cap);
         }
     }
 
     /// Whether the filter has learned enough for the sound it leaves to go out.
     fn relied(&self) -> bool {
-        self.heard == Some(true) && self.steps >= LEARN
+        self.state == EchoState::Active && self.steps >= LEARN
     }
 }
 

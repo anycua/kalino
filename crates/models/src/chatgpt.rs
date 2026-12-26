@@ -61,7 +61,7 @@ pub const DELTAS: [(&str, &str); 2] = [("response.output_text.delta", "text"), (
 pub const NEW_CLIENT: &str = "dynamic_agent_client";
 pub const PLAN_SCOPE: &str = plan_scope!();
 pub const SCOPES: &str = concat!("openid profile email offline_access resource.invoke ", plan_scope!());
-pub const APP_NAME: &str = "Kalino";
+pub const APP_NAME: &str = "SkyVox";
 pub const CALLBACK: &str = "/auth/callback";
 /// The port on this machine the browser comes back to after the sign-in.
 pub const PORT: u16 = 1455;
@@ -318,7 +318,7 @@ impl SignIn {
         let claims = verify_id_token(id_token, &client_id, &self.nonce, &self.jwks_url)?;
         let sub = claims.get("sub").cloned().unwrap_or(Value::Null);
         if self.saved.get("sub").is_some_and(kalino_base::py::truthy) && self.saved.get("sub") != Some(&sub) {
-            return Err(Error::SignIn("signed in as another account than the saved one: sign out first (kalino logout)".into()));
+            return Err(Error::SignIn("signed in as another account than the saved one: sign out first (skyvox logout)".into()));
         }
         let scope = or(&tok, "scope").or_else(|| got.get("scope").filter(|s| kalino_base::py::truthy(s)))
             .and_then(Value::as_str).unwrap_or("");
@@ -424,7 +424,7 @@ fn callback(mut s: TcpStream) -> Option<Map<String, Value>> {
             got.insert(k, json!(v));
         }
     }
-    let page = "<p>Kalino: sign-in received. You can close this tab.</p>";
+    let page = "<p>SkyVox: sign-in received. You can close this tab.</p>";
     let answer = format!("HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{page}",
                          page.len());
     let _ = s.write_all(answer.as_bytes());
@@ -453,7 +453,7 @@ impl Session {
     pub fn grant(&self) -> Result<Map<String, Value>, Error> {
         let g = read_kept(&self.store);
         if !g.get("access_token").is_some_and(kalino_base::py::truthy) {
-            return Err(Error::SignIn(format!("not signed in with ChatGPT: run `kalino login` ({} has no grant)",
+            return Err(Error::SignIn(format!("not signed in with ChatGPT: run `skyvox login` ({} has no grant)",
                                              self.store.display())));
         }
         let scopes = g.get("scopes").and_then(Value::as_array).cloned().unwrap_or_default();

@@ -3,7 +3,7 @@
 //! the size and place it opens with), opens the menu with its ⋯ and closes with its ×, and follows a new line only
 //! while the user is at its end. It is left out of the agent's own picture, so the model sees what is under it, and it
 //! lets the agent's clicks through while the agent acts (stand_aside), taking the user's again once their pointer comes
-//! back onto it (hand_back): the same panel as the Mac's (client/mac/Sources/KalinoMac/ChatPanel.swift).
+//! back onto it (hand_back). The log header and its hit regions share the same DPI scale.
 
 use super::paint::{put, Gdi};
 use super::screen::{scale, Dib};
@@ -16,12 +16,13 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::w;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_LINES: u32 = WM_APP + 20;
-const BUTTON: f64 = 36.0;           // logical units: the ⋯ and the × at the ends of the top bar, for the pointer
+const BUTTON: f64 = 36.0;           // logical width of the [≡] and [×] hit regions
 const STEP: f64 = 48.0;             // logical units a notch of the wheel scrolls
 
 /// What the panel asks of the rest of the agent.
@@ -182,13 +183,22 @@ pub fn create(place: Option<Place>, asks: Asks) {
     let s = wanted();
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: instance, lpszClassName: w!("KalinoPanel"),
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: instance, lpszClassName: w!("SkyVoxPanel"),
+                             hIcon: super::ui::app_icon_big().unwrap_or_default(),
                              hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassW(&wc);
         let Ok(h) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                                    w!("KalinoPanel"), w!("Kalino"), WS_POPUP, s.left, s.top, s.width, s.height, None,
+                                    w!("SkyVoxPanel"), w!("SkyVox"), WS_POPUP, s.left, s.top, s.width, s.height, None,
                                     None, Some(instance), None) else { return };
         let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        super::ui::apply_window_icon(h);
         panel().hwnd.store(h.0 as isize, Ordering::Relaxed);
     }
 }

@@ -18,7 +18,7 @@ fn shape(d: &Dib) -> Shape {
 }
 
 const TEXT: PCWSTR = w!("Microsoft YaHei UI");
-const SYMBOLS: PCWSTR = w!("Segoe MDL2 Assets");     // Windows' own icons, in every Windows from 10 on
+const MONO: PCWSTR = w!("Consolas");
 
 fn face(px: i32, weight: i32, name: PCWSTR) -> HFONT {
     unsafe {
@@ -98,20 +98,20 @@ impl Letters for Gdi {
         wrapped(text, px, width, bold)
     }
 
-    fn icon(&self, code: char, px: i32) -> Option<Shape> {
-        letters(&code.to_string(), face(px, 400, SYMBOLS), (0, 0))
+    fn mono(&self, text: &str, px: i32) -> Option<Shape> {
+        letters(text, face(px, 700, MONO), (0, 0))
     }
 }
 
-/// A picture darkened, as Windows darkens the screen behind a question of its own, with `words` on a white box across it.
+/// A darkened picture with a high-contrast system notice.
 pub fn covered(mut f: Frame, words: &str) -> Frame {
     f.pixels.iter_mut().for_each(|v| *v = (*v as u32 * 2 / 5) as u8);
     let (w, h, s) = (f.width as i32, f.height as i32, scale());
     let unit = |v: f64| (v * s).round() as i32;
-    if let Some(text) = wrapped(words, unit(18.0), unit(440.0).min(w - unit(56.0)), true) {
+    if let Some(text) = wrapped(&format!("[ SKYVOX // SYS ]\n{words}"), unit(18.0), unit(440.0).min(w - unit(56.0)), true) {
         let (x, y, pad) = ((w - text.w) / 2, (h - text.h) / 2, unit(28.0));
-        fill(&mut f.pixels, w, h, (x - pad, y - pad, text.w + pad * 2, text.h + pad * 2), unit(4.0), (255, 255, 255), 1.0);
-        tint(&mut f.pixels, w, h, &text, x, y, (20, 20, 20));
+        fill(&mut f.pixels, w, h, (x - pad, y - pad, text.w + pad * 2, text.h + pad * 2), 0, crate::island::tokens::BG_OBSIDIAN, 1.0);
+        tint(&mut f.pixels, w, h, &text, x, y, crate::island::tokens::TEXT_PRIMARY);
     }
     f
 }

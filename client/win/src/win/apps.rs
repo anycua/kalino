@@ -104,8 +104,21 @@ fn description(path: &str) -> Option<String> {
 
 /// Windows' own windows, which are no app's.
 fn shell(class: &str) -> bool {
-    matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "KalinoOverlay" | "KalinoTray"
-        | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "TopLevelWindowForOverflowXamlIsland")
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "SkyVoxOverlay"
+            | "SkyVoxTray"
+            | "SkyVoxIsland"
+            | "SkyVoxPanel"
+            | "SkyVoxQuickInput"
+            | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    )
 }
 
 /// The most open menus and popups read with a window whole (popups).
