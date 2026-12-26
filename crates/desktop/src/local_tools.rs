@@ -2,7 +2,7 @@
 use serde_json::Value;
 use std::{
     io::{Read, Write},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -20,6 +20,29 @@ pub fn hidden(program: &str) -> Command {
 
 pub fn bounded(cmd: &mut Command, timeout: Duration, limit: usize) -> Result<String, String> {
     bounded_input(cmd, timeout, limit, None)
+}
+
+/// Reap the direct child even if Windows' tree cleanup fails or hangs.
+pub(crate) fn terminate(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) { return; }
+    #[cfg(windows)]
+    {
+        let taskkill = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")).join(r"System32\taskkill.exe");
+        if let Ok(mut killer) = hidden(&taskkill.to_string_lossy())
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        {
+            let end = Instant::now() + Duration::from_secs(2);
+            while matches!(killer.try_wait(), Ok(None)) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = killer.kill();
+            let _ = killer.wait();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub(crate) fn bounded_input(cmd: &mut Command, timeout: Duration, limit: usize, input: Option<Vec<u8>>) -> Result<String, String> {
@@ -65,16 +88,7 @@ pub(crate) fn bounded_input(cmd: &mut Command, timeout: Duration, limit: usize, 
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(10)),
             _ => {
-                #[cfg(windows)]
-                {
-                    let _ = hidden("taskkill.exe")
-                        .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate(&mut child);
                 return Err("tool timeout; verify state before retrying".into());
             }
         }

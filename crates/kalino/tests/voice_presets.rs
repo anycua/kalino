@@ -38,6 +38,9 @@ fn presets_and_overrides() {
             "--threads",
             "3",
             "--no-cua",
+            "--no-mcp",
+            "--mcp-config",
+            "custom.json",
         ];
         let cli::Read::Run(_, ns) = cli::read_for(&args.map(String::from), Path::new(".")) else {
             panic!()
@@ -49,6 +52,7 @@ fn presets_and_overrides() {
         };
         providers::speech(&store, &mut o).unwrap();
         assert!(o.stt.url.is_empty() && o.no_cua);
+        assert!(o.no_mcp && o.mcp_config == "custom.json");
         assert_eq!(o.voice_threads, 3);
         assert_eq!(o.local_asr.model_dir.as_deref(), Some(Path::new("model")));
     }

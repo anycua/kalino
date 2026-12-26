@@ -99,9 +99,7 @@ pub fn compact(v: &mut Value, snapshot: Option<&str>) {
             ] {
                 obj.remove(k);
             }
-            if obj.get("is_password") == Some(&Value::Bool(true)) {
-                obj.retain(|k, _| matches!(k.as_str(), "is_password" | "index" | "role" | "element_token"));
-            }
+            kalino_base::protocol::redact_password_control(obj);
             let id = obj
                 .get("snapshot_id")
                 .and_then(Value::as_str)

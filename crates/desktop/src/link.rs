@@ -303,13 +303,13 @@ pub fn exactly(r: &mut impl Read, n: usize) -> io::Result<Vec<u8>> {
 }
 
 /// An answer's status line and headers (names in lower case).
-struct Head {
-    status: u16,
-    headers: HashMap<String, String>,
+pub(crate) struct Head {
+    pub(crate) status: u16,
+    pub(crate) headers: HashMap<String, String>,
     keeps: bool,              // HTTP/1.1, and the other end did not say it closes the connection
 }
 
-fn head(r: &mut impl BufRead) -> Result<Head, Fault> {
+pub(crate) fn head(r: &mut impl BufRead) -> Result<Head, Fault> {
     let mut budget = HEAD_MOST;
     let mut line = || -> Result<String, Fault> {
         let mut raw = Vec::new();
@@ -355,6 +355,10 @@ fn framing(h: &Head) -> Result<Framing, Fault> {
         None if h.status == 204 || h.status == 304 || (100..200).contains(&h.status) => Ok(Framing::Length(0)),
         None => Ok(Framing::Close),
     }
+}
+
+pub(crate) fn response_body<R: BufRead>(from: R, h: &Head) -> Result<Body<R>, Fault> {
+    Ok(Body { from, framing: framing(h)? })
 }
 
 /// One connection to the other end, read through a buffer that stays with it.

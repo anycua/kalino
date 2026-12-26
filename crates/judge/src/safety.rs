@@ -260,6 +260,17 @@ pub fn for_deleting_alone(click: &Step, el: &Element, asks: &[&str]) -> bool {
     asks.contains(&"delete") && !refuse(click, Some(el), true, asks).is_empty() && refuse(click, Some(el), true, &others).is_empty()
 }
 
+pub fn mcp_preview(step: &Step) -> String {
+    let mut args = step.args.get("arguments").cloned().unwrap_or(Value::Null);
+    kalino_base::protocol::redact_mcp(&mut args);
+    let mut text = args.to_string();
+    if text.len() > 512 {
+        text.truncate(text.floor_char_boundary(496));
+        text.push_str(" [truncated]");
+    }
+    text
+}
+
 /// Why this step may not run in this release, or "" if it may. Steps run together are refused if any is, each act
 /// named once. `words`:
 /// whether the model's own words for the step count (its label, the name it gives what it clicks), as they must where
@@ -268,6 +279,12 @@ pub fn for_deleting_alone(click: &Step, el: &Element, asks: &[&str]) -> bool {
 /// menu item that deletes is checked when it is clicked. `asks`: the kinds of act asked about (ACT_KINDS).
 pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]) -> String {
     match step.kind.as_str() {
+        "mcp_list" => String::new(),
+        "mcp_call" => {
+            let server = step.args.get("server").and_then(Value::as_str).unwrap_or("");
+            let tool = step.args.get("tool").and_then(Value::as_str).unwrap_or("");
+            tr("Call MCP tool {tool} on {server}", &[("tool",tool),("server",server)])
+        }
         // Never infer read-only semantics from a PowerShell prefix. Only complete
         // literal queries qualify, even when ordinary UI approvals were disabled.
         "run_command" => {

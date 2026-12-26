@@ -157,6 +157,8 @@ fn speech_switches(p: &mut Parser) {
     p.arg(&["--voice-preset"]).choices(&["qwen3-0.6b","qwen3-1.7b","groq","openai","siliconflow"])
         .help("local Qwen3 (1.7B downloads 2.4 GB), or cloud STT via GROQ_API_KEY, OPENAI_API_KEY or SILICONFLOW_API_KEY");
     p.arg(&["--no-cua"]).store_true().help("disable local cua-driver tools");
+    p.arg(&["--no-mcp"]).store_true().help("disable local MCP tools");
+    p.arg(&["--mcp-config"]).metavar("PATH").help("path to the local MCP server configuration (mcp.json)");
     p.arg(&["--voice-device"]).choices(DEVICES).help("frontend and encoder device (default cpu)");
     p.arg(&["--voice-decoder-device"]).choices(DEVICES).help("decoder device (default cpu)");
     p.arg(&["--voice-model-dir"]).metavar("PATH").help("local Qwen3-ASR ONNX directory");
@@ -407,6 +409,7 @@ pub fn options(ns: &Namespace) -> Options {
         local_asr: local_asr(ns), stt: stt(ns), voice_preset: text(ns, "voice_preset", ""),
         voice_threads: number(ns, "threads", kalino_voice::hear::default_threads() as i64).max(1) as usize,
         no_cua: ns.get("no_cua").is_some_and(Value::flag),
+        no_mcp: ns.get("no_mcp").is_some_and(Value::flag), mcp_config: text(ns, "mcp_config", ""),
         fast: fast(ns), reasoning: reasoning(ns, &d.effort),
         gap: real(ns, "gap", d.gap), qvoice: text(ns, "qvoice", &d.qvoice), context: text(ns, "context", &d.context),
         hotwords: list(ns, "hotwords", &d.hotwords), open_mic: ns.get("open_mic").is_some_and(Value::flag),
@@ -463,6 +466,7 @@ pub fn asked(ns: &Namespace) -> Asked {
         local_asr: local_asr(ns), stt: stt(ns), voice_preset: text(ns, "voice_preset", ""),
         voice_threads: number(ns, "threads", kalino_voice::hear::default_threads() as i64).max(1) as usize,
         no_cua: ns.get("no_cua").is_some_and(Value::flag),
+        no_mcp: ns.get("no_mcp").is_some_and(Value::flag), mcp_config: text(ns, "mcp_config", ""),
         hotwords: list(ns,"hotwords",&s.hotwords),
         effort: text(ns, "effort", &s.effort),
         dangerously_skip_approvals: list(ns, "dangerously_skip_approvals", &s.dangerously_skip_approvals),

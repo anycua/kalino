@@ -113,8 +113,9 @@ fn no_plan_for_noise() {
         )));
     }
 }
-fn asked() -> (Core, String) {
+fn plan(step: Step, mcp: Option<std::sync::Arc<kalino_desktop::mcp::Client>>) -> (Core, Vec<Effect>) {
     let mut core = Core::new("test", CoreConfig::default(), None);
+    kalino_engine::live::Machine::set_mcp(&mut core, mcp);
     let out = core.handle(&Event::Typed(Typed {
         t: 1.0.into(),
         text: "run".into(),
@@ -148,7 +149,7 @@ fn asked() -> (Core, String) {
         .unwrap();
     let d = Decision {
         kind: "act".into(),
-        step: Some(shell("Write-Output hello")),
+        step: Some(step),
         ..Decision::default()
     };
     let out = core.handle(&Event::Planned(Planned {
@@ -157,6 +158,11 @@ fn asked() -> (Core, String) {
         decision: Some(d),
         ..Planned::default()
     }));
+    (core, out)
+}
+
+fn asked() -> (Core, String) {
+    let (core, out) = plan(shell("Write-Output hello"), None);
     let ask = out
         .iter()
         .find_map(|e| {
@@ -209,4 +215,61 @@ fn speech_commands_survive_both_filters() {
         assert!(!kalino_voice::words::filler(command));
         assert!(!kalino_base::lexicon::says_nothing(command));
     }
+}
+
+#[test]
+fn mcp_gate_and_discovery() {
+    let client = std::sync::Arc::new(kalino_desktop::mcp::Client::parse(br#"{"mcpServers":{
+        "desk":{"command":"unused","readonly_tools":["inspect"]},
+        "other":{"command":"unused"}
+    }}"#).unwrap());
+    let m = Machine { local: true, mcp_servers: client.names(), ..Machine::default() };
+    let tools = own_tools(&m, false);
+    assert_eq!(tools.iter().filter(|t| t.name.starts_with("mcp_")).count(), 2);
+    let prompt = kalino_planner::brief::shortcuts_said(&m);
+    assert!(prompt.contains("desk") && prompt.contains("mcp_list") && !prompt.contains("unused"));
+    let make = |kind: &str, args: Value| Step {
+        kind: kind.into(), args: args.as_object().unwrap().clone(), ..Step::default()
+    };
+    let call = |server: &str, name: &str| make("mcp_call", json!({
+        "server":server,"tool":name,"arguments":{"password":"never-display","data":"界".repeat(500)}
+    }));
+    let list = make("mcp_list", json!({"server":"desk","query":""}));
+    assert!(!window_bound(&list.kind, &list.args));
+    for step in [list.clone(),call("desk","inspect")] {
+        let (_,out) = plan(step.clone(), Some(client.clone()));
+        assert!(out.iter().any(|e| matches!(e, Effect::Dispatch(d) if d.action.yes.is_empty())));
+        assert!(!out.iter().any(|e| matches!(e, Effect::Show(s) if s.ask.is_some())));
+        let (_,out) = plan(step, None);
+        assert!(!out.iter().any(|e| matches!(e, Effect::Dispatch(_))));
+        assert!(!out.iter().any(|e| matches!(e, Effect::Show(s) if s.ask.is_some())));
+    }
+    for step in [call("desk","write"),call("desk","Inspect"),call("other","inspect")] {
+        assert!(window_bound(&step.kind, &step.args));
+        assert!(!refuse(&step,None,false,&[]).is_empty());
+        let (mut core,out) = plan(step.clone(), Some(client.clone()));
+        assert!(!out.iter().any(|e| matches!(e, Effect::Dispatch(_))));
+        let ask = out.iter().find_map(|e| if let Effect::Show(s)=e {s.ask.as_ref()} else {None}).unwrap();
+        assert_eq!(ask["kind"],"shell");
+        assert!(!ask.to_string().contains("never-display"));
+        let preview = ask["preview"].as_str().unwrap();
+        assert!(preview.len() <= 512 && preview.contains("[redacted]") && preview.ends_with("[truncated]"));
+        let id = ask["id"].as_str().unwrap();
+        let out = core.inline_answer(4.into(),id,true);
+        assert!(out.iter().any(|e| matches!(e, Effect::Dispatch(d) if d.action.args == step.args && !d.action.yes.is_empty())));
+        assert!(core.inline_answer(5.into(),id,true).is_empty());
+        let action_id = out.iter().find_map(|e| if let Effect::Dispatch(d)=e {Some(d.action.action_id.clone())} else {None}).unwrap();
+        core.handle(&Event::Executed(Executed { t:6.into(), action_id, status:"done".into(), reason:"result".into(), look:None }));
+        let records = kalino_engine::live::Machine::history(&core);
+        assert_eq!(kalino_planner::brief::became(&records), [kalino_planner::brief::Became::Ran]);
+        assert_eq!(kalino_planner::brief::how_it_ran(&records),"result");
+    }
+    let (mut core,out) = plan(call("desk","write"),Some(client));
+    let id = out.iter().find_map(|e| if let Effect::Show(s)=e {s.ask.as_ref()?.get("id")?.as_str()} else {None}).unwrap();
+    core.handle(&Event::FocusChanged(FocusChanged {t:4.into(),app:"different".into(),window:"other".into()}));
+    assert!(core.inline_answer(5.into(),id,true).is_empty());
+    let d = kalino_planner::chatgpt::chatgpt_decision(&[json!({"type":"function_call","call_id":"a",
+        "name":"mcp_call","arguments":json!({"server":"desk","tool":"inspect","arguments":{"nested":{"k":1}}}).to_string()})],
+        1.,1.,800.,600.).unwrap();
+    assert_eq!(d.step.unwrap().args["arguments"]["nested"]["k"],1);
 }

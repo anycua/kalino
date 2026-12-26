@@ -8,4 +8,5 @@ pub mod drive;
 pub mod agent;
 pub mod osworld;
 pub mod local_tools;
+pub mod mcp;
 pub mod cua;

@@ -39,6 +39,7 @@ use kalino_base::protocol::{
 };
 use kalino_base::protocol::{named_as, waited, window_at, Began, Window, NAMED_COVERED, NO_TARGET, PRESSES};
 use kalino_desktop::drive::Desktop;
+use kalino_desktop::mcp::Client as McpClient;
 use kalino_judge::aim::{aim, found, found_in_window, other_than, reads_as, Found, Reading, REACH, REACH_BUDGET,
                         WINDOW_BUDGET};
 use kalino_judge::gate::{admit, GateState};
@@ -169,6 +170,7 @@ pub struct CoreState {
 
 /// The core as the runtime drives it: an event in, the effects out, and how it stands after.
 pub trait Machine {
+    fn set_mcp(&mut self, _client: Option<Arc<McpClient>>) {}
     fn answer(&mut self,_t:Num,_id:&str,_yes:bool)->Vec<Effect>{vec![]}
     fn handle(&mut self, ev: Event) -> Vec<Effect>;
     fn state(&self) -> CoreState;
@@ -195,6 +197,7 @@ pub trait Machine {
 }
 
 impl Machine for Core {
+    fn set_mcp(&mut self, client: Option<Arc<McpClient>>) { self.mcp = client; }
     fn answer(&mut self,t:Num,id:&str,yes:bool)->Vec<Effect>{self.inline_answer(t,id,yes)}
     fn handle(&mut self, ev: Event) -> Vec<Effect> {
         Core::handle(self, &ev)
@@ -642,6 +645,7 @@ struct PlannerUpdate {
 pub struct Shared {
     local: bool,
     cua: bool,
+    mcp: Option<Arc<McpClient>>,
     clock: Arc<dyn Clock>,
     t0: f64,                           // the clock's reading at the run's start
     trace: Mutex<Option<File>>,
@@ -1562,12 +1566,13 @@ impl Shared {
         }
         let local = kalino_base::protocol::LOCAL_TOOLS;
         if step_parts(&a.kind,&a.args).iter().any(|(k,_)|local.contains(&k.as_str())) {
-            if !self.local || !local.contains(&a.kind.as_str()) || (a.kind.starts_with("cua_") && !self.cua) {
+            if !self.local || !local.contains(&a.kind.as_str()) || (a.kind.starts_with("cua_") && !self.cua)
+                || (a.kind.starts_with("mcp_") && !self.mcp.as_ref().is_some_and(|c| c.available(&a.kind,&a.args))) {
                 return ("failed".into(),"Local tool unavailable or mixed batch; call one enabled tool at a time".into(),None);
             }
             let step=Step{kind:a.kind.clone(),args:a.args.clone(),..Step::default()};
             let why=refuse(&step,None,true,&[]);
-            if !why.is_empty() && a.yes!=why {
+            if !why.is_empty() && a.yes!=why && !self.mcp.as_ref().is_some_and(|client| client.preapproved(&step)) {
                 return ("refused".into(),why,None);
             }
             if after != 0 {
@@ -1576,6 +1581,7 @@ impl Shared {
             }
             let args=Value::Object(step.args);
             let result=if a.kind.starts_with("cua_") {kalino_desktop::cua::execute(&a.kind,&args)}
+                else if a.kind.starts_with("mcp_") {self.mcp.as_ref().expect("checked enabled").execute(&a.kind,&args)}
                 else {kalino_desktop::local_tools::execute(&a.kind,&args)};
             return match result {
                 Ok(s)=>("done".into(),s,None),
@@ -2468,6 +2474,8 @@ pub fn thinking(p:&kalino_planner::hosted::InferencePreferences,step:usize)->Sho
 pub struct Setup {
     pub local: bool,
     pub cua: bool,
+    pub mcp: bool,
+    pub mcp_client: Option<Arc<McpClient>>,
     pub preferences: kalino_planner::hosted::InferencePreferences,
     pub look: bool,
     pub enter: bool,
@@ -2498,7 +2506,7 @@ pub struct Setup {
 impl Default for Setup {
     fn default() -> Setup {
         Setup { look: false, enter: false, view: Arc::new(Quiet), watcher: None, prefill: false, clock: Arc::new(Real),
-                local:false,cua:false, preferences:kalino_planner::hosted::InferencePreferences{reasoning:"low".into(),fast:false},
+                local:false,cua:false,mcp:false,mcp_client:None, preferences:kalino_planner::hosted::InferencePreferences{reasoning:"low".into(),fast:false},
                 mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false }
     }
 }
@@ -2544,6 +2552,8 @@ impl Live {
         core.set_server(&own_server(planner.as_ref()));
         core.set_reads_controls(desktop.serves("elements_at"));
         core.set_pieces(planner.in_pieces());
+        let mcp = setup.mcp_client.filter(|_| setup.local && setup.mcp);
+        core.set_mcp(mcp.clone());
         let mark = if setup.mark.is_empty() {
             let mut mark = [0u8; 3];
             let _ = getrandom::fill(&mut mark);
@@ -2553,7 +2563,7 @@ impl Live {
         };
         let clock = setup.clock;
         let s = Arc::new(Shared {
-            local:setup.local,cua:setup.cua,
+            local:setup.local,cua:setup.cua,mcp,
             t0: clock.now(),
             trace: Mutex::new(Some(file)),
             trace_lost: Mutex::default(),
@@ -2739,6 +2749,7 @@ impl Live {
     /// Done with the run: its trace is closed (a worker still under way writes no more lines to it).
     pub fn close(&self) {
         *lock(&self.s.trace) = None;
+        if let Some(client) = &self.s.mcp { client.close(); }
     }
 
     /// Nothing goes on until the user says or does something (WAITING), nothing is under way, and the user is not

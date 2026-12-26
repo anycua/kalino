@@ -375,10 +375,53 @@ fn matches(e: &Element, want: &Value) -> bool {
 /// several calls): args {"steps": [{"kind": ..., "args": {...}}, ...]}, read through step_parts.
 pub use agent::KINDS as ACTION_KINDS;
 
-/// Aimed at the focused window: void once focus moves elsewhere.
-pub const LOCAL_TOOLS: &[&str] = &["run_command","clipboard","open_url","cua_inspect","cua_act","cua_browser"];
+/// Executed here, never forwarded to the desktop agent.
+pub const LOCAL_TOOLS: &[&str] = &["run_command","clipboard","open_url","cua_inspect","cua_act","cua_browser","mcp_list","mcp_call"];
 
-pub const WINDOW_BOUND: &[&str] = &["run_command","clipboard","open_url","cua_act","press", "select", "set_value", "keys", "click", "move", "drag", "type", "scroll",
+pub fn redact_password_control(obj: &mut Json) {
+    if obj.get("is_password") == Some(&Value::Bool(true)) {
+        obj.retain(|k, _| matches!(k.as_str(), "is_password" | "index" | "role" | "element_token"));
+    }
+}
+
+/// Keep the same sensitive fields out of approval previews and tool results.
+/// Some servers repeat their structured JSON as a text content block.
+pub fn redact_mcp(value: &mut Value) {
+    fn visit(v: &mut Value, embedded: bool) {
+        match v {
+            Value::Array(items) => items.iter_mut().for_each(|item| visit(item, embedded)),
+            Value::Object(obj) => {
+                redact_password_control(obj);
+                let media = matches!(obj.get("type").and_then(Value::as_str), Some("image" | "audio"));
+                if media || obj.contains_key("blob") {
+                    let mime = obj.get("mimeType").and_then(Value::as_str).unwrap_or("binary");
+                    let omitted = format!("[binary content omitted: {:.100}]", mime);
+                    if media { obj.insert("data".into(), Value::String(omitted.clone())); }
+                    if obj.contains_key("blob") { obj.insert("blob".into(), Value::String(omitted)); }
+                }
+                for (k, item) in obj {
+                    let field = k.to_ascii_lowercase().replace(['-', '_'], "");
+                    if matches!(field.as_str(), "password" | "passwd" | "secret" | "token" | "accesstoken" | "refreshtoken"
+                        | "apikey" | "authorization" | "cookie" | "setcookie" | "clientsecret" | "privatekey" | "screenshot") {
+                        *item = Value::String("[redacted]".into());
+                    } else if !embedded && k == "text" && item.as_str().is_some_and(|s| s.trim_start().starts_with(['{','['])) {
+                        if let Ok(mut parsed) = serde_json::from_str::<Value>(item.as_str().unwrap()) {
+                            visit(&mut parsed, true);
+                            *item = Value::String(parsed.to_string());
+                        }
+                    } else {
+                        visit(item, embedded);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    visit(value, false);
+}
+
+/// Aimed at the focused window: void once focus moves elsewhere.
+pub const WINDOW_BOUND: &[&str] = &["run_command","clipboard","open_url","cua_act","mcp_call","press", "select", "set_value", "keys", "click", "move", "drag", "type", "scroll",
     "key_down", "key_up", "mouse_down", "mouse_up"];
 /// Their target is an element ref from the observation.
 pub const ELEMENT_BOUND: &[&str] = &["press", "select", "set_value"];

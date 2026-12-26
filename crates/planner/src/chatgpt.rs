@@ -30,7 +30,8 @@ fn int() -> Value {
 /// A function as the Responses API takes it: strict, every argument needed.
 pub fn function(name: &str, description: &str, props: Value) -> Value {
     let required: Vec<String> = props.as_object().map(|p| p.keys().cloned().collect()).unwrap_or_default();
-    json!({"type": "function", "name": name, "description": description, "strict": true,
+    // MCP arguments have the server's schema, discovered only after planning starts.
+    json!({"type": "function", "name": name, "description": description, "strict": name != "mcp_call",
            "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
 }
 
@@ -242,7 +243,8 @@ fn needs(name: &str) -> Option<Vec<String>> {
         "zoom" => ZOOM,
         ACT => &["actions"],
         _ => {
-            let own = [open_app_tool(), stay_quiet_tool()].into_iter().chain(crate::brief::local_tools(true)).find(|t| t.name == name)?;
+            let own = [open_app_tool(), stay_quiet_tool()].into_iter().chain(crate::brief::local_tools(true))
+                .chain(crate::brief::mcp_tools()).find(|t| t.name == name)?;
             return Some(own.args.as_object().map(|a| a.keys().cloned().collect()).unwrap_or_default());
         }
     };

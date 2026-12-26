@@ -312,6 +312,7 @@ pub type FastPath = Box<dyn FnMut(&str) -> Option<String>>;
 pub struct Core {
     pub session: String,
     pub cfg: CoreConfig,
+    pub(crate) mcp: Option<std::sync::Arc<kalino_desktop::mcp::Client>>,
     fast_path: Option<FastPath>,
     pub lease: i64,
     pub version: i64,
@@ -432,7 +433,7 @@ impl Core {
             bar
         });
         Core {
-            session: session.into(), cfg: config, fast_path, lease: 0, version: 0, controls: 0, paused: false,
+            session: session.into(), cfg: config, mcp: None, fast_path, lease: 0, version: 0, controls: 0, paused: false,
             cancelled: false, halted: false, status: "idle", segments: vec![], before: 0, partial: String::new(),
             speaking: false, void: false, esc_stopped: false, final_at: None, settling: None, speech_paused: false,
             stopped: vec![], stops_heard: 0, switched: HashSet::new(), obs: None, observing: None, planning: None,
@@ -1183,8 +1184,9 @@ impl Core {
         let mut nonce = [0u8;16];
         self.ask_id = if getrandom::fill(&mut nonce).is_ok() {format!("{:032x}",u128::from_le_bytes(nonce))} else {String::new()};
         let kind = kalino_judge::safety::approval_kind(&step,why);
-        let preview = serde_json::Value::Object(step.args.clone()).to_string();
-        let target = if step.target.is_empty() {window} else {&step.target};
+        let preview = if step.kind == "mcp_call" { kalino_judge::safety::mcp_preview(&step) }
+            else { serde_json::Value::Object(step.args.clone()).to_string() };
+        let target = if step.target.is_empty() || step.kind == "mcp_call" {window} else {&step.target};
         let card = serde_json::json!({"id":self.ask_id,"kind":kind,"why":why,"target":target,"preview":preview});
         self.asked = Some((why.into(), step, window.into(), on.into()));
         let mut out = self.stuck(&tr("Needs your yes: {why}", &[("why", why)]), &asking(why));
@@ -1224,6 +1226,7 @@ impl Core {
 
     /// Why the step may not run (judge's safety), or "": the step the user was asked about and said yes to may.
     fn blocked(&self, step: &Step, el: Option<&Element>) -> String {
+        if self.mcp.as_ref().is_some_and(|client| client.preapproved(step)) { return String::new(); }
         let asks: Vec<&str> = self.cfg.asks.iter().map(String::as_str).collect();
         let why = refuse(step, el, !self.cfg.reads_controls, &asks);
         if self.answered(&why, step) { String::new() } else { why }
@@ -1557,7 +1560,8 @@ impl Core {
         if ev.t - self.plan_at < self.cfg.slow_after {
             self.slow = false;
         }
-        let Some(d) = ev.decision.filter(|d| check_decision(d).is_empty()) else {
+        let Some(d) = ev.decision.filter(|d| check_decision(d).is_empty()
+            && d.step.as_ref().is_none_or(|step| self.enabled(step))) else {
             return self.strike(ev.t, &tr("The model gave an action that does not work", &[]));
         };
         self.used = false;
@@ -1581,6 +1585,10 @@ impl Core {
         let mut all = vec![Effect::Accepted(Accepted { request: request.into() })];
         all.extend(out);
         all
+    }
+
+    fn enabled(&self, step: &Step) -> bool {
+        !step.kind.starts_with("mcp_") || self.mcp.as_ref().is_some_and(|c| c.available(&step.kind, &step.args))
     }
 
     /// The control a step aims at in the screen last seen, for the kinds aimed at one.
@@ -2084,8 +2092,12 @@ impl Core {
     /// one this release leaves to the user ends it too, and is put to them; else it goes (commit). The first one to go,
     /// or to be put to the user, makes the reply one the core acts on (Accepted).
     fn send_next(&mut self, t: Num) -> Vec<Effect> {
+        let step = self.stream.as_mut().expect("a stream").queue.pop_front().expect("one to send");
+        if !self.enabled(&step) {
+            self.stream_over("failed", &tr("The model gave an action that does not work", &[]));
+            return vec![];
+        }
         let s = self.stream.as_mut().expect("a stream");
-        let step = s.queue.pop_front().expect("one to send");
         let (first, request, after) = (!s.accepted, s.request.clone(), s.steps);
         s.accepted = true;
         let mut out = if first {

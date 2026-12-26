@@ -238,6 +238,7 @@ fn object_in(file: &str) -> Result<Cfg, String> {
 /// What a session runs with, kalino start's or kalino live's.
 struct Run {
     session: Options,
+    mcp: Option<Arc<kalino_desktop::mcp::Client>>,
     out: PathBuf,
     desk: Arc<dyn Desktop>,
     made: Made,
@@ -537,7 +538,7 @@ pub fn live(mut o: Options) -> i32 {
             Err(why) => return fail(why),
         },
     };
-    run(Run { session: o, out, desk, made, kind, model, machine, first, agent: None, heard, unopened: None })
+    run(Run { session: o, mcp: None, out, desk, made, kind, model, machine, first, agent: None, heard, unopened: None })
 }
 
 /// kalino start's session, once the agent is up and the model picked: what the agent's desktop is, and how things
@@ -562,6 +563,13 @@ fn started(begun: Begun) -> i32 {
     let mut machine = machine_of(&health);
     machine.local = cfg!(windows);
     machine.cua = kalino_desktop::cua::available(machine.local && !session.no_cua);
+    let mcp = if machine.local && !session.no_mcp {
+        let path = if session.mcp_config.is_empty() { kalino_base::places::config().join("mcp.json") }
+            else { PathBuf::from(&session.mcp_config) };
+        let client = kalino_desktop::mcp::Client::load(&path);
+        machine.mcp_servers = client.names();
+        (!machine.mcp_servers.is_empty()).then(|| Arc::new(client))
+    } else { None };
     let played = health.get("played") == Some(&json!(true));
     let mut unopened = None;
     let hearer = match session.speech_source(voice) {
@@ -597,7 +605,7 @@ fn started(begun: Begun) -> i32 {
         return 2;
     }
     let model = session.model.clone();
-    run(Run { session, out, desk, made, kind: kind.clone(), model, machine, first: (kind, cfg), agent: Some(agent), heard,
+    run(Run { session, mcp, out, desk, made, kind: kind.clone(), model, machine, first: (kind, cfg), agent: Some(agent), heard,
               unopened })
 }
 
@@ -665,6 +673,7 @@ fn run(r: Run) -> i32 {
                                    &r.out.join("trace.jsonl"), Setup { look: o.look, enter: typed, view, watcher, prefill,
                                                                        hold_by_ear, stream_acts: o.stream_acts,
                                                                        local: r.machine.local, cua: r.machine.cua,
+                                                                       mcp: r.mcp.is_some(), mcp_client: r.mcp.clone(),
                                                                        preferences: menu::preferences(&effective),
                                                                        blind: o.blind, ..Setup::default() }) {
         Ok(l) => l,
