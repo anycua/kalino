@@ -3,13 +3,14 @@
 
 use super::screen::{logical, scale};
 use crate::controls::{in_whole, most, near, near_json, path, path_json, role, Area, Control, Reading, Tree, MOST};
-use crate::wire::monotonic;
-use serde_json::Value;
+use crate::wire::{monotonic, unable, Error};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::Interface;
+use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::*;
@@ -20,6 +21,13 @@ const READ: Duration = Duration::from_millis(400);          // and what reading 
 const WAIT: Duration = Duration::from_millis(700);          // a click waits no longer than this for either
 const START: Duration = Duration::from_secs(5);
 const LONGEST: usize = 200;                                 // characters of a name
+const ELEMENTS: usize = 300;                                // controls of one reading, as on a Mac
+const ELEMENTS_READ: Duration = Duration::from_millis(300); // with one more call of CALL_MS still within WAIT
+const ACTION_WAIT: Duration = Duration::from_secs(2);       // over the longest action: set_value's four calls and VERIFY
+const VERIFY: Duration = Duration::from_millis(500);        // what an app is given to show the value it was set to
+const VERIFY_STEP: Duration = Duration::from_millis(25);
+const GRACE: Duration = Duration::from_millis(650);         // meet() may be reading still: READ and one call more
+const SHOWN: usize = 80;                                    // characters of a value in an error
 
 /// What a control type is by AT-SPI's name (controls::role).
 fn named(kind: UIA_CONTROLTYPE_ID) -> &'static str {
@@ -66,7 +74,9 @@ struct Uia {
     walker: IUIAutomationTreeWalker,
     every: IUIAutomationCondition,          // the control view: without what is there for the layout alone
     wanted: IUIAutomationCacheRequest,
+    full: IUIAutomationCacheRequest,        // for elements: what a control holds and can do as well
     desktop: IUIAutomationElement,
+    refs: HashMap<String, IUIAutomationElement>,    // of the last reading of elements; they stay on this thread
 }
 
 impl Uia {
@@ -80,7 +90,19 @@ impl Uia {
                   UIA_IsEnabledPropertyId] {
             wanted.AddProperty(p)?;
         }
-        Ok(Uia { walker: it.ControlViewWalker()?, every: it.ControlViewCondition()?, desktop: it.GetRootElement()?, wanted, it })
+        let full = it.CreateCacheRequest()?;
+        for p in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
+                  UIA_IsPasswordPropertyId, UIA_ValueValuePropertyId, UIA_ValueIsReadOnlyPropertyId,
+                  UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
+                  UIA_ExpandCollapseExpandCollapseStatePropertyId] {
+            full.AddProperty(p)?;
+        }
+        for p in [UIA_InvokePatternId, UIA_TogglePatternId, UIA_SelectionItemPatternId, UIA_ValuePatternId,
+                  UIA_ExpandCollapsePatternId] {
+            full.AddPattern(p)?;
+        }
+        Ok(Uia { walker: it.ControlViewWalker()?, every: it.ControlViewCondition()?, desktop: it.GetRootElement()?, wanted,
+                 full, refs: HashMap::new(), it })
     }
 }
 
@@ -178,8 +200,221 @@ fn answer(uia: &Uia, (x, y, reach): Asked) -> Value {
     }
 }
 
+/// The roles that act on their own, as the Mac's `acting`.
+const ACTING: &[&str] = &[role::BUTTON, role::MENU_ITEM, role::LINK, "check box", "radio button", "combo box", "entry",
+                          "list item", "page tab", "tree item", "table cell", "column header", "slider", "spin button"];
+
+/// A pattern as the last reading found it: its calls go to the app, finding it does not, so an action takes few calls
+/// of CALL_MS. None where the control does not have it.
+fn cached<T: Interface>(el: &IUIAutomationElement, id: UIA_PATTERN_ID) -> Option<T> {
+    unsafe { el.GetCachedPatternAs(id) }.ok()
+}
+
+fn yes(b: windows::core::Result<windows::core::BOOL>) -> bool {
+    b.map_or(false, |b| b.as_bool())
+}
+
+fn clip(s: &str, longest: usize) -> String {
+    s.chars().take(longest).collect()
+}
+
+/// Text with its line ends as \n: an edit control may give back others than it was given.
+fn lines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// [x, y, w, h] in logical units; None for a control without a size.
+fn frame(r: &RECT, scale: f64) -> Option<[i32; 4]> {
+    let l = |v: i32| (v as f64 / scale).round() as i32;
+    (r.right > r.left && r.bottom > r.top).then(|| [l(r.left), l(r.top), l(r.right - r.left), l(r.bottom - r.top)])
+}
+
+/// The controls of the windows in front (handles: the focused one, then its app's open menus and popups), breadth
+/// first: the ones that act or say something, each with a ref that stays good until the next reading. Once the time
+/// is up no more children are asked for, but what was read by then is given. Disabled ones are kept, as on a Mac.
+/// The actions are named after UI Automation's patterns, not AX's: press does invoke, toggle, expand or select.
+fn elements(uia: &Uia, tops: Vec<isize>) -> (Vec<Value>, HashMap<String, IUIAutomationElement>) {
+    let (s, until) = (scale(), Instant::now() + ELEMENTS_READ);
+    let mut queue: VecDeque<IUIAutomationElement> = tops.into_iter().take_while(|_| Instant::now() < until)
+        .filter_map(|h| unsafe { uia.it.ElementFromHandleBuildCache(HWND(h as *mut core::ffi::c_void), &uia.full) }.ok())
+        .collect();
+    let (mut out, mut found, mut open) = (Vec::new(), HashMap::new(), true);
+    while out.len() < ELEMENTS {
+        let Some(el) = queue.pop_front() else { break };
+        open = open && Instant::now() < until;
+        if open {                                   // first, as a wrapper without a size may hold controls
+            match unsafe { el.FindAllBuildCache(TreeScope_Children, &uia.every, &uia.full) } {
+                Ok(all) => {
+                    let count = unsafe { all.Length() }.unwrap_or(0);
+                    queue.extend((0..count).filter_map(|i| unsafe { all.GetElement(i) }.ok()));
+                }
+                Err(e) => open = e.code().0 as u32 != UIA_E_TIMEOUT,
+            }
+        }
+        let r = unsafe { el.CachedBoundingRectangle() }.unwrap_or_default();
+        let Some(area) = frame(&r, s) else { continue };
+        if yes(unsafe { el.CachedIsOffscreen() }) {
+            continue;
+        }
+        let role = unsafe { el.CachedControlType() }.map_or(role::PANEL, named);
+        let label = unsafe { el.CachedName() }.map_or(String::new(), |n| clip(&String::from_utf16_lossy(&n), LONGEST));
+        let invoke = cached::<IUIAutomationInvokePattern>(&el, UIA_InvokePatternId);
+        let toggle = cached::<IUIAutomationTogglePattern>(&el, UIA_TogglePatternId);
+        let item = cached::<IUIAutomationSelectionItemPattern>(&el, UIA_SelectionItemPatternId);
+        let text = cached::<IUIAutomationValuePattern>(&el, UIA_ValuePatternId);
+        let folds = cached::<IUIAutomationExpandCollapsePattern>(&el, UIA_ExpandCollapsePatternId)
+            .is_some_and(|p| unsafe { p.CachedExpandCollapseState() }.ok() != Some(ExpandCollapseState_LeafNode));
+        // One that cannot be told from a password field is taken for one.
+        let secret = unsafe { el.CachedIsPassword() }.map_or(true, |b| b.as_bool());
+        let value = text.as_ref().filter(|_| !secret).and_then(|p| unsafe { p.CachedValue() }.ok())
+            .map_or(String::new(), |v| clip(&String::from_utf16_lossy(&v), LONGEST));
+        let writes = text.is_some_and(|p| !yes(unsafe { p.CachedIsReadOnly() }));
+        let actions: Vec<&str> = [(invoke.is_some(), "invoke"), (toggle.is_some(), "toggle"), (item.is_some(), "select"),
+                                  (writes, "set_value"), (folds, "expand")]
+            .into_iter().filter(|a| a.0).map(|a| a.1).collect();
+        if !ACTING.contains(&role) && actions.is_empty() && label.is_empty() && (role != "label" || value.is_empty()) {
+            continue;
+        }
+        let selected = item.is_some_and(|p| yes(unsafe { p.CachedIsSelected() }))
+            || toggle.is_some_and(|p| unsafe { p.CachedToggleState() }.ok() == Some(ToggleState_On));
+        let name = format!("e{}", out.len() + 1);
+        out.push(json!({"ref": name, "role": role, "label": label, "value": value, "frame": area, "actions": actions,
+                        "selected": selected}));
+        found.insert(name, el);
+    }
+    (out, found)
+}
+
+fn failed(what: &str, name: &str, e: &windows::core::Error) -> Error {
+    Error::Unable(match e.code().0 as u32 {
+        UIA_E_TIMEOUT => format!("{what} {name} got no answer in time: it may have gone through, look before trying again"),
+        UIA_E_ELEMENTNOTAVAILABLE => format!("{what} {name} failed: it is no longer there"),
+        UIA_E_ELEMENTNOTENABLED => format!("{what} {name} failed: it is disabled"),
+        code => format!("{what} {name} failed (0x{code:08x})"),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Toggle,
+    Expand,
+    Select,
+}
+
+/// What stands for a press on a control without Invoke, by what a click on such a control does.
+fn steps(kind: UIA_CONTROLTYPE_ID) -> [Step; 3] {
+    #[allow(non_upper_case_globals)]
+    match kind {
+        UIA_ComboBoxControlTypeId | UIA_MenuItemControlTypeId | UIA_SplitButtonControlTypeId =>
+            [Step::Expand, Step::Toggle, Step::Select],
+        UIA_RadioButtonControlTypeId | UIA_TabItemControlTypeId | UIA_ListItemControlTypeId | UIA_DataItemControlTypeId
+        | UIA_TreeItemControlTypeId => [Step::Select, Step::Toggle, Step::Expand],
+        _ => [Step::Toggle, Step::Expand, Step::Select],
+    }
+}
+
+/// Opens what is closed and closes what is open, as a click does; None for a leaf, which has nothing to open.
+fn fold(p: IUIAutomationExpandCollapsePattern) -> Option<windows::core::Result<()>> {
+    match unsafe { p.CurrentExpandCollapseState() } {
+        Ok(state) if state == ExpandCollapseState_LeafNode => None,
+        Ok(state) if state == ExpandCollapseState_Expanded => Some(unsafe { p.Collapse() }),
+        Ok(_) => Some(unsafe { p.Expand() }),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Invoke, or what stands for it. An app that opens a dialog within the call may not answer before it is closed:
+/// CALL_MS is there to end the call then, and the error says that it may have gone through.
+fn press(name: &str, el: &IUIAutomationElement) -> Result<(), Error> {
+    if let Some(p) = cached::<IUIAutomationInvokePattern>(el, UIA_InvokePatternId) {
+        return unsafe { p.Invoke() }.map_err(|e| failed("pressing", name, &e));
+    }
+    for step in steps(unsafe { el.CachedControlType() }.unwrap_or(UIA_CustomControlTypeId)) {
+        let tried = match step {
+            Step::Toggle => cached::<IUIAutomationTogglePattern>(el, UIA_TogglePatternId).map(|p| unsafe { p.Toggle() }),
+            Step::Expand => cached::<IUIAutomationExpandCollapsePattern>(el, UIA_ExpandCollapsePatternId).and_then(fold),
+            Step::Select => cached::<IUIAutomationSelectionItemPattern>(el, UIA_SelectionItemPatternId)
+                .map(|p| unsafe { p.Select() }),
+        };
+        if let Some(done) = tried {
+            return done.map_err(|e| failed("pressing", name, &e));
+        }
+    }
+    Err(Error::Unable(format!("{name} cannot be pressed: click where it is")))
+}
+
+/// Selects, or else presses, as on a Mac; but not after a selection that may have gone through, as a press on what
+/// is selected may open it.
+fn select(name: &str, el: &IUIAutomationElement) -> Result<(), Error> {
+    if let Some(p) = cached::<IUIAutomationSelectionItemPattern>(el, UIA_SelectionItemPatternId) {
+        match unsafe { p.Select() } {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.code().0 as u32, UIA_E_TIMEOUT | UIA_E_ELEMENTNOTAVAILABLE) =>
+                return Err(failed("selecting", name, &e)),
+            Err(_) => {}
+        }
+    }
+    press(name, el)
+}
+
+fn mismatch(name: &str, actual: &str) -> String {
+    format!("setting the value of {name} was accepted, but it reads back as {:?} ({} characters)", clip(actual, SHOWN),
+            actual.chars().count())
+}
+
+/// Sets a control's value and reads it back, as some apps report success and leave the value as it was. One that
+/// cannot be read counts as set, and a password field is not read at all. A field that rewrites its input (a phone
+/// number, a length limit) fails, with what it holds in the error.
+fn set_value(name: &str, el: &IUIAutomationElement, value: &str) -> Result<(), Error> {
+    let Some(p) = cached::<IUIAutomationValuePattern>(el, UIA_ValuePatternId) else {
+        return Err(Error::Unable(format!("{name} takes no value: click it and type")));
+    };
+    if yes(unsafe { p.CurrentIsReadOnly() }) {
+        return Err(Error::Unable(format!("{name} is read-only")));
+    }
+    unsafe { p.SetValue(&BSTR::from(value)) }.map_err(|e| failed("setting the value of", name, &e))?;
+    if unsafe { el.CurrentIsPassword() }.map_or(true, |b| b.as_bool()) {
+        return Ok(());
+    }
+    let (expected, until) = (lines(value), Instant::now() + VERIFY);
+    while let Ok(actual) = unsafe { p.CurrentValue() } {
+        let actual = lines(&String::from_utf16_lossy(&actual));
+        if actual == expected {
+            break;
+        }
+        if Instant::now() >= until {
+            return Err(Error::Unable(mismatch(name, &actual)));
+        }
+        std::thread::sleep(VERIFY_STEP);
+    }
+    Ok(())
+}
+
+enum Act {
+    Press,
+    Select,
+    SetValue(String),
+}
+
+fn act(uia: &Uia, name: &str, what: Act) -> Result<(), Error> {
+    let Some(el) = uia.refs.get(name) else {
+        return Err(Error::Unable(format!("no element {name} in the last observation")));
+    };
+    match what {
+        Act::Press => press(name, el),
+        Act::Select => select(name, el),
+        Act::SetValue(value) => set_value(name, el, &value),
+    }
+}
+
+enum Request {
+    Ask(Asked, SyncSender<Value>),
+    Elements(Vec<isize>, SyncSender<Vec<Value>>),
+    Act(String, Act, SyncSender<Result<(), Error>>),
+}
+
 pub struct Controls {
-    asks: Mutex<Sender<(Asked, SyncSender<Value>)>>,
+    asks: Mutex<Sender<Request>>,
     busy: Arc<AtomicBool>,
     met: AtomicIsize,               // the window that was in front the last time
 }
@@ -187,7 +422,7 @@ pub struct Controls {
 impl Controls {
     /// None where there is no UI Automation.
     pub fn new() -> Option<Controls> {
-        let (asks, asked) = channel::<(Asked, SyncSender<Value>)>();
+        let (asks, asked) = channel::<Request>();
         let (up, started) = sync_channel(1);
         let busy = Arc::new(AtomicBool::new(false));
         let done = busy.clone();
@@ -198,10 +433,27 @@ impl Controls {
             };
             let _ = up.send(made.is_ok());
             match made {
-                Ok(uia) => for (what, to) in asked {
-                    let said = answer(&uia, what);
-                    done.store(false, Ordering::Release);
-                    let _ = to.send(said);
+                Ok(mut uia) => for request in asked {
+                    match request {
+                        Request::Ask(what, to) => {
+                            let said = answer(&uia, what);
+                            done.store(false, Ordering::Release);
+                            let _ = to.send(said);
+                        }
+                        Request::Elements(tops, to) => {
+                            let (said, found) = elements(&uia, tops);
+                            uia.refs = found;
+                            done.store(false, Ordering::Release);
+                            if to.send(said).is_err() {
+                                uia.refs.clear();           // no one saw them: the caller had stopped waiting
+                            }
+                        }
+                        Request::Act(name, what, to) => {
+                            let said = act(&uia, &name, what);
+                            done.store(false, Ordering::Release);
+                            let _ = to.send(said);
+                        }
+                    }
                 },
                 Err(e) => crate::place::log(&format!("no UI Automation, so no control is read: {e}")),
             }
@@ -219,7 +471,7 @@ impl Controls {
             _ => WAIT,
         };
         let (to, said) = sync_channel(1);
-        let _ = self.asks.lock().unwrap().send((what, to));
+        let _ = self.asks.lock().unwrap().send(Request::Ask(what, to));
         said.recv_timeout(wait).unwrap_or(none)
     }
 
@@ -236,7 +488,7 @@ impl Controls {
         if !self.busy.swap(true, Ordering::Acquire) {
             self.met.store(window.0 as isize, Ordering::Relaxed);
             let l = |v: i32| (v as f64 / s) as i32;
-            let _ = self.asks.lock().unwrap().send(((l(r.left + w * x / 4), l(r.top + h * y / 4), None), sync_channel(1).0));
+            let _ = self.asks.lock().unwrap().send(Request::Ask((l(r.left + w * x / 4), l(r.top + h * y / 4), None), sync_channel(1).0));
         }
     }
 
@@ -250,5 +502,81 @@ impl Controls {
     /// app's open menus and popups).
     pub fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>, whole: Option<Vec<isize>>) -> Value {
         self.ask((x, y, Some((reach, budget, whole))))
+    }
+
+    /// Hands a request over, waiting GRACE for what is read already: a window just come to the front is being met.
+    fn begin(&self, request: Request) -> bool {
+        let until = Instant::now() + GRACE;
+        while self.busy.swap(true, Ordering::Acquire) {
+            if Instant::now() >= until {
+                return false;               // still with an app that does not answer
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.asks.lock().unwrap().send(request).is_ok()
+    }
+
+    /// The controls of these windows, each with a ref that stays good until the next reading of them.
+    pub fn elements(&self, tops: Vec<isize>) -> Vec<Value> {
+        let (to, said) = sync_channel(1);
+        if !self.begin(Request::Elements(tops, to)) {
+            return Vec::new();
+        }
+        said.recv_timeout(WAIT).unwrap_or_default()
+    }
+
+    fn act(&self, name: String, what: Act) -> Result<(), Error> {
+        let (to, said) = sync_channel(1);
+        if !self.begin(Request::Act(name, what, to)) {
+            return unable("UI Automation is still with an app that does not answer");
+        }
+        said.recv_timeout(ACTION_WAIT)
+            .unwrap_or_else(|_| unable("the app did not answer in time: it may have gone through, look before trying again"))
+    }
+
+    pub fn press(&self, name: String) -> Result<(), Error> {
+        self.act(name, Act::Press)
+    }
+
+    pub fn select(&self, name: String) -> Result<(), Error> {
+        self.act(name, Act::Select)
+    }
+
+    pub fn set_value(&self, name: String, value: String) -> Result<(), Error> {
+        self.act(name, Act::SetValue(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mismatch_shows_the_start_of_the_value() {
+        let said = mismatch("e3", &"中".repeat(100));
+        assert!(said.contains("(100 characters)"));
+        assert!(said.contains(&"中".repeat(SHOWN)));
+        assert!(!said.contains(&"中".repeat(SHOWN + 1)));
+    }
+
+    #[test]
+    fn line_ends_are_one() {
+        assert_eq!(lines("a\r\nb\rc\nd"), "a\nb\nc\nd");
+    }
+
+    #[test]
+    fn frames_are_logical() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        assert_eq!(frame(&r(150, 300, 450, 360), 1.5), Some([100, 200, 200, 40]));
+        assert_eq!(frame(&r(-200, 0, -100, 50), 2.0), Some([-100, 0, 50, 25]));
+        assert_eq!(frame(&r(10, 10, 10, 20), 1.0), None);
+    }
+
+    #[test]
+    fn a_press_does_what_a_click_would() {
+        assert_eq!(steps(UIA_CheckBoxControlTypeId)[0], Step::Toggle);
+        assert_eq!(steps(UIA_ComboBoxControlTypeId)[0], Step::Expand);
+        assert_eq!(steps(UIA_TabItemControlTypeId)[0], Step::Select);
+        assert_eq!(steps(UIA_TreeItemControlTypeId)[0], Step::Select);
     }
 }

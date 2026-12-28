@@ -91,6 +91,17 @@ impl WinDesktop {
         };
         Some(std::iter::once(window).chain(apps::popups(window)).map(|h| h.0 as isize).collect())
     }
+
+    /// An action on the control a ref names, given as "ref" or as the action's target.
+    fn on_element(&self, a: &Action, act: impl FnOnce(&controls::Controls, String) -> Result<(), Error>)
+                  -> Result<(), Error> {
+        let name = a.string("ref").filter(|r| !r.is_empty()).unwrap_or_else(|| a.target.clone());
+        match &self.controls {
+            _ if name.is_empty() => bad(format!("{} needs an element's ref", a.kind)),
+            Some(c) => act(c, name),
+            None => unable("there is no UI Automation here: click where it is"),
+        }
+    }
 }
 
 pub fn desktop() -> Arc<dyn Desktop> {
@@ -175,7 +186,9 @@ impl Desktop for WinDesktop {
             "scroll" => self.input.scroll(at, a.int("amount").unwrap_or(0), text("axis") == "h", &hold),
             "activate_app" => self.apps.activate(&text("app")),
             "open_with" => self.apps.open(&a.target, &text("app")),
-            "press" | "select" | "set_value" => unable("Windows has no element refs yet: click where it is"),
+            "press" => self.on_element(a, |c, name| c.press(name)),
+            "select" => self.on_element(a, |c, name| c.select(name)),
+            "set_value" => self.on_element(a, |c, name| c.set_value(name, text("value"))),
             other => bad(format!("this desktop does not run {other}")),
         }
     }
@@ -200,7 +213,7 @@ impl Desktop for WinDesktop {
     }
 
     fn elements(&self) -> Vec<Value> {
-        Vec::new()
+        self.controls.as_ref().map_or(Vec::new(), |c| c.elements(self.focused().unwrap_or_default()))
     }
 
     fn screen(&self) -> (f64, f64, f64) {
@@ -211,7 +224,7 @@ impl Desktop for WinDesktop {
     fn health(&self) -> Json {
         let keys = ui::keys_watched();
         match json!({"platform": "Windows", "apps": true, "permissions": {"screen": true, "input": true, "microphone": true},
-                     "missing": [], "keys_watched": keys, "elements": false, "input": "sendinput"}) {
+                     "missing": [], "keys_watched": keys, "elements": self.controls.is_some(), "input": "sendinput"}) {
             Value::Object(m) => m,
             _ => Json::new(),
         }
