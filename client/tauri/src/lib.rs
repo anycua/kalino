@@ -12,10 +12,11 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tao::dpi::{LogicalPosition, LogicalSize};
-use tao::event::{Event, WindowEvent};
+use tao::event::{ElementState, Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::keyboard::Key;
 use tao::platform::run_return::EventLoopExtRunReturn;
-use tao::platform::unix::{EventLoopBuilderExtUnix, WindowExtUnix};
+use tao::platform::unix::{EventLoopBuilderExtUnix, EventLoopWindowTargetExtUnix, WindowExtUnix};
 use tao::window::{Window, WindowBuilder};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -95,12 +96,18 @@ fn run(setup: &serde_json::Map<String, Value>, told: Told) -> i32 {
     };
     let text = |k: &str| setup.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let mut event_loop = EventLoopBuilder::<Command>::with_user_event().with_any_thread(true).build();
+    // Use the agent's session even if GTK was explicitly started under XWayland.
+    let wayland = setup.get("wayland").and_then(Value::as_bool).unwrap_or(false);
+    let mut escape_down = false;
+    let mut minimized = false;
     let mut layout = Layout::named(&text("layout")).unwrap_or(Layout::Panel);
     let Ok(window) = WindowBuilder::new().with_title(text("title")).with_visible(false).with_focused(false)
         .build(&event_loop) else { return 1 };
     let Some(webview) = page(&window, PathBuf::from(text("folder")), text("script"), tell) else { return 1 };
     let icon = setup.get("icon").cloned().unwrap_or_default();
-    let mut tray = tray(setup.get("menu").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]), &icon);
+    let tray_available = has_indicator() && (!wayland || has_tray_host());
+    let items = setup.get("menu").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let mut tray = if tray_available { tray(items, &icon) } else { None };
     let proxy = Mutex::new(event_loop.create_proxy());
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         let _ = proxy.lock().unwrap().send_event(Command::Picked(e.id.0));
@@ -124,6 +131,12 @@ fn run(setup: &serde_json::Map<String, Value>, told: Told) -> i32 {
                 let _ = webview.evaluate_script(&script);
             }
             Event::UserEvent(Command::Show(asked)) => {
+                // Some Wayland compositors ignore deiconify. Remap a window
+                // minimized by Kalino when the user explicitly asks for it.
+                if minimized && target.is_wayland() {
+                    window.set_visible(false);
+                }
+                minimized = false;
                 if asked != layout || !window.is_visible() {
                     layout = asked;
                     put(&window, layout, target);
@@ -131,11 +144,12 @@ fn run(setup: &serde_json::Map<String, Value>, told: Told) -> i32 {
                 window.set_minimized(false);
                 window.set_visible(true);
             }
-            // with no tray (a desktop that shows no AppIndicator icons) nothing would bring a hidden window back, and
-            // Kalino would go on listening out of sight: it is minimized, in the task bar, and closing it quits
-            Event::UserEvent(Command::Hide) if tray.is_none() => window.set_minimized(true),
-            Event::UserEvent(Command::Hide) => window.set_visible(false),
-            Event::UserEvent(Command::Minimize) => window.set_minimized(true),
+            // Keep the taskbar entry if a tray is absent or might go away during a Wayland session.
+            Event::UserEvent(Command::Hide) if !wayland && tray.is_some() => window.set_visible(false),
+            Event::UserEvent(Command::Hide | Command::Minimize) => {
+                minimized = true;
+                window.set_minimized(true);
+            }
             Event::UserEvent(Command::Drag) => {
                 let _ = window.drag_window();
             }
@@ -146,15 +160,38 @@ fn run(setup: &serde_json::Map<String, Value>, told: Told) -> i32 {
             }
             Event::UserEvent(Command::Menu(items)) => match &tray {
                 Some(t) => t.set_menu(Some(Box::new(menu(&items)))),
-                None => tray = self::tray(&items, &icon),
+                None if tray_available => tray = self::tray(&items, &icon),
+                None => {}
             },
             Event::UserEvent(Command::Quit) => *flow = ControlFlow::Exit,
             Event::UserEvent(Command::Picked(id)) => tell(Happened::Menu(id)),
+            Event::WindowEvent { event: WindowEvent::Focused(yes), .. } if wayland => {
+                if yes {
+                    minimized = false;
+                }
+                escape_down = false;
+                tell(Happened::Focused(yes));
+            }
+            // X11 already hears these through XI2. On Wayland this is a local
+            // stop key only, and holding it down counts as one press.
+            Event::WindowEvent { event: WindowEvent::KeyboardInput { event, .. }, .. }
+                if wayland && event.logical_key == Key::Escape => {
+                let pressed = event.state == ElementState::Pressed;
+                if pressed && !escape_down {
+                    tell(Happened::Menu(shared::item::STOP.into()));
+                }
+                escape_down = pressed;
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } if tray.is_none() => {
                 tell(Happened::Menu(shared::item::QUIT.into()));
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                window.set_visible(false);
+                if wayland {
+                    minimized = true;
+                    window.set_minimized(true);
+                } else {
+                    window.set_visible(false);
+                }
                 tell(Happened::Hidden);
             }
             _ => {}
@@ -224,12 +261,16 @@ fn put(window: &Window, layout: Layout, target: &EventLoopWindowTarget<Command>)
     let docked = layout == Layout::Panel;
     let size = LogicalSize::new(w, h);
     window.set_decorations(!docked);
-    window.set_always_on_top(docked);
+    if !target.is_wayland() {
+        window.set_always_on_top(docked);
+    }
     // the panel held at its size (a window that may not be resized keeps the size GTK gives it first)
     window.set_min_inner_size(Some(if docked { size } else { LogicalSize::new(280.0, 240.0) }));
     window.set_max_inner_size(docked.then_some(size));
     window.set_inner_size(size);
-    window.set_outer_position(LogicalPosition::new(x, y));
+    if !target.is_wayland() {
+        window.set_outer_position(LogicalPosition::new(x, y));
+    }
 }
 
 /// The AppIndicator libraries tray-icon makes its icon with, in the order libappindicator-sys looks for them; where
@@ -255,11 +296,21 @@ fn has_indicator() -> bool {
     }))
 }
 
-/// The tray icon with its menu; None where the system shows none (no AppIndicator library): the window goes on without.
+/// A library on disk does not imply that a panel displays its icons. Avoid
+/// AppIndicator's legacy tray fallback on Wayland. Never start a tray service.
+fn has_tray_host() -> bool {
+    use gtk::{gio, glib::{variant::ToVariant, Variant}};
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    let cancel = None::<&gio::Cancellable>;
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, cancel) else { return false };
+    let property = (WATCHER, "IsStatusNotifierHostRegistered").to_variant();
+    bus.call_sync(Some(WATCHER), "/StatusNotifierWatcher", "org.freedesktop.DBus.Properties", "Get",
+                  Some(&property), None, gio::DBusCallFlags::NO_AUTO_START, 300, cancel)
+        .ok().and_then(|r| r.get::<(Variant,)>()).and_then(|(v,)| v.get::<bool>()).unwrap_or(false)
+}
+
+/// The tray icon with its menu, where the system can show one.
 fn tray(items: &[Value], icon: &Value) -> Option<TrayIcon> {
-    if !has_indicator() {
-        return None;
-    }
     let size = icon.get("size").and_then(Value::as_u64).unwrap_or(0) as u32;
     let rgba = icon.get("rgba").and_then(Value::as_str).and_then(shared::unhex).unwrap_or_default();
     let mut made = TrayIconBuilder::new().with_tooltip("Kalino").with_menu(Box::new(menu(items)));

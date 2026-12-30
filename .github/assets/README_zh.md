@@ -41,6 +41,8 @@
 
 Kalino 可以在 **Linux**（x86_64 和 arm64，X11 会话）、**macOS**（15 及以上，Apple 芯片）和 **Windows**（x64）上运行。它是一个编译好的程序，操作桌面的部分和语音识别都随它一起装好。
 
+如需试用 [Wayland 预览版](../../client/linux/README.md#wayland)，请从源码编译 Linux 代理和主程序。
+
 用 [uv](https://docs.astral.sh/uv/) 安装并启动：
 
 ```bash

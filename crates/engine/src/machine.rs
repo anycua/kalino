@@ -35,9 +35,10 @@ use kalino_base::protocol::{check_decision, meets, period, switch_step, Accepted
     Executed, FocusChanged, Gate, Link, Long, Num, Observation, Observe, Observed, Overlay, Plan, Planned, Probe, Probed,
     Record, Say, Settled, Show, Speech, Start, StartTimer, Step, TalkChecked, Timer, Typed, Words, YesChecked,
     ELEMENT_BOUND, LONGEST_LOOP};
-use kalino_base::protocol::{not_known, ran_in_part, ran_in_part_of, step_parts, Since};
+use kalino_base::protocol::{not_known, not_known_of, ran_in_part, ran_in_part_of, step_parts, Since};
 use kalino_judge::safety::{refuse, same_act, same_step, ACT_KINDS};
 use kalino_base::protocol::Json;
+use kalino_wire::wire::CHECK_INPUT;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -294,6 +295,8 @@ struct Stream {
     steps: usize,
     /// steps that ran, and what those said of how they ran; actions answered, and those of them done
     ran: usize,
+    /// The last answered action stopped at one input step whose effect could not be confirmed.
+    uncertain_input: bool,
     told: Vec<String>,
     answered: usize,
     done: usize,
@@ -1968,8 +1971,15 @@ impl Core {
                                   label: a.label.clone(), ..Step::default() };
                 self.left_to_user(ev.t, &reason, step, &a.window, &a.action_id)
             }
+            _ if uncertain_input(ev, &a).is_some() => self.check_input_with_user(),
             _ => self.strike(ev.t, &failed_line(&a.label)),
         }
+    }
+
+    /// A new plan could repeat the input. Leave the field for the user to check first.
+    fn check_input_with_user(&mut self) -> Vec<Effect> {
+        let line = tr("I paused because the text may already be there. Check the field before continuing.", &[]);
+        self.stuck(&line, &line)
     }
 
     /// The screen came to rest after the action whose look the current plan reads. As the look showed it: the plan
@@ -2163,6 +2173,13 @@ impl Core {
                 return out;
             }
             _ => {
+                if let Some((n, why)) = uncertain_input(ev, &a) {
+                    s.ran += n;
+                    s.uncertain_input = true;
+                    s.over = Some((status, why));
+                    s.queue.clear();
+                    return vec![];
+                }
                 let (n, why) = match ran_in_part_of(&reason) {
                     Some((n, _, why)) => (n, why),
                     None => (0, reason),
@@ -2240,8 +2257,10 @@ impl Core {
             return self.cycle(t, "streamed", None);    // a want_cycle from what voided it, if any
         }
         let all = s.read.iter().map(|r| step_parts(&r.kind, &r.args).len()).sum::<usize>() + s.unread;
-        // an action sent whose answer never came (the desktop's link went down): whether it ran is not known
-        let unknown: usize = s.sent[s.answered.min(s.sent.len())..].iter().map(|a| step_parts(&a.kind, &a.args).len()).sum();
+        // Count the uncertain write separately from sent actions whose answers never came.
+        let unanswered = &s.sent[s.answered.min(s.sent.len())..];
+        let unknown = usize::from(s.uncertain_input)
+            + unanswered.iter().map(|a| step_parts(&a.kind, &a.args).len()).sum::<usize>();
         let (status, reason) = match &s.over {
             _ if s.ran >= all => ("done".to_string(), s.told.join(" ")),
             Some((status, why)) if unknown > 0 => (status.clone(), not_known(s.ran, unknown, all, why)),
@@ -2253,6 +2272,9 @@ impl Core {
         self.history.push(Record { action: action.clone(), status: status.clone(), reason });
         if self.cancelled {
             return vec![];
+        }
+        if s.uncertain_input {
+            return self.check_input_with_user();
         }
         if s.over.is_none() || status == "done" {
             if action.kind != "wait" {            // as decide: a batch that goes round stops
@@ -2486,6 +2508,20 @@ fn not_there_line() -> String {
     tr("The control the model pointed at is not there", &[])
 }
 
+/// A failed execution can report exactly one uncertain write, including inside a sequence.
+fn uncertain_input(ev: &Executed, a: &Action) -> Option<(usize, String)> {
+    if ev.status != "failed" {
+        return None;
+    }
+    let (n, 1, all, why) = not_known_of(&ev.reason)? else { return None };
+    if !why.starts_with(CHECK_INPUT) {
+        return None;
+    }
+    let steps = step_parts(&a.kind, &a.args);
+    let (kind, args) = steps.get(n)?;
+    (steps.len() == all && kalino_wire::action::may_write_text(kind, args)).then_some((n, why))
+}
+
 /// Why the work stops where a step did not work.
 fn failed_line(label: &str) -> String {
     tr("“{label}” did not work", &[("label", label)])
@@ -2497,4 +2533,100 @@ fn show(status: &str, label: &str) -> Effect {
 
 fn say(text: &str) -> Effect {
     Effect::Say(Say { text: text.into() })
+}
+
+#[test]
+fn an_uncertain_chord_pauses_even_in_a_sequence() {
+    for (kind, args) in [("keys", json!({"combo":"a+b"})), ("key_down", json!({"key":"x"})),
+                         ("drag", json!({"hold":"x"})), ("keys", json!({"combo":"ctrl+v"}))] {
+        let mut core = Core::new("", CoreConfig::default(), None);
+        let mut a = Action { action_id: "batch".into(), kind: "seq".into(), ..Action::default() };
+        a.args.insert("steps".into(), json!([{"kind":kind,"args":args}, {"kind":"keys","args":{"combo":"return"}}]));
+        let ev = Executed { action_id: a.action_id.clone(), status: "failed".into(),
+                            reason: not_known(0,1,2,CHECK_INPUT), ..Executed::default() };
+        core.acting = Some(a);
+        let effects = core.handle(&Event::Executed(ev));
+        assert!(core.paused && core.status == "stuck");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Observe(_) | Effect::Plan(_) | Effect::Dispatch(_))));
+    }
+}
+
+#[test]
+fn uncertain_input_pauses_without_a_retry_and_reports_only_the_affected_step() {
+    use kalino_planner::brief::{answers, became, not_carried_out, Became, NOT_EXECUTED};
+
+    let mut core = Core::new("", CoreConfig::default(), None);
+    core.acting = Some(Action { action_id: "typing".into(), kind: "type".into(), ..Action::default() });
+    let ev = Event::Executed(Executed { action_id: "typing".into(), status: "failed".into(),
+                                        reason: not_known(0, 1, 1, CHECK_INPUT), ..Executed::default() });
+    let stopped = |core: &Core, effects: &[Effect]| {
+        assert!(core.paused && core.status == "stuck");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Observe(_) | Effect::Plan(_) | Effect::Dispatch(_))));
+    };
+    let effects = core.handle(&ev);
+    stopped(&core, &effects);
+    assert_eq!(became(&core.history), [Became::Unknown(CHECK_INPUT.into())]);
+    assert!(not_carried_out(&core.history, "The previous action").contains("may have run"));
+
+    let mut core = Core::new("", CoreConfig::default(), None);
+    let mut seq = Action { action_id: "batch".into(), kind: "seq".into(), ..Action::default() };
+    seq.args.insert("steps".into(), json!([{"kind":"click"}, {"kind":"type"}, {"kind":"keys"}]));
+    let mut result = Executed { action_id: seq.action_id.clone(), status: "failed".into(),
+                                reason: not_known(0, 1, 3, "click"), ..Executed::default() };
+    assert_eq!(uncertain_input(&result, &seq), None);
+    result.reason = not_known(1, 1, 3, "connection lost");
+    assert_eq!(uncertain_input(&result, &seq), None);
+    result.reason = not_known(1, 1, 3, CHECK_INPUT);
+    core.acting = Some(seq);
+    let effects = core.handle(&Event::Executed(result));
+    stopped(&core, &effects);
+    assert_eq!(became(&core.history), [Became::Ran, Became::Unknown(CHECK_INPUT.into()), Became::Skipped]);
+
+    let mut core = Core::new("", CoreConfig::default(), None);
+    let keys = Step { kind: "keys".into(), ..Step::default() };
+    let typing = Action { action_id: "typing".into(), kind: "type".into(), ..Action::default() };
+    core.acting = Some(typing.clone());
+    core.stream = Some(Stream {
+        accepted: true, read: vec![keys.clone(), Step { kind: "type".into(), ..Step::default() }, keys.clone()],
+        sent: vec![Action { kind: "keys".into(), ..Action::default() }, typing], answered: 1, ran: 1,
+        queue: VecDeque::from([keys.clone()]), ..Stream::default()
+    });
+    assert!(core.handle(&ev).is_empty());
+    assert!(core.stream(&Streamed { step: Some(keys), ..Streamed::default() }).is_empty());
+    let effects = core.handle(&Event::Planned(Planned::default()));
+    stopped(&core, &effects);
+    let results = became(&core.history);
+    assert_eq!(results, [Became::Ran, Became::Unknown(CHECK_INPUT.into()), Became::Skipped, Became::Skipped]);
+    let calls = vec![(1, String::new()); 4];
+    let replies = answers(&calls, &results);
+    assert_eq!(replies[0].0, "OK");
+    assert!(replies[1].0.contains("not known"));
+    assert_eq!(replies[2].0, NOT_EXECUTED);
+    assert_eq!(replies[3].0, NOT_EXECUTED);
+    let grouped = answers(&[(4, String::new())], &results);
+    assert!(grouped[0].0.contains(&not_known(1, 1, 4, CHECK_INPUT)));
+}
+
+#[test]
+fn a_launch_barrier_skips_streamed_input_and_requests_a_new_observation() {
+    use kalino_planner::brief::{became, Became};
+    let mut core = Core::new("", CoreConfig::default(), None);
+    core.segments.push(Words::from("Open an editor and type Hello"));
+    let launch = Action { action_id: "launch".into(), kind: "activate_app".into(), ..Action::default() };
+    core.acting = Some(launch.clone());
+    core.stream = Some(Stream {
+        accepted: true, read: vec![Step { kind: "activate_app".into(), ..Step::default() }],
+        sent: vec![launch], ..Stream::default()
+    });
+    let result = Executed { action_id: "launch".into(), status: "rejected".into(),
+                            reason: ran_in_part(1, 1, "Launch requested"), ..Executed::default() };
+    assert!(core.handle(&Event::Executed(result)).is_empty());
+    for kind in ["type", "keys"] {
+        let extra = Step { kind: kind.into(), ..Step::default() };
+        assert!(core.stream(&Streamed { step: Some(extra), ..Streamed::default() }).is_empty());
+    }
+    let effects = core.handle(&Event::Planned(Planned::default()));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Observe(_))), "{effects:?}");
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Dispatch(_) | Effect::Plan(_))));
+    assert!(matches!(became(&core.history).as_slice(), [Became::Ran, Became::Not(_, _), Became::Skipped]));
 }

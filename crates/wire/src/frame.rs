@@ -242,6 +242,13 @@ pub fn shrink(f: &Frame, width: usize) -> Frame {
         return f.clone();
     }
     let height = 1.max(((f.height as f64) * (width as f64) / (f.width as f64)).round() as usize);
+    resize_to(f, width, height)
+}
+
+/// Sample a screen at its exact logical size. A compositor can round the two
+/// dimensions independently, especially on monitors with fractional scale.
+pub fn resize_to(f: &Frame, width: usize, height: usize) -> Frame {
+    assert!(width != 0 && height != 0);
     let (sx, sy) = (f.width as f64 / width as f64, f.height as f64 / height as f64);
     let mut out = vec![0u8; width * height * 4];
     // The source columns and their weights for each new column, worked out once.
@@ -271,6 +278,18 @@ pub fn shrink(f: &Frame, width: usize) -> Frame {
         }
     }
     Frame { width, height, pixels: out }
+}
+
+#[test]
+fn logical_dimensions_can_round_independently() {
+    // At 125%, 8 by 7 rounds to 6 by 6. Inferring height from the rounded width loses a row.
+    let mut source = Frame::new(8, 7, vec![0; 8 * 7 * 4]).unwrap();
+    source.pixels[5 * 8 * 4..].fill(255);
+    assert_eq!(shrink(&source, 6).height, 5);
+    let logical = resize_to(&source, 6, 6);
+    assert_eq!((logical.width, logical.height), (6, 6));
+    assert_eq!(logical.row(0), &[0; 24]);
+    assert_eq!(logical.row(5), &[255; 24]);
 }
 
 /// The source pixels a new pixel `i` covers when `scale` old ones make one new one, with how much of each.

@@ -41,6 +41,8 @@
 
 Kalino runs on **Linux** (x86_64 and arm64, in an X11 session), on **macOS** 15+ with Apple silicon, and on **Windows** (x64). It is one compiled program, with its desktop agent and its speech recognition beside it.
 
+To try the [Wayland preview](client/linux/README.md#wayland), build the Linux agent and core from source.
+
 Install it with [uv](https://docs.astral.sh/uv/) and start it:
 
 ```bash

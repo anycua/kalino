@@ -39,6 +39,20 @@ pub fn unable<T>(why: impl Into<String>) -> Result<T, Error> {
 /// "stale": true.
 pub const STALE: &str = "stale";
 
+/// Relative budget for a Wayland /run request, including time spent waiting
+/// for earlier requests. Bound even a client that requests an excessive wait.
+pub const INPUT_BUDGET_MS: &str = "input_budget_ms";
+pub const MAX_INPUT_MS: u64 = 300_000;
+
+/// An input action may have changed the field. Stop the batch without replaying the input.
+pub const INPUT_UNCERTAIN: &str = "input_uncertain";
+/// Distinguish a possibly applied write from other reasons for an unknown action result.
+pub const CHECK_INPUT: &str = "Do not repeat the input. Check the field before continuing.";
+
+pub fn input_uncertain(why: impl fmt::Display) -> Error {
+    Error::Unable(format!("{INPUT_UNCERTAIN}: {why}"))
+}
+
 /// A ref the last readings of the list did not give (Error::Stale).
 pub fn stale<T>(r: &str) -> Result<T, Error> {
     Err(Error::Stale(format!("no element {r} in the last readings")))
@@ -74,6 +88,53 @@ pub fn string(v: Option<&Value>) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Null => None,
         other => Some(other.to_string()),
+    }
+}
+
+/// Linux session choice shared by the launcher and agent. XWayland sets DISPLAY too.
+/// An explicit X11 session wins over a leftover WAYLAND_DISPLAY.
+pub fn wayland(session: &str, display: &str) -> bool {
+    session.eq_ignore_ascii_case("wayland") || (!session.eq_ignore_ascii_case("x11") && !display.is_empty())
+}
+
+pub fn wayland_here() -> bool {
+    let var = |name| std::env::var(name).unwrap_or_default();
+    cfg!(target_os = "linux") && wayland(&var("XDG_SESSION_TYPE"), &var("WAYLAND_DISPLAY"))
+}
+
+/// Use two independent grants only when explicitly requested.
+pub fn separate_wayland_grants() -> bool {
+    std::env::var("KALINO_WAYLAND_SEPARATE").as_deref() == Ok("1")
+}
+
+/// Offer multiple monitors by default. Only the portal decides which are shared.
+pub fn wayland_multi_monitor() -> bool {
+    allow_multiple_monitors(std::env::var_os("KALINO_WAYLAND_MULTI").as_deref())
+}
+
+fn allow_multiple_monitors(setting: Option<&std::ffi::OsStr>) -> bool {
+    // Preserve explicit 0 and the previous single-stream behavior for unrecognized values.
+    setting.is_none_or(|value| value == "1")
+}
+
+#[test]
+fn wayland_offers_multiple_monitors_unless_restricted() {
+    use std::ffi::OsStr;
+    assert!(allow_multiple_monitors(None));
+    assert!(allow_multiple_monitors(Some(OsStr::new("1"))));
+    for value in ["0", "", "invalid"] {
+        assert!(!allow_multiple_monitors(Some(OsStr::new(value))));
+    }
+}
+
+pub fn wayland_prompt() -> &'static str {
+    // A portal can return an entire workspace as one stream, even when
+    // SelectSources.multiple is false and no monitor picker is shown.
+    match (separate_wayland_grants(), wayland_multi_monitor()) {
+        (true, true) => "All monitors may be shared. Check the selection, then allow remote interaction in the second dialog",
+        (false, true) => "All monitors may be shared. Check the selection before allowing remote interaction",
+        (true, false) => "All monitors may be shared. Select one if offered, then allow remote interaction in the second dialog",
+        (false, false) => "All monitors may be shared. Select one if offered and allow remote interaction",
     }
 }
 

@@ -1,7 +1,7 @@
 //! The agent's side of its window (window, bridge), the same on every agent in Rust that holds one: what the core shows
 //! goes to the page, kept for a page that loads later (bridge::ShowLog); what the page and the tray menu ask is done, a
 //! host event here and any other event in the inbox for the core; how the app stands goes to the page as it starts and
-//! on every change, and the tray's menu with it. The first line of the conversation opens the window. As the app the
+//! on every change, and the tray's menu with it. The first line normally opens the window. As the app the
 //! user opened (kalino-agent --app) the agent runs the core as its child (child::Child) and stops it before it quits.
 //! The platform gives it the window's DO, the keys that start and stop the listening, and its way out.
 
@@ -9,7 +9,7 @@ use crate::agent::Agent;
 use crate::bridge::{self, HostEvent, HostView, Route, ShowLog, Shown, Standing};
 use crate::child::{self, Backoff, Child};
 use crate::window::{self, item, Happened, Layout};
-use crate::wire::{monotonic, Json};
+use crate::wire::Json;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
@@ -58,16 +58,21 @@ impl App {
     /// What the core shows (POST /show): to the page, as it comes or when it loads; the conversation's first line
     /// opens the window. Kalino's settings (config) are applied here too: whether the user is heard all the time.
     pub fn show(&self, message: &Json) {
+        self.update(message);
+        let first = bridge::kind(message) == Some(Shown::Chat) && !self.seen.lock().unwrap().opened;
+        if first {
+            self.open(None);
+        }
+    }
+
+    /// Keep the page and settings up to date without covering the user's work.
+    pub fn update(&self, message: &Json) {
         if let Some(always) = bridge::setting(message, bridge::ALWAYS_LISTEN).and_then(Value::as_bool) {
             if always != self.agent.ear.setting() {         // the setting changed, never the microphone off
                 self.agent.ear.set_always(always);
             }
         }
         self.page(message);
-        let first = bridge::kind(message) == Some(Shown::Chat) && !self.seen.lock().unwrap().opened;
-        if first {
-            self.open(None);
-        }
     }
 
     /// The window shown, in `layout` (None: the one it had).
@@ -115,6 +120,14 @@ impl App {
             }
             Happened::Unloading => self.log.lock().unwrap().unload(),
             Happened::Menu(id) => self.picked(&id),
+            Happened::Focused(yes) => {
+                self.agent.desktop.window_focused(yes);
+                // The taskbar can restore a minimized window without an open command.
+                if yes && !self.shown() {
+                    self.seen.lock().unwrap().shown = true;
+                    self.menu();
+                }
+            }
             Happened::Hidden => {
                 self.seen.lock().unwrap().shown = false;
                 self.menu();
@@ -132,7 +145,7 @@ impl App {
     fn host(&self, kind: HostEvent, event: &Json) {
         let on = event.get("on").and_then(Value::as_bool).unwrap_or(false);
         match kind {
-            HostEvent::Stop => self.agent.hand.escaped(monotonic()),
+            HostEvent::Stop => self.agent.stop_action(),
             HostEvent::Quit => self.quit(),
             HostEvent::Hide => self.hide(),
             HostEvent::Minimize => self.minimize(),
@@ -164,7 +177,7 @@ impl App {
                 ear.set_always(all);
                 self.agent.inbox.post(bridge::configure(bridge::ALWAYS_LISTEN, json!(all)));
             }
-            item::STOP => self.agent.hand.escaped(monotonic()),
+            item::STOP => self.agent.stop_action(),
             item::SHOW if self.shown() => self.hide(),
             item::SHOW => self.open(None),
             item::UPDATE => {
@@ -229,6 +242,8 @@ impl App {
 
     /// Kalino quits: the core it runs stopped first, then the window, then the agent.
     pub fn quit(&self) {
+        // Cancel any gesture before waiting for the core process to exit.
+        self.agent.desktop.interrupt();
         let core = self.core.lock().unwrap().clone();
         if let Some(c) = core {
             c.stop(3.0);

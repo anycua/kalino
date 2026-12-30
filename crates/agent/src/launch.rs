@@ -106,6 +106,11 @@ pub fn start(real_desktop: impl FnOnce() -> Arc<dyn Desktop>, log: fn(&str),
             "-h" | "--help" => {
                 let extra = if allow_no_token { " | --no-token" } else { "" };
                 println!("kalino-agent [--port {PORT}] [--token-file PATH | --token T{extra}] [--keys] [--fake] [--app] | --pipe PORT");
+                #[cfg(target_os = "linux")]
+                {
+                    println!("kalino-agent --check-wayland    Request screen and input access, check one frame and devices, then exit without sending input");
+                    println!("kalino-agent --check-wayland-text    Check the focused AT-SPI text field after five seconds without sending input");
+                }
                 return;
             }
             _ => fail(&format!("unknown argument {a}")),

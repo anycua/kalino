@@ -42,6 +42,31 @@ pub fn needs(kind: &str) -> &'static [&'static str] {
 /// Action's window).
 pub const PRESSES: [&str; 5] = ["type", "keys", "key_down", "key_up", "set_value"];
 
+/// Actions that can send text. Only the backend knows whether a particular
+/// stroke reached the application. This bounds which actions can report it.
+pub fn may_write_text(kind: &str, args: &Json) -> bool {
+    let key = match kind {
+        "type" => return true,
+        "keys" => "combo",
+        "key_down" => "key",
+        "click" | "mouse_down" | "mouse_up" | "move" | "drag" | "scroll" => "hold",
+        _ => return false,
+    };
+    let Some(keys) = wire::string(args.get(key)) else { return false };
+    // Match the agent's trimming and aliases. A previous key_down may still
+    // supply a modifier for paste or Unicode composition.
+    let keys = keys.to_ascii_lowercase();
+    let shortcut = keys.split('+').any(|k| matches!(k.trim(),
+        "ctrl" | "control" | "cmd" | "command" | "alt" | "opt" | "option" | "altgr"
+        | "super" | "meta" | "win" | "windows" | "start"));
+    (!shortcut && (keys == "+" || keys.ends_with("++"))) || keys.split('+').any(|part| {
+        let k = part.trim();
+        matches!(k, "v" | "u" | "ins" | "insert") || (!shortcut &&
+            (k.chars().count() == 1 && !k.starts_with(char::is_control)
+                || matches!(k, "space" | "spacebar") || (k.is_empty() && part.contains(' '))))
+    })
+}
+
 /// The most wheel notches one scroll goes, either way: a scroll asked for more goes this far, and the answer to POST
 /// /run says how far (SCROLLED).
 pub const MOST_NOTCHES: i64 = 50;

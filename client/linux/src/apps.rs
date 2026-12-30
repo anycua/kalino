@@ -161,8 +161,8 @@ fn window<'a>(windows: &'a [Value], classes: &[String]) -> Option<&'a str> {
 
 /// Bring the application of this name in front, started when it has no window. A window's own class, title or id
 /// names it too.
-pub fn open(name: &str, screen: &Screen) -> Result<(), Error> {
-    if screen.activate(name).is_ok() {
+pub fn open(name: &str, screen: Option<&Screen>) -> Result<(), Error> {
+    if screen.is_some_and(|s| s.activate(name).is_ok()) {
         return Ok(());
     }
     let all = installed(&menus());
@@ -179,6 +179,7 @@ pub fn open(name: &str, screen: &Screen) -> Result<(), Error> {
         }
         AppName::None => return unable(format!("no application named {name} is installed")),
     };
+    let Some(screen) = screen else { return start(&app.file) };
     if let Some(id) = window(&screen.windows(), &app.windows) {
         return screen.activate(id);
     }

@@ -83,12 +83,15 @@ impl From<std::io::Error> for Trouble {
     }
 }
 
-/// How an action went: "done" and nothing to say, or "failed" and why.
+/// How an action went and why. The executor also recognizes STALE and INPUT_UNCERTAIN below.
 pub type Outcome = (String, String);
 
 /// What an action's outcome says when the control its target named is one the agent no longer knows: nothing was done,
 /// and the step may go again without the target (the agent's `stale`).
 pub use kalino_wire::wire::STALE;
+
+/// An input action may have changed the field. Stop the batch without replaying the input.
+pub use kalino_wire::wire::INPUT_UNCERTAIN;
 
 /// The front window's controls as the agent reads them now, with no picture: what it read, whether its cap or its
 /// time cut the reading short, and the window and app in front.
@@ -125,6 +128,10 @@ pub trait Desktop: Send + Sync {
     fn focused(&self) -> Result<(String, String), Trouble> {
         Ok((self.focused_id()?, String::new()))
     }
+
+    /// A launch request can return before the target application has a window.
+    /// Such a desktop needs a new observation and plan before the next step.
+    fn observe_after_launch(&self) -> bool { false }
 
     /// Runs one action and, with `rest`, waits for the screen to come to rest.
     fn execute(&self, a: &Action, rest: bool) -> Result<Outcome, Trouble>;

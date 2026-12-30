@@ -2,6 +2,10 @@
 //! point (GET /element), the clickable targets near one (GET /near), and the list of the front window's controls (GET
 //! /elements) read with the walk of kalino_agent_core::controls, by whose refs an action finds its control again. Every
 //! question goes to AT-SPI through Atspi: the bus's answers (Dbus), or a test's.
+mod activation;
+mod focus;
+pub(crate) use focus::{Insertion, KeyFocus};
+
 use kalino_agent_core::action::Action;
 use kalino_agent_core::controls::{self, role, Area, Control, Details, Refs, Tree, LONGEST};
 use kalino_agent_core::wire::{stale, unable, Error};
@@ -692,6 +696,8 @@ pub struct Access {
     conn: Mutex<Option<Connection>>,
     refs: Refs<Node>,
     front: Mutex<Option<(String, Node, Node)>>,  // the last reading's window: its title, its app, it
+    keyboard: Mutex<Option<std::sync::Arc<activation::Session>>>,
+    active: Mutex<Option<focus::Probe<activation::Window>>>,
 }
 
 impl Access {

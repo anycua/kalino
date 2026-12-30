@@ -533,6 +533,12 @@ impl Link {
     /// One request on a connection of its own, closed after it, waiting up to `timeout`: a success, or the status as
     /// a Fault.
     pub fn once(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Answer, Fault> {
+        self.request_once(method, path, body, timeout)?.success()
+    }
+
+    /// Keep the status and body for callers that must distinguish a rejected action from a lost acknowledgement.
+    pub(super) fn request_once(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration)
+                               -> Result<Answer, Fault> {
         let data = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
         let wire = request(&self.host, self.port, method, &(self.prefix.clone() + path), &self.token,
                            data.as_deref(), true);
@@ -540,7 +546,7 @@ impl Link {
         let unsent = |f: Fault| if let Fault::Link(e) = f { Fault::Unsent(e) } else { f };
         let mut c = Conn::open(&self.host, self.port, timeout.max(Duration::from_millis(1))).map_err(unsent)?;
         c.reader.get_mut().write_all(&wire).map_err(|e| unsent(e.into()))?;
-        c.answer()?.0.success()
+        Ok(c.answer()?.0)
     }
 
     /// A GET whose answer streams on, on a connection of its own: each wait on it up to `timeout`.

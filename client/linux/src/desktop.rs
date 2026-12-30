@@ -5,12 +5,13 @@ use crate::control::Control;
 use crate::input;
 use crate::marks::Marks;
 use crate::screen::Screen;
+use crate::wayland::Wayland;
 use kalino_agent_core::{
     action::Action,
     app::App,
     controls,
     desktop::Desktop,
-    frame::Frame,
+    frame::{shrink, Frame},
     hand::obj,
     picture::{encode, Format},
     rest::Redraws,
@@ -21,68 +22,128 @@ use std::process::{Command, Stdio};
 use std::sync::{atomic::Ordering::SeqCst, Arc, OnceLock};
 use std::time::Duration;
 
-pub struct Linux {
+pub struct X11 {
     pub screen: Arc<Screen>,
     pub marks: Marks,
     pub control: Arc<Control>,
-    pub access: Access,
-    pub app: OnceLock<Arc<App>>,         // the window's side, where the agent has its window
 }
+
+pub enum Backend {
+    X11(X11),
+    Wayland(Arc<Wayland>),
+}
+
+pub struct Linux {
+    pub backend: Backend,
+    pub access: Access,
+    pub app: OnceLock<Arc<App>>,
+}
+
 impl Desktop for Linux {
+    fn window_focused(&self, focused: bool) {
+        if let Backend::Wayland(w) = &self.backend {
+            w.panel_focused.store(focused, SeqCst);
+        }
+    }
+    fn monitors_hand(&self) -> bool {
+        matches!(self.backend, Backend::X11(_))
+    }
+    fn interrupt(&self) {
+        if let Backend::Wayland(w) = &self.backend {
+            w.interrupt();
+        }
+    }
     fn generation(&self) -> u64 {
-        self.control.generation.load(SeqCst)
+        match &self.backend {
+            Backend::X11(x) => x.control.generation.load(SeqCst),
+            Backend::Wayland(w) => w.generation.load(SeqCst),
+        }
     }
     fn observed(&self, generation: u64) {
-        self.control.observed.store(generation, SeqCst)
+        match &self.backend {
+            Backend::X11(x) => x.control.observed.store(generation, SeqCst),
+            Backend::Wayland(w) => w.observed.store(generation, SeqCst),
+        }
     }
     fn check_input(&self, generation: u64) -> Result<(), Error> {
         if self.generation() != generation {
             return unable("input interrupted");
         }
-        self.control.check()
+        match &self.backend {
+            Backend::X11(x) => x.control.check(),
+            Backend::Wayland(w) => w.check_input(),
+        }
     }
     fn redraws(&self) -> Option<Arc<Redraws>> {
-        self.screen.redraws.clone()
+        match &self.backend {
+            Backend::X11(x) => x.screen.redraws.clone(),
+            Backend::Wayland(_) => None,
+        }
     }
     fn grab(&self) -> Result<Frame, Error> {
-        self.screen.grab()
+        match &self.backend {
+            Backend::X11(x) => x.screen.grab(),
+            Backend::Wayland(w) => w.grab(),
+        }
+    }
+    fn perform_in(&self, a: &Action, run: kalino_agent_core::desktop::Run<'_>) -> Result<(), Error> {
+        match &self.backend {
+            Backend::Wayland(w) => w.perform_in(a, &self.access, run),
+            Backend::X11(_) => self.perform(a),
+        }
     }
     fn perform(&self, a: &Action) -> Result<(), Error> {
+        let x = match &self.backend {
+            Backend::Wayland(w) => return w.perform(a, &self.access),
+            Backend::X11(x) => x,
+        };
         if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
             return self.by_ref(a);
         }
-        let mut lent = self.control.action.lock().unwrap();
-        let mut run = || input::perform(a, &self.control, &mut lent, &self.screen);
+        let mut lent = x.control.action.lock().unwrap();
+        let mut run = || input::perform(a, &x.control, &mut lent, &x.screen);
         let r = match a.kind.as_str() {
             "click" | "move" | "drag" | "scroll" | "mouse_down" | "mouse_up" => {
-                self.screen.through(run)
+                x.screen.through(run)
             }
             _ => run(),
         };
         if lent.any() {
-            self.control.give_keys_back_later()
+            x.control.give_keys_back_later()
         }
         if r.is_err() {
-            self.control.release_all()
+            x.control.release_all()
         } else if a.kind == "click" {
-            self.marks.click(a.point());
+            x.marks.click(a.point());
         }
         r
     }
     fn composed(&self, f: &Frame, width: usize) -> Result<Frame, Error> {
-        Ok(self.screen.compose(f, width))
+        Ok(match &self.backend {
+            Backend::X11(x) => x.screen.compose(f, width),
+            Backend::Wayland(w) => {
+                let logical = w.size.0 as usize;
+                shrink(f, if width == 0 { logical } else { width.min(logical) })
+            }
+        })
     }
     fn encode(&self, f: &Frame, fmt: Format) -> Result<Vec<u8>, Error> {
         encode(f, fmt).map_err(Error::Unable)
     }
     fn windows(&self) -> Vec<Value> {
-        self.screen.windows()
+        match &self.backend {
+            Backend::X11(x) => x.screen.windows(),
+            Backend::Wayland(_) => Vec::new(), // no global z-order or window bounds
+        }
     }
     fn focus(&self) -> (String, String) {
-        self.screen.focus()
+        match &self.backend {
+            Backend::X11(x) => x.screen.focus(),
+            Backend::Wayland(_) => self.access.active(),
+        }
     }
     fn reads_elements(&self) -> bool {
-        true
+        matches!(self.backend, Backend::X11(_))
     }
     /// The focused window's controls, with its app's open menus and popups, read through AT-SPI as the walk of
     /// kalino_agent_core::controls reads them (Access::elements); nothing where the window cannot be told apart by
@@ -101,9 +162,10 @@ impl Desktop for Linux {
         self.access.elements((middle("x", "w"), middle("y", "h"), title), (sw, sh), &|x, y, t| lands(&windows, x, y, t))
     }
     fn reads_controls(&self) -> bool {
-        true
+        matches!(self.backend, Backend::X11(_))
     }
     fn element_at(&self, x: i32, y: i32) -> Option<Value> {
+        if !self.reads_controls() { return None; }
         let windows = self.windows();
         let title = front(&windows, x, y)
             .and_then(|w| w["title"].as_str())
@@ -113,6 +175,7 @@ impl Desktop for Linux {
     /// A reach that covers the screen reads the window with the keyboard's focus whole
     /// (controls::covers), from any point, NO_POINT too; never one of the agent's own.
     fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>) -> Option<Value> {
+        if !self.reads_controls() { return None; }
         let windows = self.windows();
         let (sw, sh, _) = self.screen();
         let empty = || Some(json!({"near":[],"ms":0}));
@@ -166,18 +229,39 @@ impl Desktop for Linux {
         Some(answer)
     }
     fn screen(&self) -> (f64, f64, f64) {
-        let (w, h) = self.screen.size().unwrap_or_default();
-        (w.into(), h.into(), 1.)
+        match &self.backend {
+            Backend::X11(x) => {
+                let (w, h) = x.screen.size().unwrap_or_default();
+                (w.into(), h.into(), 1.)
+            }
+            Backend::Wayland(w) => w.size,
+        }
     }
     fn health(&self) -> Json {
-        obj(
-            json!({"platform":"Linux","apps":true,"dock":apps::dock(),"input":"xtest","missing":[],
-            "permissions":{"screen":true,"input":true,"microphone":self.has_microphone()}}),
-        )
+        let (session, input, ready) = match &self.backend {
+            Backend::X11(_) => ("x11", "xtest", true),
+            Backend::Wayland(w) => ("wayland", w.input(), w.check().is_ok()),
+        };
+        let missing = if ready { vec![] } else { vec!["screen", "input"] };
+        let mut health = obj(json!({"platform":"Linux", "session":session, "apps":true, "dock":apps::dock(),
+                   "input":input, "missing":missing, "input_monitoring":self.monitors_hand(),
+                   "permissions":{"screen":ready, "input":ready, "microphone":self.has_microphone()}}));
+        if let Backend::Wayland(w) = &self.backend {
+            health.insert("screen_streams".into(), json!(w.stream_count()));
+            if let Some(bounds) = w.monitor_bounds() {
+                health.insert("monitor_bounds".into(), json!(bounds));
+            }
+        }
+        health
     }
     fn show(&self, what: &Json) {
         if let Some(app) = self.app.get() {
-            app.show(what)
+            // A portal capture includes our own window. Only show it when the
+            // user requests it (--app, tray or relaunch), never on a chat update.
+            match self.backend {
+                Backend::Wayland(_) => app.update(what),
+                Backend::X11(_) => app.show(what),
+            }
         }
     }
     fn open(&self, url: &str) -> bool {

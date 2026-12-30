@@ -547,10 +547,17 @@ impl Drop for Shown {
 #[allow(clippy::too_many_arguments)]
 fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up: &Behind<()>, ears: Option<&Loading>,
               over: &Arc<AtomicBool>, engine: &dyn Engine) -> Result<i32, SettingsError> {
-    let connecting = tr("Connecting to the screen, mouse and keyboard", &[]);
+    let connecting = if !agent.app() && kalino_wire::wire::wayland_here() {
+        tr(kalino_wire::wire::wayland_prompt(), &[])
+    } else {
+        tr("Connecting to the screen, mouse and keyboard", &[])
+    };
     if let Err(why) = up.wait(&|| connecting.clone(), &String::new, &Vec::new) {
         say(&why);
         return Ok(2);
+    }
+    if agent.health().get("session").and_then(Value::as_str) == Some("wayland") {
+        say(&tr("Wayland cannot detect global Esc or manual input. To stop, use Stop in Kalino or end desktop sharing.", &[]));
     }
     let window = if asked.by_app() {
         let Some(window) = window(agent, out, over)? else { return Ok(2) };

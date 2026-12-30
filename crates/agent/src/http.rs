@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub struct Request {
+pub struct Request<'a> {
+    /// Borrow the transport only during the request. Long-running input can
+    /// stop if the caller has gone away without reading from the HTTP stream.
+    pub peer: Option<&'a TcpStream>,
     pub method: String,
     pub path: String,                       // without the query
     pub query: HashMap<String, String>,
@@ -21,7 +24,7 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-impl Request {
+impl Request<'_> {
     pub fn q(&self, key: &str) -> Option<&str> {
         self.query.get(key).map(String::as_str)
     }
@@ -220,7 +223,7 @@ impl Connection {
         }
     }
 
-    fn read(&mut self, s: &mut TcpStream) -> Option<Request> {
+    fn read<'a>(&mut self, s: &'a mut TcpStream) -> Option<Request<'a>> {
         let end = loop {
             if let Some(e) = self.buffer.windows(4).position(|w| w == b"\r\n\r\n") {
                 break e;
@@ -254,7 +257,7 @@ impl Connection {
         let body = self.buffer[start..start + length].to_vec();
         self.buffer.drain(..start + length);
         let (path, query) = split(first[1]);
-        Some(Request { method: first[0].into(), path, query, headers, body })
+        Some(Request { peer: Some(s), method: first[0].into(), path, query, headers, body })
     }
 }
 

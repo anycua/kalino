@@ -3,7 +3,7 @@
 //! the way. Nothing else asks which system this is; the rest takes this system's row (here()).
 //!
 //! The agent comes with the install: kalino-agent, built from client/mac/ on a Mac (inside Kalino.app there, the one
-//! copy: MAC_AGENT), client/win/ on Windows and client/linux/ on Linux (X11). It runs as a process of its own and
+//! copy: MAC_AGENT), client/win/ on Windows and client/linux/ on Linux. It runs as a process of its own and
 //! listens on 127.0.0.1 only; every request carries the token in places::agent_token(), made once and readable by the
 //! user alone. On a Mac it works under the permissions the user grants what runs it: Kalino.app, which plain kalino
 //! opens, or the terminal a kalino started there runs in (its /health names the missing ones). Processes started here
@@ -47,10 +47,8 @@ const LOG_TAIL: usize = 1500;
 
 // What the user is told, in English: each is put into the user's language where it is said (lang::tr).
 pub const TOO_OLD: &str = "Kalino needs macOS {since} or later; this Mac has {version}";
-pub const WAYLAND: &str = "This is a Wayland session, and Kalino works only in an X11 one for now. Log out, and on the \
-                           login screen pick a session with Xorg or X11 in its name. The newest GNOME has none to pick.";
-pub const NO_DISPLAY: &str = "No graphical desktop (no DISPLAY): run this in a terminal opened in the desktop session";
-pub const NOT_DRIVEN: &str = "Kalino drives a Mac, Windows or a Linux (X11) desktop; this is {platform}";
+pub const NO_DISPLAY: &str = "No graphical desktop (no Wayland session or DISPLAY): run this in a terminal opened in the desktop session";
+pub const NOT_DRIVEN: &str = "Kalino drives a Mac, Windows or a Linux desktop; this is {platform}";
 pub const NO_AGENT: &str = "This install has no {program}: install kalino again, or build it from {source} (its \
                             README.md says how)";
 /// The places it was looked for in, each on a line of its own after this one.
@@ -100,14 +98,28 @@ fn a_mac_new_enough(env: &Env) -> Vec<String> {
     vec![lang::tr(TOO_OLD, &[("since", &since), ("version", if version.is_empty() { "?" } else { version })])]
 }
 
-fn an_x11_session(env: &Env) -> Vec<String> {
-    if env.var("XDG_SESSION_TYPE") == "wayland" {
-        return vec![lang::tr(WAYLAND, &[])];
-    }
-    if env.var("DISPLAY").is_empty() {
+fn linux_session(env: &Env) -> Vec<String> {
+    if env.var("DISPLAY").is_empty() && !kalino_wire::wire::wayland(env.var("XDG_SESSION_TYPE"), env.var("WAYLAND_DISPLAY")) {
         return vec![lang::tr(NO_DISPLAY, &[])];
     }
     vec![]
+}
+
+#[test]
+fn linux_displays() {
+    let mut env = Env::default();
+    assert!(!linux_session(&env).is_empty());
+    env.vars.insert("WAYLAND_DISPLAY".into(), "wayland-0".into());
+    assert!(linux_session(&env).is_empty());
+    env.vars.insert("XDG_SESSION_TYPE".into(), "x11".into());
+    assert!(!linux_session(&env).is_empty());
+    env.vars.insert("DISPLAY".into(), ":0".into());
+    assert!(linux_session(&env).is_empty());
+    env.vars.insert("XDG_SESSION_TYPE".into(), "wayland".into());
+    assert!(kalino_wire::wire::wayland(env.var("XDG_SESSION_TYPE"), env.var("WAYLAND_DISPLAY")));
+    env.vars.remove("DISPLAY");
+    env.vars.remove("WAYLAND_DISPLAY");
+    assert!(linux_session(&env).is_empty());
 }
 
 fn nothing_needed(_: &Env) -> Vec<String> {
@@ -325,7 +337,7 @@ pub fn systems() -> &'static [(&'static str, System)] {
             ..row("Linux", "{}", "lib{}.so",
                   &[Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
                     Spot::Checkout("crates/target/agent/kalino-agent")],
-                  "client/linux/", an_x11_session)
+                  "client/linux/", linux_session)
         }),
     ]);
     &SYSTEMS
@@ -698,21 +710,26 @@ impl Agent {
         self.link()?.once(method, path, Some(what), ASK_WITHIN).map(|_| ())
     }
 
-    /// Starts the agent and waits until it answers /health, at most UP_WITHIN: when it ends before it answers, it is
-    /// started again on another free port (another process may have taken the one picked before the agent listened on
-    /// it), unless its port was asked for, or it was stopped meanwhile. The error says why, in the user's words. One
-    /// running already is waited for alone (reached), and why it did not answer is said as the link says it.
+    /// Wait for /health. On Wayland allow time for a single portal prompt. Elsewhere retry early exits on
+    /// another free port unless a specific port was requested or the agent was stopped.
     pub fn start(&self) -> Result<(), String> {
         if self.app() {
             return self.reached();
         }
+        // A new process would open another consent dialog, even after an explicit cancellation.
+        let portal = self.system.platform == "Linux" && kalino_wire::wire::wayland_here();
         token(&self.token_file).map_err(|e| format!("{}\n{e}", lang::tr(DID_NOT_START, &[])))?;
         {
             let mut up = self.up.lock().unwrap();
-            up.starts = if self.asked { 1 } else { STARTS };
+            up.starts = if self.asked || portal { 1 } else { STARTS };
             self.begin(&mut up)?;
         }
-        let deadline = Instant::now() + UP_WITHIN;
+        let timeout = if portal {
+            Duration::from_secs(if kalino_wire::wire::separate_wayland_grants() { 270 } else { 150 })
+        } else {
+            UP_WITHIN
+        };
+        let deadline = Instant::now() + timeout;
         loop {
             match self.ask(route::HEALTH) {
                 Ok(health) => {

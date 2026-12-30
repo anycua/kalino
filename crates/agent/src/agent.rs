@@ -40,7 +40,7 @@
 
 use crate::action::{Action, SCROLLED};
 use crate::controls::{budget_of, BUDGET, ELEMENTS_PARTIAL};
-use crate::desktop::Desktop;
+use crate::desktop::{Desktop, Run};
 use crate::duplex;
 use crate::frame::{changed_tiles, rgb_sum, strip, tile_grid, written, Frame, Region};
 use crate::hand::{obj, Ear, Hand, MenuState};
@@ -135,7 +135,7 @@ impl PictureAsk {
 type Answer = (Json, Option<Vec<u8>>);
 
 pub struct Agent {
-    desktop: Arc<dyn Desktop>,
+    pub(crate) desktop: Arc<dyn Desktop>,
     pub hand: Hand,
     pub ear: Ear,
     /// How loud the microphone is, for Kalino's mark to move with.
@@ -179,6 +179,11 @@ impl Agent {
             }
         }));
         a
+    }
+
+    pub fn stop_action(&self) {
+        self.desktop.interrupt();
+        self.hand.escaped(monotonic());
     }
 
     fn changed(&self) {
@@ -228,14 +233,15 @@ impl Agent {
     fn routes(&self) -> Vec<&'static str> {
         let controls: &[&str] = if self.desktop.reads_controls() { &CONTROL_ROUTES } else { &[] };
         let list: &[&str] = if self.desktop.reads_elements() { &[route::ELEMENTS] } else { &[] };
-        ROUTES.iter().chain(controls).chain(list).copied().collect()
+        ROUTES.iter().chain(controls).chain(list).copied()
+            .filter(|r| *r != route::USER || self.desktop.monitors_hand()).collect()
     }
 
     fn route(self: &Arc<Self>, req: Request) -> Result<Response, Error> {
         let after = |r: &Request| r.q("after").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         let asked = format!("{} {}", req.method, req.path);
         Ok(match asked.as_str() {
-            route::RUN => answer(self.run(wire::decode(&req.body)?)?),
+            route::RUN => answer(self.run(wire::decode(&req.body)?, req.peer)?),
             route::OBSERVE => {
                 let mut work = self.work.lock().unwrap();
                 let elements = req.q("elements").map_or(false, wire::text_flag);
@@ -281,6 +287,7 @@ impl Agent {
                 };
                 Response::ok(json!({"window": window, "app": app}))
             }
+            route::USER if !self.desktop.monitors_hand() => not_found(),
             route::USER => Response::ok(Value::Object(self.hand.wait(after(&req), HELD))),
             route::ESC => Response::ok(Value::Object(self.hand.wait_escapes(after(&req), HELD))),
             route::HEALTH => {
@@ -543,13 +550,21 @@ impl Agent {
         }
     }
 
-    /// Run an action's steps in order: a wait inside a seq is a pause.
     /// Run an action's steps in order, the user's hand or keys stopping them (check_input), and an action whose keys
     /// are for a window (Action.window) only with that window in front: else nothing more of it runs (window_changed;
     /// a window that came up between the host's look and the keys, the review of 12-25).
-    fn perform(&self, a: &Action, generation: u64) -> Result<(), Error> {
+    fn perform(&self, a: &Action, run: Run<'_>) -> Result<(), Error> {
+        let result = self.steps(a, run);
+        // A failed focus check or wait can leave a previous step holding a modifier.
+        if result.is_err() {
+            self.desktop.interrupt();
+        }
+        result
+    }
+
+    fn steps(&self, a: &Action, run: Run<'_>) -> Result<(), Error> {
         for step in a.steps() {
-            self.desktop.check_input(generation)?;
+            self.desktop.check_input(run.generation)?;
             if !a.window.is_empty() {
                 let (front, _) = self.desktop.focus();
                 if front != a.window {
@@ -562,20 +577,22 @@ impl Agent {
                 let end = std::time::Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 60.0));
                 while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
                     std::thread::sleep(left.min(Duration::from_millis(20)));
-                    self.desktop.check_input(generation)?;
+                    self.desktop.check_input(run.generation)?;
                 }
             } else {
-                self.desktop.perform(&step)?;
+                self.desktop.perform_in(&step, run)?;
             }
         }
         Ok(())
     }
 
-    fn run(self: &Arc<Self>, req: Json) -> Result<Answer, Error> {
+    fn run(self: &Arc<Self>, req: Json, peer: Option<&std::net::TcpStream>) -> Result<Answer, Error> {
         if req.contains_key("code") {
             return bad("send a structured action");
         }
-        let generation = self.desktop.generation();
+        let budget = req.get(wire::INPUT_BUDGET_MS).and_then(Value::as_u64).unwrap_or(55_000).min(wire::MAX_INPUT_MS);
+        let run = Run { generation: self.desktop.generation(),
+                        until: std::time::Instant::now() + Duration::from_millis(budget), peer };
         let watch = wire::number(req.get("watch")).unwrap_or(0.0);
         if !watch.is_finite() || watch < 0.0 || watch > 3600.0 {
             return bad("invalid watch duration");
@@ -594,7 +611,7 @@ impl Agent {
         self.rested();                                        // a screen still coming to rest after a look ends first
         if wire::flag(req.get("look")) && watch == 0.0 {
             let elements = wire::flag(req.get("elements"));
-            return self.act_and_look(&mut work, action.as_ref(), PictureAsk::from_body(&req), elements, generation);
+            return self.act_and_look(&mut work, action.as_ref(), PictureAsk::from_body(&req), elements, run);
         }
         let settle = wire::flag(req.get("settle"));
         let last = self.state.lock().unwrap().seen.clone();
@@ -608,7 +625,7 @@ impl Agent {
             _ => None,
         };
         if let Some(a) = &action {
-            self.perform(a, generation)?;
+            self.perform(a, run)?;
         }
         let mut out = obj(json!({"ok": true, "waited": 0.0, "changed": false}));
         if let Some(went) = action.as_ref().and_then(Action::cut_short) {
@@ -619,7 +636,14 @@ impl Agent {
             let waited = if watch > 0.0 {
                 r.until(rest::REST, watch, watch + rest::LONGEST)?
             } else {
-                r.until(rest::REST, rest::NO_CHANGE, rest::LONGEST)?
+                // The edit already ran. Losing the screen while waiting for
+                // redraws must never turn a possible write into a retry.
+                r.until(rest::REST, rest::NO_CHANGE, rest::LONGEST).map_err(|e| {
+                    if req.contains_key(wire::INPUT_BUDGET_MS) && action.as_ref().is_some_and(|a|
+                        crate::action::may_write_text(&a.kind, &a.args)) {
+                        wire::input_uncertain(e)
+                    } else { e }
+                })?
             };
             out.insert("waited".into(), json!(waited));
             out.insert("changed".into(), json!(r.changed));
@@ -632,14 +656,14 @@ impl Agent {
     /// rest::LOOK_REST, or not changed for rest::LOOK_NO_CHANGE. A thread goes on watching until the screen comes
     /// to rest, and /settled says whether it moved on from the look. Called holding `work`.
     fn act_and_look(self: &Arc<Self>, work: &mut Work, action: Option<&Action>, ask: PictureAsk, elements: bool,
-                    generation: u64) -> Result<Answer, Error> {
+                    run: Run<'_>) -> Result<Answer, Error> {
         let t0 = monotonic();
         let busy = self.busy()?;
         let count = self.redraw_count();
         let before = Arc::new(self.desktop.grab()?);
         let t1 = monotonic();
         if let Some(a) = action {
-            self.perform(a, generation)?;
+            self.perform(a, run)?;
         }
         let t2 = monotonic();
         let mut r = Rest::new(before, count, busy, self.eyes.clone());

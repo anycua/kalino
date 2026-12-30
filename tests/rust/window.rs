@@ -6,7 +6,8 @@ use std::path::Path;
 #[test]
 fn what_happens_in_the_window_is_read_as_it_was_told() {
     for h in [Happened::Page(r#"{"kind": "say", "text": "hi \"there\""}"#.into()), Happened::Loaded, Happened::Unloading,
-              Happened::Menu(item::QUIT.into()), Happened::Hidden, Happened::Nothing] {
+              Happened::Menu(item::QUIT.into()), Happened::Focused(true), Happened::Focused(false),
+              Happened::Hidden, Happened::Nothing] {
         assert_eq!(Happened::read(&h.text()), h);
     }
     assert_eq!(Happened::read("not json"), Happened::Nothing);

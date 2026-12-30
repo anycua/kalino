@@ -17,6 +17,7 @@ use kalino_models::api::{self, ApiError};
 use kalino_models::chatgpt::APP_NAME;
 use kalino_models::reply::CUT_SHORT;
 use kalino_wire::controls::{secret, ELEMENTS};
+use kalino_wire::wire::CHECK_INPUT;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -223,6 +224,10 @@ pub fn not_carried_out(new: &[Record], action: &str) -> String {
     if last.status == "refused" {
         return format!("{action} was not carried out. ") + &REFUSED.replace("{reason}", &last.reason);
     }
+    if let Some((_, 1, all, why)) = not_known_of(&last.reason).filter(|r| r.3.starts_with(CHECK_INPUT)) {
+        let detail = if all == 1 { &why } else { &last.reason };
+        return format!("{action} may have run ({detail}).");
+    }
     if last.reason.starts_with(&RAN_IN_PART[..RAN_IN_PART.find('{').unwrap_or(0)]) {
         return format!("{action} ran in part: {}.", last.reason);
     }
@@ -299,6 +304,10 @@ pub fn answers<'a>(calls: impl IntoIterator<Item = &'a (usize, String)>, became:
                     format!("The action was not carried out. {}", REFUSED.replace("{reason}", why))
                 }
                 Some(Became::Not(status, why)) => format!("The action was not carried out ({status}: {why})."),
+                Some(Became::Unknown(why)) if *parts > 1 && why.starts_with(CHECK_INPUT) => {
+                    let count = mine[ran..].iter().take_while(|b| matches!(b, Became::Unknown(_))).count();
+                    format!("The action stopped with an unknown result ({}).", not_known(ran, count, *parts, why))
+                }
                 Some(Became::Unknown(why)) if ran > 0 => format!("The action ran in part: {}.", not_known(ran, parts - ran, *parts, why)),
                 Some(Became::Unknown(why)) => format!("Whether the action was carried out is not known ({why})."),
                 _ => NOT_EXECUTED.to_string(),

@@ -12,7 +12,7 @@ use std::{thread::sleep, time::Duration};
 use x11rb::protocol::xproto::*;
 use xkeysym::{key, Keysym};
 
-fn modifier(m: Modifier) -> Option<u32> {
+pub(crate) fn modifier(m: Modifier) -> Option<u32> {
     Some(match m {
         Modifier::Control => key::Control_L,
         Modifier::Shift => key::Shift_L,
@@ -21,7 +21,7 @@ fn modifier(m: Modifier) -> Option<u32> {
         Modifier::Function => return None,
     })
 }
-fn symbol(name: &str) -> Result<u32, Error> {
+pub(crate) fn symbol(name: &str) -> Result<u32, Error> {
     if let Some(m) = keys::modifier(name).and_then(modifier) {
         return Ok(m);
     }
@@ -132,7 +132,7 @@ pub fn perform(a: &Action, c: &Control, lent: &mut Lent, screen: &Screen) -> Res
                 false,
             )
         }
-        "activate_app" => return apps::open(&text("app"), screen),
+        "activate_app" => return apps::open(&text("app"), Some(screen)),
         "click" | "move" | "drag" | "mouse_down" | "mouse_up" | "keys" | "scroll" => (),
         _ => return unable(format!("unsupported X11 action: {kind}")),
     }

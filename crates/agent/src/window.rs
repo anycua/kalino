@@ -113,6 +113,7 @@ pub enum Happened {
     Loaded,                                     // the page has loaded (again)
     Unloading,                                  // the page is going: it loads again
     Menu(String),                               // a tray menu item picked, by its id
+    Focused(bool),                              // the native window gained or lost keyboard focus
     Hidden,                                     // the user closed the window: it is hidden
     Chosen(String, String),                     // a folder chosen for a setting (choose_folder): its name, the folder
     Nothing,
@@ -126,6 +127,7 @@ impl Happened {
             Happened::Loaded => json!({"loaded": true}),
             Happened::Unloading => json!({"unloading": true}),
             Happened::Menu(id) => json!({"menu": id}),
+            Happened::Focused(yes) => json!({"focused": yes}),
             Happened::Hidden => json!({"hidden": true}),
             Happened::Chosen(name, folder) => json!({"chosen": {"name": name, "folder": folder}}),
             Happened::Nothing => json!({}),
@@ -142,6 +144,8 @@ impl Happened {
             Happened::Unloading
         } else if let Some(id) = m.get("menu").and_then(Value::as_str) {
             Happened::Menu(id.into())
+        } else if let Some(yes) = m.get("focused").and_then(Value::as_bool) {
+            Happened::Focused(yes)
         } else if m.contains_key("hidden") {
             Happened::Hidden
         } else if let Some(c) = m.get("chosen") {

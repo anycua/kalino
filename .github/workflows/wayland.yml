@@ -1,0 +1,32 @@
+name: Wayland
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/wayland.yml
+      - client/linux/**
+      - crates/Cargo.*
+      - crates/agent/**
+      - crates/desktop/**
+      - crates/engine/**
+      - crates/wire/**
+      - tests/rust/**
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install dependencies for isolated desktop tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon gstreamer1.0-plugins-base libxkbcommon0 xkb-data
+      - name: Test the agent and core, including simulated Wayland services
+        run: cargo test --locked --manifest-path crates/Cargo.toml -- --include-ignored
