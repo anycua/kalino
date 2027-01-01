@@ -1,4 +1,4 @@
-//! The desktop on Wayland (GNOME): the screen, the pointer and the keyboard through one portal session (portal),
+//! The desktop on Wayland (GNOME): one portal session for the screen and EIS or portal input (portal, eis),
 //! whose stream PipeWire hands over (pipewire); the controls through AT-SPI as on X11 (access), each window's place
 //! on the screen from GNOME Shell's stage (stage), and an action by a control's ref done by AT-SPI itself where it can
 //! be (access::Way::Named). Text the keyboard may lack goes through AT-SPI where the field supports it. Kalino's
@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering::SeqCst},
-    Arc, Mutex, MutexGuard, OnceLock,
+    Arc, Mutex, MutexGuard, OnceLock, Weak,
 };
 use std::time::{Duration, Instant};
 use xkeysym::{key, Keysym};
@@ -154,6 +154,7 @@ pub struct Wayland {
     monitor: Mutex<Option<(Instant, (i32, i32), Option<(f64, bool)>)>>,
     redraws: Arc<Redraws>,
     pub app: OnceLock<Arc<App>>,
+    agent: OnceLock<Weak<Agent>>,
     generation: AtomicU64,
     actions: Actions,
     held: Mutex<Vec<Held>>,
@@ -171,7 +172,8 @@ impl Wayland {
         let w = Wayland {
             bus, live: Mutex::new(None), access: Access::windowed(), stage: Mutex::new(None), tops: Mutex::new(None),
             monitor: Mutex::new(None),
-            redraws: Arc::new(Redraws::new()), app: OnceLock::new(), generation: AtomicU64::new(0),
+            redraws: Arc::new(Redraws::new()), app: OnceLock::new(), agent: OnceLock::new(),
+            generation: AtomicU64::new(0),
             actions: Actions::default(), held: Mutex::default(), sent: Mutex::new(Instant::now()),
             pointed: Mutex::new(Instant::now()), placed: Mutex::new(None),
             starting: Mutex::new(()),
@@ -205,6 +207,24 @@ impl Wayland {
         Ok(())
     }
 
+    // The input socket can go away while the stream is still live. End both together, and
+    // invalidate actions from the previous observation even if they race the watcher.
+    fn retire_closed(&self) {
+        let mut live = self.live.lock().unwrap();
+        if !live.as_ref().is_some_and(|l| l.session.closed()) {
+            return;
+        }
+        self.generation.fetch_add(1, SeqCst);
+        self.held.lock().unwrap().clear();
+        *self.placed.lock().unwrap() = None;
+        // A request can find the disconnect before the watcher. Report the takeover once,
+        // while the same lock still prevents another caller from replacing the session.
+        if let Some(agent) = self.agent.get().and_then(Weak::upgrade) {
+            agent.hand.moved(true);
+        }
+        *live = None;
+    }
+
     /// The session, opened again (with the kept token, so no dialog) where the user ended the last one; by one
     /// caller at a time, the others then finding it open.
     fn live(&self) -> Result<MutexGuard<'_, Option<Live>>, Error> {
@@ -212,7 +232,7 @@ impl Wayland {
         if ended() {
             let _one = self.starting.lock().unwrap();
             if ended() {
-                *self.live.lock().unwrap() = None;
+                self.retire_closed();
                 self.start(false).map_err(Error::Unable)?;
             }
         }
@@ -270,7 +290,7 @@ impl Wayland {
     /// size there are the stream's; its scale, and whether the stage counts physical pixels, Mutter's.
     fn stage_on_frames(&self) -> OnFrames {
         let Some((at, logical, frame)) = self.live.lock().unwrap().as_ref()
-            .map(|l| (l.session.stream.position, l.session.stream.size, size_of(l))) else {
+            .map(|l| (l.session.stream.position.unwrap_or_default(), l.session.stream.size, size_of(l))) else {
             return OnFrames::plain();
         };
         let mut kept = self.monitor.lock().unwrap();
@@ -325,9 +345,9 @@ impl Wayland {
         self.pressed(s, Held::Key(sym), false)
     }
 
-    fn pointer_to(&self, s: &Session, x: f64, y: f64) -> Result<(), Error> {
+    fn pointer_to(&self, s: &Session, x: f64, y: f64, size: (f64, f64)) -> Result<(), Error> {
         self.check()?;
-        let sent = s.pointer(x, y);
+        let sent = s.pointer(x, y, size);
         *self.sent.lock().unwrap() = Instant::now();
         *self.pointed.lock().unwrap() = Instant::now();
         *self.placed.lock().unwrap() = Some((x, y));
@@ -358,7 +378,7 @@ impl Wayland {
         *self.pointed.lock().unwrap() = now;
     }
 
-    /// Leave keysyms and navigation to the portal. Only a field known to lack direct insertion needs a paste.
+    /// Printable ASCII and navigation use the session's keyboard. Unicode runs go through Access.
     fn type_text(&self, s: &Session, a: &Action, text: &str, mut next: Target) -> Result<Target, Error> {
         let check = || {
             self.check()?;
@@ -388,6 +408,7 @@ impl Wayland {
                 Typed::Key(k) => self.tap(s, symbol(k)?)?,
                 Typed::Text(t) if keyed(&t) => {
                     let _off = ime::off();
+                    s.preflight(&t).map_err(Error::Unable)?;
                     let send = || t.chars().try_for_each(|ch| self.tap(s, Keysym::from_char(ch).raw()));
                     if before_unicode {
                         target = Some(self.access.ascii_before_unicode(&a.window, target.as_ref(), t.len(), send)?);
@@ -411,6 +432,10 @@ impl Wayland {
     /// Text put in by the clipboard and Ctrl+V (Ctrl+Shift+V in a terminal), the text the user had on it offered again
     /// after; fails where the application did not take it.
     fn paste(&self, s: &Session, text: &str, verify: &dyn Fn() -> Result<(), Error>) -> Result<(), Error> {
+        let terminal = self.tops().into_iter().find(|t| t.active)
+            .is_some_and(|t| TERMINALS.iter().any(|w| t.app_name.to_lowercase().contains(w)));
+        let combo: &[u32] = if terminal { &[key::Control_L, key::Shift_L, key::v] } else { &[key::Control_L, key::v] };
+        s.check_paste(combo).map_err(Error::Unable)?;
         let theirs = s.clipboard_text();
         verify()?;
         s.offer(text).map_err(Error::Unable)?;
@@ -418,16 +443,9 @@ impl Wayland {
         // own old text (trials of 12-29)
         std::thread::sleep(HEARD);
         let before = s.taken();
-        let terminal = self.tops().into_iter().find(|t| t.active)
-            .is_some_and(|t| TERMINALS.iter().any(|w| t.app_name.to_lowercase().contains(w)));
-        let mut combo = vec![key::Control_L];
-        if terminal {
-            combo.push(key::Shift_L);
-        }
-        combo.push(key::v);
         let pressed = (|| {
             verify()?; // focus may have changed while the clipboard owner was notified
-            for &k in &combo {
+            for &k in combo {
                 self.pressed(s, Held::Key(k), true)?;
             }
             for &k in combo.iter().rev() {
@@ -447,8 +465,8 @@ impl Wayland {
     }
 
     fn direct(&self, a: &Action, target: Target) -> Result<Target, Error> {
-        self.check()?;
         let live = self.live()?;
+        self.check()?;
         let Some(l) = live.as_ref() else { return unable("no screen") };
         let done = self.hands(a, &l.session, size_of(l), target);
         drop(live);
@@ -516,11 +534,11 @@ impl Wayland {
                     let from = self.placed.lock().unwrap().unwrap_or((x, y));
                     for i in 1..=24 {
                         let at = |v: f64, to: f64| v + (to - v) * f64::from(i) / 24.0;
-                        self.pointer_to(s, at(from.0, x), at(from.1, y))?;
+                        self.pointer_to(s, at(from.0, x), at(from.1, y), size)?;
                         std::thread::sleep(Duration::from_millis(12));
                     }
                 } else {
-                    self.pointer_to(s, x, y)?;
+                    self.pointer_to(s, x, y, size)?;
                 }
             }
             match kind {
@@ -555,8 +573,8 @@ impl Wayland {
     /// An action on a control of the list, found again by its ref (Access::act_in): what AT-SPI does to it, or a click
     /// where its window's place is known; typing then goes where the keyboard is.
     fn by_ref(&self, a: &Action) -> Result<Option<Node>, Error> {
-        self.check()?;
         let (sw, sh) = self.live()?.as_ref().map_or((0.0, 0.0), size_of);
+        self.check()?;
         let tops = self.placed_tops();
         let clear = |x: f64, y: f64, title: &str| clear(&tops, x, y, title);
         let (acted, field) = self.access.act_in(a, (sw, sh), &clear)?;
@@ -584,6 +602,8 @@ impl Wayland {
         };
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])
             .unwrap_or_else(|e| kalino_agent_core::launch::fail(&e.to_string()));
+        // The agent owns this desktop. Link back before the watcher or the server starts.
+        let _ = self.agent.set(Arc::downgrade(&agent));
         let me = self.clone();
         std::thread::spawn(move || {
             if signals.forever().next().is_some() {
@@ -598,16 +618,9 @@ impl Wayland {
         std::thread::spawn(move || {
             let mut before: Option<(u64, Instant)> = None;
             let mut seen: Option<(f64, f64)> = None;           // the pointer at the last look
-            let mut ended = false;
             loop {
                 std::thread::sleep(WATCH);
-                let closed = self.live.lock().unwrap().as_ref().is_some_and(|l| l.session.closed());
-                if closed && !ended {
-                    // the user ended the sharing (the top bar's stop): Kalino's work stops with it
-                    self.generation.fetch_add(1, SeqCst);
-                    agent.hand.moved(true);
-                }
-                ended = closed;
+                self.retire_closed();
                 let quiet = self.pointed.lock().unwrap().elapsed() > OWN;        // Kalino's keys move it not
                 // the pointer where Kalino did not put it: the user's hand on the mouse, which takes nothing over (the
                 // idle monitor counts a move alone at times, and at times not: trials of 12-29)
@@ -786,6 +799,7 @@ fn id(t: &Top) -> String {
 
 impl Desktop for Wayland {
     fn generation(&self) -> u64 {
+        self.retire_closed();
         self.generation.load(SeqCst)
     }
     fn observed(&self, generation: u64) {
@@ -860,9 +874,9 @@ impl Desktop for Wayland {
         self.access.elements_in(top, placed.map(|(_, at)| at), (sw, sh), &clear)
     }
     fn health(&self) -> Json {
-        let (drives, clipboard) = self.live.lock().unwrap().as_ref()
-            .map_or((false, false), |l| (l.session.drives(), l.session.clipboard));
-        obj(json!({"platform": "Linux", "session": "wayland", "apps": true, "dock": apps::dock(), "input": "portal",
+        let (input, drives, clipboard) = self.live.lock().unwrap().as_ref()
+            .map_or(("portal", false, false), |l| (l.session.input(), !l.session.closed() && l.session.drives(), l.session.clipboard));
+        obj(json!({"platform": "Linux", "session": "wayland", "apps": true, "dock": apps::dock(), "input": input,
                    "missing": [], "permissions": {"screen": true, "input": drives, "clipboard": clipboard,
                                                   "microphone": self.has_microphone()}}))
     }

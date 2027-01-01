@@ -5,9 +5,10 @@
 //! answered on a Request object, waited for here; what the session sends on its own (its end, the clipboard's
 //! transfers) is heard on threads of its own.
 //!
-//! Pointer positions are in the stream's frame pixels: GNOME's Mutter divides them by the monitor's scale whatever
-//! size the portal says the stream is (trials of 12-28, research note 23).
+//! NotifyPointerMotionAbsolute takes frame pixels on Mutter. EIS uses absolute logical coordinates in the
+//! device region associated with the stream.
 
+use crate::eis::Eis;
 use kalino_agent_core::{folder, session};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -91,8 +92,9 @@ fn keep_token_in(dir: &Path, token: Option<&str>) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stream {
     pub node: u32,
-    pub position: (i32, i32),
+    pub position: Option<(i32, i32)>,
     pub size: (i32, i32),
+    pub mapping_id: Option<String>,
 }
 
 /// Why a session could not be had.
@@ -132,6 +134,7 @@ pub struct Session {
     pub devices: u32,
     /// Whether the user let it use the clipboard.
     pub clipboard: bool,
+    eis: Option<Eis>,
     closed: Arc<AtomicBool>,
     clip: Arc<Clip>,
 }
@@ -143,6 +146,40 @@ impl Session {
     /// clipboard asked for; restored without a dialog by `token` where it still holds. `asking` is told before a
     /// call that may show the dialog. The session, the PipeWire connection of its stream, and the token to keep.
     pub fn open(conn: Connection, token: Option<&str>, asking: &dyn Fn()) -> Result<(Session, OwnedFd, Option<String>), Refused> {
+        let (mut session, pipe, new) = Self::start(conn.clone(), token, asking)?;
+        let input = session.connect_eis();
+        if session.closed() {
+            return Err(Refused::Failed("desktop sharing ended during setup".into()));
+        }
+        session.eis = match input {
+            Ok(eis) => eis,
+            Err(_) => {
+                // Once the portal may have handed out an EIS socket, Notify* is forbidden on this
+                // session. Retry setup once on a fresh session, before any user input.
+                drop(pipe);
+                drop(session);
+                return Self::start(conn, new.as_deref().or(token), asking);
+            }
+        };
+        Ok((session, pipe, new))
+    }
+
+    // Ok(None) means this session can still use Notify*. A lost or malformed reply cannot establish that.
+    fn connect_eis(&self) -> Result<Option<Eis>, String> {
+        let stream = &self.stream;
+        if !self.drives() || self.closed() || (stream.mapping_id.is_none() &&
+            (stream.position.is_none() || stream.size.0 <= 0 || stream.size.1 <= 0)) {
+            return Ok(None);
+        }
+        let Ok(remote) = plain(&self.conn, PATH, REMOTE) else { return Ok(None) };
+        if remote.get_property::<u32>("version").unwrap_or(0) < 2 {
+            return Ok(None);
+        }
+        let reply = remote.call("ConnectToEIS", &(self.path(), Options::new()));
+        eis_socket(reply)?.map(|fd| Eis::connect(fd, stream, self.closed.clone())).transpose()
+    }
+
+    fn start(conn: Connection, token: Option<&str>, asking: &dyn Fn()) -> Result<(Session, OwnedFd, Option<String>), Refused> {
         let portal = Portal { conn: conn.clone() };
         let created = portal.request(REMOTE, "CreateSession", QUICK, |o| {
             o.insert("session_handle_token", Value::from(portal_token()));
@@ -193,17 +230,29 @@ impl Session {
                          &(ObjectPath::from(&handle), Options::new()))
             .and_then(|m| m.body().deserialize().map_err(Into::into))
             .inspect_err(|_| close(&conn, &handle))?;
-        Ok((Session { conn, handle, stream, devices, clipboard, closed, clip }, fd.into(), new_token))
+        Ok((Session { conn, handle, stream, devices, clipboard, closed, clip, eis: None }, fd.into(), new_token))
     }
 
     /// Whether the user ended the session (or it closed for another reason).
     pub fn closed(&self) -> bool {
-        self.closed.load(SeqCst)
+        self.closed.load(SeqCst) || self.eis.as_ref().is_some_and(Eis::closed)
     }
 
     /// Whether it may drive the pointer and the keyboard both.
     pub fn drives(&self) -> bool {
         self.devices & (KEYBOARD | POINTER) == KEYBOARD | POINTER
+    }
+
+    pub fn input(&self) -> &'static str {
+        if self.eis.is_some() { "eis" } else { "portal" }
+    }
+
+    pub fn preflight(&self, text: &str) -> Result<(), String> {
+        self.eis.as_ref().map_or(Ok(()), |eis| eis.preflight(text))
+    }
+
+    pub fn check_paste(&self, combo: &[u32]) -> Result<(), String> {
+        self.eis.as_ref().map_or(Ok(()), |eis| eis.check_paste(combo))
     }
 
     fn call<B>(&self, method: &str, body: &B) -> Result<(), String>
@@ -214,22 +263,34 @@ impl Session {
     }
 
     /// The pointer to (x, y) of the stream's frames.
-    pub fn pointer(&self, x: f64, y: f64) -> Result<(), String> {
+    pub fn pointer(&self, x: f64, y: f64, frame: (f64, f64)) -> Result<(), String> {
+        if let Some(eis) = &self.eis {
+            return eis.motion(x / frame.0, y / frame.1);
+        }
         self.call("NotifyPointerMotionAbsolute", &(self.path(), Options::new(), self.stream.node, x, y))
     }
 
     /// A button (evdev's code: 272 left, 273 right, 274 middle) down or up.
     pub fn button(&self, code: i32, down: bool) -> Result<(), String> {
+        if let Some(eis) = &self.eis {
+            return eis.button(code, down);
+        }
         self.call("NotifyPointerButton", &(self.path(), Options::new(), code, u32::from(down)))
     }
 
     /// The wheel turned `steps` notches (down or right where more than none), on `axis` (0 up and down, 1 across).
     pub fn scroll(&self, axis: u32, steps: i32) -> Result<(), String> {
+        if let Some(eis) = &self.eis {
+            return eis.scroll(axis, steps);
+        }
         self.call("NotifyPointerAxisDiscrete", &(self.path(), Options::new(), axis, steps))
     }
 
     /// A key by its keysym, down or up.
     pub fn key(&self, keysym: u32, down: bool) -> Result<(), String> {
+        if let Some(eis) = &self.eis {
+            return eis.key(keysym, down);
+        }
         self.call("NotifyKeyboardKeysym", &(self.path(), Options::new(), keysym as i32, u32::from(down)))
     }
 
@@ -476,18 +537,26 @@ fn texts(v: &OwnedValue) -> Vec<String> {
     }
 }
 
-/// The streams a Start answer lists: each one's node and its position and size.
+// Reuse the session only when the portal explicitly declined the connection. In particular
+// a bus timeout is also a MethodError, but the portal might already have switched to EIS.
+fn eis_socket(reply: zbus::Result<zbus::zvariant::OwnedFd>) -> Result<Option<OwnedFd>, String> {
+    match reply {
+        Ok(fd) => Ok(Some(fd.into())),
+        Err(zbus::Error::MethodError(name, _, _)) if matches!(name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownMethod" | "org.freedesktop.DBus.Error.NotSupported"
+            | "org.freedesktop.DBus.Error.AccessDenied" | "org.freedesktop.portal.Error.NotAllowed"
+            | "org.freedesktop.portal.Error.NotSupported") => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The streams a Start answer lists: each one's node, logical geometry and optional EIS mapping ID.
 fn streams(v: &OwnedValue) -> Vec<Stream> {
     let Value::Array(all) = &**v else { return Vec::new() };
-    let pair = |v: Option<&Value>| -> (i32, i32) {
-        match v {
-            Some(Value::Structure(s)) => {
-                let f = s.fields();
-                let n = |i: usize| f.get(i).and_then(|x| i32::try_from(x).ok()).unwrap_or(0);
-                (n(0), n(1))
-            }
-            _ => (0, 0),
-        }
+    let pair = |v: Option<&Value>| -> Option<(i32, i32)> {
+        let Value::Structure(s) = v? else { return None };
+        let [x, y] = s.fields() else { return None };
+        Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?))
     };
     all.iter().filter_map(|s| {
         let Value::Structure(s) = s else { return None };
@@ -497,7 +566,9 @@ fn streams(v: &OwnedValue) -> Vec<Stream> {
         // each value of an a{sv} is a variant holding the value
         let get = |k: &str| props.iter().find(|(name, _)| <&str>::try_from(*name).is_ok_and(|n| n == k))
             .map(|(_, v)| match v { Value::Value(inner) => &**inner, other => other });
-        Some(Stream { node, position: pair(get("position")), size: pair(get("size")) })
+        let mapping_id = get("mapping_id").and_then(|v| <&str>::try_from(v).ok()).filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(Stream { node, position: pair(get("position")), size: pair(get("size")).unwrap_or_default(), mapping_id })
     }).collect()
 }
 
@@ -568,5 +639,38 @@ impl Portal {
             1 => Err(Refused::No),
             _ => Err(Refused::Failed(format!("{method} ended ({code})"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_stream_coordinates_do_not_identify_the_origin() {
+        let stream = |props: Options<'_>| {
+            let value = OwnedValue::try_from(Value::from(vec![(42u32, props)])).unwrap();
+            streams(&value).pop().unwrap()
+        };
+        let mut props = Options::from([("size", Value::from((1600i32, 900i32)))]);
+        assert_eq!(stream(props.clone()).position, None);
+        props.insert("position", Value::from((0i32, 0i32)));
+        props.insert("mapping_id", Value::from("monitor"));
+        let s = stream(props);
+        assert_eq!(s.mapping_id.as_deref(), Some("monitor"));
+        assert_eq!((s.position, s.size), (Some((0, 0)), (1600, 900)));
+    }
+
+    #[test]
+    fn only_a_declined_eis_request_allows_notify_on_the_same_session() {
+        let call = zbus::Message::method_call(PATH, "ConnectToEIS").unwrap().build(&()).unwrap();
+        let reply = |name: &str| {
+            let message = zbus::Message::error(&call.header(), name).unwrap().build(&"test").unwrap();
+            eis_socket(Err(zbus::Error::from(message)))
+        };
+        assert!(reply("org.freedesktop.DBus.Error.UnknownMethod").unwrap().is_none());
+        assert!(reply("org.freedesktop.portal.Error.NotAllowed").unwrap().is_none());
+        assert!(reply("org.freedesktop.DBus.Error.NoReply").is_err());
+        assert!(eis_socket(Err(zbus::Error::Failure("invalid reply".into()))).is_err());
     }
 }

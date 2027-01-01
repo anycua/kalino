@@ -6,6 +6,7 @@ mod audio;
 mod access;
 mod stage;
 mod portal;
+mod eis;
 mod pipewire;
 mod keymap;
 mod control;
